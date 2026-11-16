@@ -3484,6 +3484,7 @@ static void launch_mul_mat_vec_q_moe(
     X(GGML_TYPE_IQ4_XS, QK_K, QI4_XS/4, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1)
 
 #define GGML_SYCL_MOE_MMVQ_REORDER_GLU_TYPES(X) \
+    X(GGML_TYPE_Q3_K) \
     X(GGML_TYPE_IQ4_XS) \
     X(GGML_TYPE_IQ3_XXS) \
     X(GGML_TYPE_Q5_0) \
