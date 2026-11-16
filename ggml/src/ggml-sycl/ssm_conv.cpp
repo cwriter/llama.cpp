@@ -426,7 +426,14 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
                 return false;
             }
             pending = n;
-        } else if (n->op == GGML_OP_CPY && pending != nullptr && n->src[0] == pending) {
+        } else if (n->op == GGML_OP_CPY &&
+                   ((pending != nullptr && n->src[0] == pending) ||
+                    (pending == nullptr && n->src[0]->op == GGML_OP_VIEW && n->src[0]->src[0] == concat))) {
+            // the cpy reads the tail through a cont, or the strided view itself (no cont since #31443)
+            const ggml_tensor * tail = pending != nullptr ? pending->src[0] : n->src[0];
+            if (pending == nullptr && r.n_slots == GGML_SYCL_CONV_WINDOW_MAX_SLOTS) {
+                return false;
+            }
             // dst is a [state_cols * channels, n_seqs] view of the cache rows
             const ggml_tensor * dst = n->src[1];
             if (dst->type != GGML_TYPE_F32 || dst->ne[0] != state_cols * channels || dst->ne[1] != n_seqs ||
@@ -437,11 +444,12 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
                 cache = conv_window_base(dst);
             }
             // one seq stride for all slots, and the tail must stay inside one channel row
-            const int64_t s_idx = pending->src[0]->view_offs / sizeof(float);
+            const int64_t s_idx = tail->view_offs / sizeof(float);
             if (conv_window_base(dst) != cache || (r.n_slots > 0 && dst->nb[1] != r.cpy[0]->src[1]->nb[1]) ||
                 s_idx + state_cols > concat->ne[0]) {
                 return false;
             }
+            r.tail[r.n_slots] = tail;
             r.cont[r.n_slots] = pending;
             r.cpy[r.n_slots]  = n;
             r.n_slots++;
@@ -655,7 +663,7 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
     conv_window_slots slots = {};
     slots.n = m.n_slots;
     for (int p = 0; p < m.n_slots; ++p) {
-        const ggml_tensor * tail = m.cont[p]->src[0];
+        const ggml_tensor * tail = m.tail[p];
         slots.dst[p]   = static_cast<float *>(m.cpy[p]->src[1]->data);
         slots.s_idx[p] = static_cast<int>(tail->view_offs / sizeof(float));
     }

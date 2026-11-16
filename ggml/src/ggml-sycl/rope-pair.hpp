@@ -41,7 +41,7 @@ static inline ggml_sycl_rope_pair_params ggml_sycl_rope_pair_init(const ggml_ten
     p.multi       = (mode & GGML_ROPE_TYPE_MROPE) != 0;
     p.is_imrope   = mode == GGML_ROPE_TYPE_IMROPE;
     p.theta_scale = powf(freq_base, -2.0f / p.n_dims);
-    ggml_rope_yarn_corr_dims(p.n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, p.corr_dims);
+    ggml_rope_yarn_corr_dims(p.n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), p.corr_dims);
     return p;
 }
 

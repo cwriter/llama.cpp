@@ -132,10 +132,11 @@ static void sparse_fa_gather_rows(sycl::queue * stream,
                 (uint32_t *) (dst + ((size_t) (h * n_kv_g + slot)) * row_size);
 
             const int64_t cnt = *count;
+            // every row past the count is zeroed, not just the padded tail: the node is re-dispatched
+            // over all n_kv_g rows, and a kernel that computes masked cells (DPAS: s + -inf, then
+            // 0 * V) turns stale pool bytes decoding to NaN into a NaN output
             if (slot >= cnt) {
-                if (slot < GGML_PAD(cnt, SPARSE_FA_PAD)) {
-                    dst_row[w] = 0;
-                }
+                dst_row[w] = 0;
                 return;
             }
 
@@ -173,12 +174,10 @@ static void sparse_fa_gather_rows_soa(sycl::queue * stream,
             block_q8_0 * out = (block_q8_0 *) (dst + (size_t) (h * n_kv_g + slot) * row_size) + b;
 
             const int64_t cnt = *count;
-            if (slot >= cnt) {
-                if (slot < GGML_PAD(cnt, SPARSE_FA_PAD)) {
-                    out->d = sycl::half(0.0f);
-                    for (int i = 0; i < QK8_0; ++i) {
-                        out->qs[i] = 0;
-                    }
+            if (slot >= cnt) {  // zeroed for the same reason as in sparse_fa_gather_rows
+                out->d = sycl::half(0.0f);
+                for (int i = 0; i < QK8_0; ++i) {
+                    out->qs[i] = 0;
                 }
                 return;
             }

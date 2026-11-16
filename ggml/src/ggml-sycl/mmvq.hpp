@@ -205,4 +205,5 @@ bool ggml_sycl_mul_mat_vec_q_glu_plain(
     int                stride_col_dst,       // floats between output columns in dst
     dpct::queue_ptr    stream);
 
+
 #endif // GGML_SYCL_MMVQ_HPP

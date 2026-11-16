@@ -737,6 +737,7 @@ static void mkl_fa_dequant_chunk(
     }
     switch (d.mode) {
         case MKL_FA_KV_MODE_F16_DENSE: {
+            // d.data already points at this batch's KV stream (set per batch by the caller)
             const char * base = d.data + (int64_t)ikvh * d.nb2
                 + (int64_t)chunk_start * d.nb1;
             stream->memcpy(out, base, (size_t)this_chunk * D * sizeof(sycl::half));

@@ -7,7 +7,8 @@ void ggml_sycl_ssm_conv_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
 #define GGML_SYCL_CONV_WINDOW_MAX_SLOTS 8
 
-// concat(state, transpose(x)) -> cont + cpy of its tail into the cache, once per rollback slot ->
+// concat(state, transpose(x)) -> cpy of its tail into the cache (through a cont, or reading the strided
+// view directly), once per rollback slot ->
 // ssm_conv (+ add) + silu. The fused kernel runs at the ssm_conv and never builds the window.
 struct ggml_sycl_conv_window_match {
     const ggml_tensor * concat   = nullptr;
@@ -17,7 +18,8 @@ struct ggml_sycl_conv_window_match {
     int                 conv_idx = -1;
     int                 last_idx = -1;  // the silu node: the last node the kernel writes
     int                 n_slots  = 0;
-    const ggml_tensor * cont[GGML_SYCL_CONV_WINDOW_MAX_SLOTS] = {};
+    const ggml_tensor * tail[GGML_SYCL_CONV_WINDOW_MAX_SLOTS] = {};  // view of the concat a slot's cpy writes
+    const ggml_tensor * cont[GGML_SYCL_CONV_WINDOW_MAX_SLOTS] = {};  // nullptr when the cpy reads the view directly
     const ggml_tensor * cpy[GGML_SYCL_CONV_WINDOW_MAX_SLOTS]  = {};
 };
 

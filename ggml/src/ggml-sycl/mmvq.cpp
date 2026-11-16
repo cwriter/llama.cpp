@@ -3540,6 +3540,9 @@ bool ggml_sycl_mul_mat_vec_q_id(
     const ggml_sycl_moe_route_order * route_order,
     const ggml_sycl_mmvq_moe_multi * multi,
     dpct::queue_ptr    stream) {
+    if (!ggml_sycl_mul_mat_vec_q_id_supports_type(src0_type)) {
+        return false;
+    }
     switch (src0_type) {
 #define MMVQ_LAUNCH(type, qk, qi, block, vdr, vec_dot) \
     case type: \
@@ -3972,6 +3975,9 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder(
     size_t             src1_token_stride,
     const ggml_sycl_moe_route_order * route_order,
     dpct::queue_ptr    stream) {
+    if (!ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0_type)) {
+        return false;
+    }
     switch (src0_type) {
 #define MMVQ_LAUNCH(type) \
     case type: \

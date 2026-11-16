@@ -136,3 +136,48 @@ Each item says whether it changes behaviour on the branch, and whether it needs 
 - `test-llama-archs`: 133/133 pass, including qwen4exp and glm5-next with the branch's MTP and k-pool changes on top of upstream's.
 - Every positional `ggml_backend_buffer_type_i` initializer in the tree has both new upstream slots and the branch's slot.
 - `test-recurrent-state-rollback` needs a model file; not run.
+
+# Master merge 2026-11-16 (origin/master ef6bc6f36)
+
+A merge commit, not a rebase: mega keeps its history and gets upstream as of ef6bc6f36. The rule is unchanged: keep the branch's evolved code, port upstream fixes into it, take upstream where the branch did not touch, never revert upstream.
+
+## SYCL conflicts resolved
+
+- `fused-gemm.cpp`, `fused-gemm.hpp`, the MUL_MAT_ID dispatch in `ggml-sycl.cpp`: **kept mega's**. Upstream's device MoE scheduler (#30156) is the upstream version of a scheduler mega already has, with a different tile struct (`ggml_sycl_gg_tile` vs `ggml_sycl_grouped_gemm_tile`), mega's fused gate/up/down (`ggml_sycl_mmid_tiled_moe`), the multi-node mat-vec and the skipped-slot zeroing. Taking both would have defined the scheduler twice. Upstream's Q2_K and Q3_K gather bits (8192, 16384) were already in mega; mega adds Q5_0 (32768) and Q2_0 (65536). The docs row lists all four.
+- `GGML_SYCL_MMID_SCHED`: upstream defines it with default 1 (device schedule on); mega's own definition (default 0) is kept and upstream's duplicate global, env read and log line dropped. **Follow-up:** decide whether mega's device schedule should default on, as upstream's does.
+- MoE weight reorder (`reorder_qw`, `opt_for_reorder_id`): mega's per-chunk reorder and `ggml_sycl_mul_mat_id_reorders_type()` are kept. Upstream also reorders Q8_0 and Q3_K experts unconditionally; mega's MoE reorder mat-vec has no Q3_K kernel, so doing that here would hand reordered Q3_K weights to a mat-vec that reads AoS. Upstream's `reorder_qw_q3_k_moe`/`reorder_qw_q8_0_moe` are merged but unreferenced. Upstream's Q3_K 16-byte alignment guard is kept after mega's restorable-layout guard (inert until Q3_K is reordered).
+- MUL_MAT precision (#31896): oneDNN gate is mega's `ggml_sycl_src1_f16_ok(dst)` plus upstream's `ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED`. Upstream removed `GGML_PREC_DEFAULT`; the one mega use (the dense ESIMD gate in `graph_optimize`) now uses `ggml_prec_get_acc()`.
+- `common.cpp`: upstream's BMG VRAM accounting (#31285, `GGML_SYCL_BMG_VRAM_CHECK`) and mega's `ggml_sycl_vram_fits` (`GGML_SYCL_VRAM_MARGIN_MIB`) both run on every device allocation. The margin is now documented.
+- `dequantize.hpp`: upstream's vectorized reorder dequant (#30976), with mega's q6_K fix (scale read as float, not half) applied to it. IQ3_S reorder dequant is upstream's.
+- `dmmv.cpp`: upstream's cleanup (#31325), with mega's `optimized_feature.is_reordered()`.
+- `element_wise.cpp`: upstream's clamp (#31784) replaces mega's flat clamp kernel; mega's typed `unary_gated_op_flat_kernel` stays.
+- `mmvq.cpp`: upstream's type check at the top of the MoE mat-vec; mega's type macro for the reorder launches (it covers all of upstream's explicit cases except Q3_K, see above).
+- `fattn.cpp`: both mega's stage-cap/compact-mask gates and upstream's `ggml_sycl_flash_attn_ext_onednn_failed(device)` fallback (#30761).
+- `fattn-onednn.cpp`, `fattn-mkl.cpp`: mega's (KV SoA reads); upstream's #30761 descriptor fix was already in mega.
+- `CMakeLists.txt`: both `GGML_SYCL_XMX_EMULATION` and upstream's `GGML_SYCL_SUPPORT_XMX`; mega's AOT backend string (large-GRF mode) with upstream's status message. `common.hpp`'s mmvq XMX guard requires `GGML_SYCL_SUPPORT_XMX` and mega's `GGML_SYCL_MMVQ_XMX_AOT`.
+
+## llama-side conflicts resolved
+
+- **MTP device rows (#31927) vs the late draft catch-up (9f4f49f17).** Upstream keeps the target's hidden rows on the device (`dev_rows`, on by default for qwen4exp MTP). The next target decode overwrites them, so the branch's late catch-up, which reads them one batch later, cannot run with them. `can_process_prev()` is now `!dev_rows && !is_mem_shared`: **the late catch-up (pp32k 799 -> 1133) is off by default after the merge.** `LLAMA_SPEC_MTP_DEV_ROWS=0` keeps host rows and restores it. **BENCHMARK** MTP pp32k and decode both ways, then choose the default.
+- KV rotation: upstream's `init_rotation`/`attn_rot_bufs` and per-layer `self_k_rot[il]`. One matrix per buffer type, named `cache_*k_rot` (no `_l<il>`), so the tensor-split regex in llama-model.cpp still matches. The branch's `ctxs_bufs_rot` and `get_k_rot()` getters are gone.
+- Masks: upstream's `llm_attn_mask` rework; the branch's `ggml_set_binary_mask` is ported onto every new mask (kq, attn, kv_rows, no-cache, cross) and into the factored `build_top_k_mask` (now also for kimi-k31 and deepseek41). **VERIFY** the SYCL compact-mask path on the kv_rows mask (#29510), whose layout is new.
+- qwen4exp: the MTP KV catch-up early return and late `inp_out_ids` are kept; `build_layer_kv` uses upstream's `build_rope(..., il)` (`sections` removed from models.h).
+- llama-context: seam mode plus upstream's scheduler reuse (`sched_params_cur`); upstream's graph-result reuse in `sched_reserve` plus `stagger.clear()`; stagger slots own their `gf_res_prev`. `set_warmup` dropped (pruned upstream). `llama_io_write_host` uses the branch's async per-tensor reads when backends are given and upstream's `ggml_backend_tensor_get_n` otherwise.
+- ggml-backend: the branch's `hv_tensor_user`, packed inputs and SEND/RECV, plus upstream's `hv_tensor_requires_copy` and `ggml_backend_sched_prefetch_inputs` (skipping packed inputs and SEND/RECV packages). Inputs of non-COMPUTE nodes are no longer copied: the branch's narrowing and seam nodes depend on the COMPUTE flag. **RUN** `GGML_SCHED_DEBUG_REALLOC=1` and the concurrent-prefill A/B.
+- `GGML_OP_COUNT == 101` (SEND/RECV added, 3 ops pruned upstream).
+- test-backend-ops: `MUL_MAT_VEC_FUSION` is now `MUL_MAT_FUSION`, so update `-o` filters. Upstream's 11-argument `test_mul_mat_id(...)` from #30156 is rewritten to the branch's argument order (it would otherwise have silently passed `65` as a float scale).
+- server: upstream's `get_reuse()` checkpoint search and generic checkpoint buffers; the branch's `sync_if_pending` at checkpoint erasure and `llama_synchronize` before saving checkpoints.
+- Auto-merged, **not audited against SYCL fusions**: #31443 (conv state tail without cont), #31660 (MTP conv snapshots in one set_rows), #29510 (flash_attn_ext_rows), #32078 (non-fused GDN removed). Check that the QSA/GDN fusions still fire (fusion census before/after).
+
+## Auto-merged upstream SYCL code removed or adapted (found by the first SYCL compile)
+
+- Upstream's device-schedule block inside the MUL_MAT_ID host-schedule path, its `ggml_sycl_mul_mat_id_device_sched_eligible`/`needs_sync`/`mul_mat_id_reorders_src0`, and its copies of `ggml_sycl_mul_mat_vec_q_id_supports_type`/`_reorder_supports_type`: removed. Mega's device path runs before the host path and has its own versions.
+- `check_graph_compatibility`: upstream's device-local check and pre-record MoE reorder duplicated mega's scan and were removed. Upstream's OUT_PROD/CONV_3D/SOLVE_TRI rule is kept, but counted as a blocker in mega's style instead of returning early.
+- **`supports_op` MUL_MAT with an F32/BF16 src1 request: upstream's refusal removed.** Mega serves those requests (`ggml_sycl_src1_prec`, `GGML_SYCL_DYNAMIC_REQUIRED_PRECISION`). Keeping the refusal would have sent those matmuls to the CPU.
+- FLASH_ATTN_EXT with row lists (`src[5]`, #29510) stays unsupported on SYCL. llama probes it (`fused_kv_rows`), so SYCL runs the plain mask path.
+- `rope-pair.hpp`: passes `ggml_rope_get_truncate(rope)` to `ggml_rope_yarn_corr_dims` (YaRN truncation, #30802/#30206).
+- `common.hpp`: the host tile vector keeps mega's `ggml_sycl_gg_tile` type.
+- **`fattn-mkl.cpp`, silent mix (found by test-backend-ops):** upstream's #30761 adds a per-batch KV offset `ib * nb[3]` inside `mkl_fa_dequant_chunk`. Mega already moves `K_desc.data`/`V_desc.data` to batch `ib`'s stream in the caller, and only when `K->ne[3] > 1`. The auto-merge applied both offsets: double offset for batched KV, and a whole-tensor overrun for broadcast KV (`ne[3] == 1`, `nb > 1`). The result was a segfault in the dequant memcpy, or NaNs when the overrun stayed in mapped memory (`FLASH_ATTN_EXT ... type_K=q8_0, kv_view=1, n_kv_max=2304`). Upstream's offset is removed; mega's descriptor offset covers its case.
+- **DPAS FA for quantized KV (#31125) vs the sparse FA gather:** mega's sparse path gathers `n_kv_max` rows into pool buffers and re-dispatches over all `n_kv_g` rows, but zeroed only up to `GGML_PAD(count, 256)`. The older kernels tolerated the stale tail. Upstream's DPAS kernel computes masked cells (`s + -inf`, `0 * V`), so a stale q8_0 scale decoding to NaN poisoned the output (9 FA failures, q8_0/q4_0 with `n_kv_max`). All rows past the count are now zeroed. FLASH_ATTN_EXT: 4397/4397 twice.
+- **Conv window fusion vs #31443:** upstream copies the conv state tail from the strided view directly (no `cont`). Mega's `ggml_sycl_match_conv_window` required `view -> cont -> cpy` and stopped firing: every GDN layer ran concat + ssm_conv + cpy again, +25 launches and ~105 us per token per card (-1.5% decode). The matcher now accepts both shapes and records each slot's tail view (`tail[]`, `cont[]` may be null).
+- Follow-up: one new `ggml_sycl_kq_mask_to_f16` per token per card (2.4 us) since the merge: some reader of the packed mask is no longer taught. Small; not investigated.
