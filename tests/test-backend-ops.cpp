@@ -14361,6 +14361,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Q3_K experts at decode (the ESIMD route kernels on reordered slices): gate/up + GLU and the plain mat-vec,
+    // one and three tokens, an odd row count for the row-pair tail, and skipped slots
+    for (int n : {1, 3}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q3_K, GGML_GLU_OP_SWIGLU, n, 640, 2560,
+            true, 64, 10, false, false, true, false, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q3_K, GGML_TYPE_F32, 64, 10, false, 640, n, 2560));
+    }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q3_K, GGML_GLU_OP_SWIGLU, 1, 37, 512,
+        true, 16, 8, false, false, true, false, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q3_K, GGML_GLU_OP_SWIGLU, 4, 32, 256,
+        true, 16, 8, false, false, true, false, {1, 1}, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q3_K, GGML_TYPE_F32, 16, 8, false, 37, 1, 512));
+
     // MoE mat-vec with an output row count that GGML_SYCL_MOE_MMV_ROWS (2, 4) does not divide
     for (ggml_type type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0}) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 37, 1, 512));
