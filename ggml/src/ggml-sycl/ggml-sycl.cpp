@@ -98,6 +98,7 @@
 #include "ggml-sycl/conv2d-dw.hpp"
 #include "ggml-sycl/conv2d-transpose.hpp"
 #include "ggml-sycl/ssm_conv.hpp"
+#include "ggml-sycl/float-types.hpp"
 #include "ggml-sycl/sycl_hw.hpp"
 #include "kq-mask-bits.hpp"
 #include "kv-soa.hpp"
@@ -3460,9 +3461,9 @@ static inline void ggml_sycl_swap(T & a, T & b) {
     b = tmp;
 }
 
-template <ggml_sort_order order>
+template <ggml_sort_order order, typename T>
 __dpct_inline__ static void
-k_argsort_f32_i32(const float *x, int *dst, const int ncols, int ncols_pad,
+k_argsort_i32(const T *x, int *dst, const int ncols, int ncols_pad,
                   const int tasks_per_thread, const sycl::nd_item<3> &item_ct1,
                   uint8_t *dpct_local) {
     // bitonic sort
@@ -3476,7 +3477,7 @@ k_argsort_f32_i32(const float *x, int *dst, const int ncols, int ncols_pad,
         }
     }
 
-    const float * x_row = x + row * ncols;
+    const T * x_row = x + row * ncols;
     auto dst_row = (int *)dpct_local;
 
     // initialize indices
@@ -3487,7 +3488,7 @@ k_argsort_f32_i32(const float *x, int *dst, const int ncols, int ncols_pad,
 
     sycl::group_barrier(item_ct1.get_group());
 
-    for (int k = 2; k <= ncols_pad; k *= 2) {
+    for (uint32_t k = 2; k <= (uint32_t) ncols_pad; k *= 2) {
         for (int j = k / 2; j > 0; j /= 2) {
             for (int i = 0; i < tasks_per_thread; i++) {
                 int col = col_index * tasks_per_thread + i;
@@ -3632,8 +3633,8 @@ static void init_argsort_indices_padded(
     idx[gid] = (int) (gid % (size_t) ncols_pad);
 }
 
-template <ggml_sort_order order>
-static void argsort_f32_i32_global_pass(const float *            x,
+template <ggml_sort_order order, typename T>
+static void argsort_i32_global_pass(const T *                x,
                                         int *                    idx,
                                         const int                ncols,
                                         const int                nrows,
@@ -3662,6 +3663,7 @@ static void argsort_f32_i32_global_pass(const float *            x,
 
     const int a = idx[pos_a];
     const int b = idx[pos_b];
+    const T * x_row = x + (size_t) row * ncols;
 
     bool do_swap = false;
 
@@ -3669,16 +3671,16 @@ static void argsort_f32_i32_global_pass(const float *            x,
         if (a >= ncols ||
             (b < ncols &&
              (order == GGML_SORT_ORDER_ASC ?
-                  x[(size_t) row * (size_t) ncols + (size_t) a] > x[(size_t) row * (size_t) ncols + (size_t) b] :
-                  x[(size_t) row * (size_t) ncols + (size_t) a] < x[(size_t) row * (size_t) ncols + (size_t) b]))) {
+                  x_row[a] > x_row[b] :
+                  x_row[a] < x_row[b]))) {
             do_swap = true;
         }
     } else {
         if (b >= ncols ||
             (a < ncols &&
              (order == GGML_SORT_ORDER_ASC ?
-                  x[(size_t) row * (size_t) ncols + (size_t) a] < x[(size_t) row * (size_t) ncols + (size_t) b] :
-                  x[(size_t) row * (size_t) ncols + (size_t) a] > x[(size_t) row * (size_t) ncols + (size_t) b]))) {
+                  x_row[a] < x_row[b] :
+                  x_row[a] > x_row[b]))) {
             do_swap = true;
         }
     }
@@ -3708,7 +3710,8 @@ static void copy_argsort_indices_unpadded(const int *              idx_padded,
     dst[(size_t) row * (size_t) ncols + (size_t) col] = idx_padded[(size_t) row * (size_t) ncols_pad + (size_t) col];
 }
 
-static void argsort_f32_i32_sycl(const float *x, int *dst, const int ncols,
+template<typename T>
+static void argsort_i32_sycl(const T *x, int *dst, const int ncols,
                                  const int nrows, ggml_sort_order order,
                                  queue_ptr stream, int device, ggml_sycl_pool & pool) {
     // bitonic sort requires ncols to be power of 2
@@ -3728,20 +3731,20 @@ static void argsort_f32_i32_sycl(const float *x, int *dst, const int ncols,
             sycl::nd_range<1>(sycl::range<1>(nblocks_padded * block_size), sycl::range<1>(block_size)),
             [=](sycl::nd_item<1> item_ct1) { init_argsort_indices_padded(idx_padded, nrows, ncols_pad, item_ct1); });
 
-        for (int k = 2; k <= ncols_pad; k *= 2) {
+        for (uint32_t k = 2; k <= (uint32_t) ncols_pad; k *= 2) {
             for (int j = k / 2; j > 0; j /= 2) {
                 if (order == GGML_SORT_ORDER_ASC) {
                     stream->parallel_for(
                         sycl::nd_range<1>(sycl::range<1>(nblocks_padded * block_size), sycl::range<1>(block_size)),
                         [=](sycl::nd_item<1> item_ct1) {
-                            argsort_f32_i32_global_pass<GGML_SORT_ORDER_ASC>(x, idx_padded, ncols, nrows, ncols_pad, j,
+                            argsort_i32_global_pass<GGML_SORT_ORDER_ASC>(x, idx_padded, ncols, nrows, ncols_pad, j,
                                                                              k, item_ct1);
                         });
                 } else if (order == GGML_SORT_ORDER_DESC) {
                     stream->parallel_for(
                         sycl::nd_range<1>(sycl::range<1>(nblocks_padded * block_size), sycl::range<1>(block_size)),
                         [=](sycl::nd_item<1> item_ct1) {
-                            argsort_f32_i32_global_pass<GGML_SORT_ORDER_DESC>(x, idx_padded, ncols, nrows, ncols_pad, j,
+                            argsort_i32_global_pass<GGML_SORT_ORDER_DESC>(x, idx_padded, ncols, nrows, ncols_pad, j,
                                                                               k, item_ct1);
                         });
                 } else {
@@ -3780,7 +3783,7 @@ static void argsort_f32_i32_sycl(const float *x, int *dst, const int ncols,
             cgh.parallel_for(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) {
-                    k_argsort_f32_i32<GGML_SORT_ORDER_ASC>(
+                    k_argsort_i32<GGML_SORT_ORDER_ASC>(
                         x, dst, ncols, ncols_pad, tasks_per_thread, item_ct1,
                         dpct_local_acc_ct1
                             .get_multi_ptr<sycl::access::decorated::no>()
@@ -3795,7 +3798,7 @@ static void argsort_f32_i32_sycl(const float *x, int *dst, const int ncols,
             cgh.parallel_for(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) {
-                    k_argsort_f32_i32<GGML_SORT_ORDER_DESC>(
+                    k_argsort_i32<GGML_SORT_ORDER_DESC>(
                         x, dst, ncols, ncols_pad, tasks_per_thread, item_ct1,
                         dpct_local_acc_ct1
                             .get_multi_ptr<sycl::access::decorated::no>()
@@ -3814,8 +3817,9 @@ static void argsort_f32_i32_sycl(const float *x, int *dst, const int ncols,
 //                      original column index through.
 // out_vals != nullptr: also emit the k winning values, for a later merge pass.
 // swap01:              emit in the output order the single-pass path uses.
-static void top_k_scan_merge_f32(
-    const float *   src_vals,
+template<typename T>
+static void top_k_scan_merge(
+    const T *       src_vals,
     const int32_t * src_map,
     const int       begin,
     const int       end,
@@ -3851,7 +3855,7 @@ static void top_k_scan_merge_f32(
     float kth = -FLT_MAX;
 
     for (int col = begin + tid; col < end; col += block_size) {
-        float val = src_vals[col];
+        float val = (float) src_vals[col];
 
         if (val > kth) {
             int pos = k - 1;
@@ -3937,9 +3941,10 @@ static void top_k_scan_merge_f32(
     }
 }
 
-static void top_k_f32_sycl(
+template<typename T>
+static void top_k_sycl(
     ggml_backend_sycl_context & ctx,
-    const float * src,
+    const T * src,
     int32_t * dst_indices,
     const int64_t ncols,
     const int64_t nrows,
@@ -3997,7 +4002,7 @@ static void top_k_f32_sycl(
                         end = (int) ncols;
                     }
 
-                    top_k_scan_merge_f32(
+                    top_k_scan_merge(
                         src + (int64_t) row * ncols, nullptr, begin, end, k, split_block,
                         shared_vals.get_multi_ptr<sycl::access::decorated::no>().get(),
                         shared_idx.get_multi_ptr<sycl::access::decorated::no>().get(),
@@ -4015,7 +4020,7 @@ static void top_k_f32_sycl(
                     const int row = item_ct1.get_group(0);
                     const size_t off = (size_t) row * nsplit * k;
 
-                    top_k_scan_merge_f32(
+                    top_k_scan_merge(
                         pv + off, pi + off, 0, nsplit * k, k, split_block,
                         shared_vals.get_multi_ptr<sycl::access::decorated::no>().get(),
                         shared_idx.get_multi_ptr<sycl::access::decorated::no>().get(),
@@ -4038,7 +4043,7 @@ static void top_k_f32_sycl(
                 const auto    grp = item_ct1.get_group();
 
                 // NaN is never preferred, and every round still has a winner since k <= ncols
-                const float x     = tid < ncols ? src[row * ncols + tid] : -INFINITY;
+                const float x     = tid < ncols ? (float) src[row * ncols + tid] : -INFINITY;
                 const float val   = sycl::isnan(x) ? -INFINITY : x;
                 bool        taken = tid >= ncols;
                 for (int i = 0; i < k; i++) {
@@ -4071,7 +4076,7 @@ static void top_k_f32_sycl(
 
                 if (row >= nrows) return;
 
-                top_k_scan_merge_f32(
+                top_k_scan_merge(
                     src + (int64_t) row * ncols, nullptr, 0, (int) ncols, k, block_size,
                     shared_vals.get_multi_ptr<sycl::access::decorated::no>().get(),
                     shared_idx.get_multi_ptr<sycl::access::decorated::no>().get(),
@@ -4080,17 +4085,18 @@ static void top_k_f32_sycl(
     });
 }
 
-static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
+template<typename T>
+static void argmax_i32_sycl(const T *x, int *dst, const int ncols,
                                const int nrows, queue_ptr stream) {
     const sycl::range<3> block_dims(1, 1, SYCL_ARGMAX_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
-    const size_t shared_mem = 256 * sizeof(float);
+    constexpr size_t shared_count = SYCL_ARGMAX_BLOCK_SIZE;
 
     stream->submit([&](sycl::handler &cgh) {
-        sycl::local_accessor<float, 1> shared_data(
-            sycl::range<1>(shared_mem/sizeof(float)), cgh);
+        sycl::local_accessor<T, 1> shared_data(
+            sycl::range<1>(shared_count), cgh);
         sycl::local_accessor<int, 1> shared_indices(
-            sycl::range<1>(shared_mem/sizeof(float)), cgh);
+            sycl::range<1>(shared_count), cgh);
 
         cgh.parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
@@ -4098,12 +4104,12 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
                 const int tid = item_ct1.get_local_id(2);
                 const int row = item_ct1.get_global_id(1);
 
-                float max_val = -INFINITY;
+                T max_val = T(-INFINITY);
                 int max_idx = -1;
 
-                for (int col = tid; col < ncols; col += 256) {
-                    float val = x[row * ncols + col];
-                    if (val > max_val) {
+                for (int64_t col = tid; col < ncols; col += SYCL_ARGMAX_BLOCK_SIZE) {
+                    const T val = x[row * ncols + col];
+                    if (val >= max_val) {
                         max_val = val;
                         max_idx = col;
                     }
@@ -4113,11 +4119,11 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
                 shared_indices[tid] = max_idx;
                 sycl::group_barrier(item_ct1.get_group());
 
-                for (int stride = 256/2; stride > 0; stride >>= 1) {
+                for (int stride = SYCL_ARGMAX_BLOCK_SIZE/2; stride > 0; stride >>= 1) {
                     if (tid < stride) {
-                        float val1 = shared_data[tid];
-                        float val2 = shared_data[tid + stride];
-                        if (val2 > val1) {
+                        const T val1 = shared_data[tid];
+                        const T val2 = shared_data[tid + stride];
+                        if (val2 > val1 || (val2 == val1 && shared_indices[tid + stride] > shared_indices[tid])) {
                             shared_data[tid] = val2;
                             shared_indices[tid] = shared_indices[tid + stride];
                         }
@@ -4620,36 +4626,43 @@ inline void ggml_sycl_op_mean(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 }
 
 
-inline void ggml_sycl_op_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+template<typename T>
+static void ggml_sycl_op_argsort_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
-    const float * src0_dd = static_cast<const float *>(dst->src[0]->data);
+    const T * src0_dd = static_cast<const T *>(dst->src[0]->data);
     int32_t *       dst_dd  = static_cast<int32_t *>(dst->data);
 
 
     const int64_t ncols = dst->src[0]->ne[0];
     const int64_t nrows = ggml_nrows(dst->src[0]);
 
+    GGML_ASSERT(ncols > 0 && ncols <= (1 << 30) && nrows <= INT32_MAX / ncols);
+
     enum ggml_sort_order order = (enum ggml_sort_order) dst->op_params[0];
 
-    argsort_f32_i32_sycl(src0_dd, (int *)dst_dd, ncols, nrows, order,
+    argsort_i32_sycl(src0_dd, (int *)dst_dd, ncols, nrows, order,
                          main_stream, ctx.device, ctx.pool());
 }
 
-static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+inline void ggml_sycl_op_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_SYCL_DISPATCH_FLOAT_TYPES(dst->src[0]->type, T,
+        ggml_sycl_op_argsort_impl<T>(ctx, dst));
+}
+
+template<typename T>
+static void ggml_sycl_op_top_k_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
     GGML_ASSERT(src0);
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_contiguous(src0));
 
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
 
-    const float * src0_dd = static_cast<const float *>(src0->data);
+    const T * src0_dd = static_cast<const T *>(src0->data);
     int32_t * dst_dd = static_cast<int32_t *>(dst->data);
 
     const int k = dst->ne[0];
@@ -4660,27 +4673,37 @@ static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * ds
     GGML_ASSERT(k <= ncols);
 
     if (k <= SYCL_TOP_K_SCAN_MERGE_MAX_K) {
-        top_k_f32_sycl(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
+        top_k_sycl(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
     } else {
         ggml_sycl_top_k_radix(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
     }
 }
 
-inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_SYCL_DISPATCH_FLOAT_TYPES(dst->src[0]->type, T,
+        ggml_sycl_op_top_k_impl<T>(ctx, dst));
+}
+
+template<typename T>
+static void ggml_sycl_op_argmax_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT( dst->type == GGML_TYPE_I32);
 
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
-    const float * src0_dd = static_cast<const float *>(dst->src[0]->data);
+    const T * src0_dd = static_cast<const T *>(dst->src[0]->data);
     int32_t *       dst_dd  = static_cast<int32_t *>(dst->data);
 
     const int64_t ncols = dst->src[0]->ne[0];
     const int64_t nrows = ggml_nrows(dst->src[0]);
     // the kernel indexes in 32-bit
-    GGML_ASSERT(ncols * nrows <= INT32_MAX);
+    GGML_ASSERT(ncols > 0 && ncols <= INT32_MAX && nrows <= INT32_MAX / ncols);
 
-    argmax_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, main_stream);
+    argmax_i32_sycl(src0_dd, dst_dd, ncols, nrows, main_stream);
+}
+
+inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    GGML_SYCL_DISPATCH_FLOAT_TYPES(dst->src[0]->type, T,
+        ggml_sycl_op_argmax_impl<T>(ctx, dst));
 }
 
 static void tri_f32_sycl(
@@ -12268,7 +12291,6 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             }
         case GGML_OP_CONCAT:
         case GGML_OP_DUP:
-        case GGML_OP_ARGMAX:
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
@@ -12348,15 +12370,22 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
             return ggml_is_contiguous(op->src[0]);
-        case GGML_OP_ARGSORT:
-            return true;
+        case GGML_OP_ARGMAX:
+        case GGML_OP_ARGSORT: {
+            const ggml_tensor * src0 = op->src[0];
+            return src0 && op->type == GGML_TYPE_I32 &&
+                ggml_sycl_float_type_supported(src0->type) && ggml_is_contiguous(src0) && src0->ne[0] > 0 &&
+                src0->ne[0] <= (op->op == GGML_OP_ARGSORT ? (1 << 30) : INT32_MAX) &&
+                ggml_nrows(src0) <= INT32_MAX / src0->ne[0];
+        }
         case GGML_OP_TOP_K: {
             const ggml_tensor * src0 = op->src[0];
             const int k = op->ne[0];
             return src0 &&
                 op->type == GGML_TYPE_I32 &&
-                src0->type == GGML_TYPE_F32 &&
+                ggml_sycl_float_type_supported(src0->type) &&
                 ggml_is_contiguous(src0) &&
+                src0->ne[0] <= INT32_MAX &&
                 k > 0 && k <= src0->ne[0];
         }
         case GGML_OP_POOL_2D:
@@ -12379,8 +12408,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return true;
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 &&
-                   op->src[0]->type == GGML_TYPE_F32 &&
-                   op->src[1]->type == GGML_TYPE_F32;
+                   ggml_sycl_float_type_supported(op->src[0]->type) &&
+                   ggml_sycl_float_type_supported(op->src[1]->type) &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                   op->src[0]->ne[0] > 0 && op->src[0]->ne[1] > 0 && op->ne[1] > 0 &&
+                   op->src[0]->ne[0] <= INT32_MAX / op->src[0]->ne[1] &&
+                   op->ne[1] <= INT32_MAX / op->src[0]->ne[1];
         case GGML_OP_ROLL:
             return op->type == GGML_TYPE_F32;
         case GGML_OP_ARANGE:

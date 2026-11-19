@@ -1,5 +1,5 @@
 #include "ssm_conv.hpp"
-#include "common.hpp"
+#include "float-types.hpp"
 #include "element_wise.hpp"
 #include "fusion.hpp"
 
@@ -10,11 +10,11 @@ using namespace sycl;
 
 // One output element of the conv. DC is d_conv as a compile-time constant (0 keeps the
 // runtime loop); unfused callers pass literal false/nullptr so the epilogue folds away.
-template <int DC>
+template <int DC, typename TX, typename TW>
 static __dpct_inline__ void ssm_conv_element(
     size_t idx,
-    const float *src_data,
-    const float *weights,
+    const TX *src_data,
+    const TW *weights,
     float *dst_data,
     int d_conv,
     int d_inner,
@@ -32,22 +32,22 @@ static __dpct_inline__ void ssm_conv_element(
     const int channel = static_cast<int>((idx / n_t) % d_inner);
     const int seq     = static_cast<int>(idx / (static_cast<size_t>(n_t) * static_cast<size_t>(d_inner)));
 
-    const float *s = src_data
+    const TX *s = src_data
         + static_cast<size_t>(seq) * static_cast<size_t>(src_stride_seq)
         + static_cast<size_t>(channel) * static_cast<size_t>(src_stride_inner)
         + static_cast<size_t>(token);
 
-    const float *c = weights + static_cast<size_t>(channel) * static_cast<size_t>(d_conv);
+    const TW *c = weights + static_cast<size_t>(channel) * static_cast<size_t>(d_conv);
 
     float sumf = 0.0f;
     if constexpr (DC > 0) {
 #pragma unroll
         for (int i0 = 0; i0 < DC; ++i0) {
-            sumf += s[i0] * c[i0];
+            sumf += static_cast<float>(s[i0]) * static_cast<float>(c[i0]);
         }
     } else {
         for (int i0 = 0; i0 < d_conv; ++i0) {
-            sumf += s[i0] * c[i0];
+            sumf += static_cast<float>(s[i0]) * static_cast<float>(c[i0]);
         }
     }
 
@@ -66,11 +66,11 @@ static __dpct_inline__ void ssm_conv_element(
 
 // FUSED=false keeps apply_silu/bias out of the kernel capture list, so the unfused launch
 // takes the pre-fusion argument list; matters at n_t == 1, where the op is launch-bound.
-template <int DC, bool FUSED>
+template <int DC, bool FUSED, typename TX, typename TW>
 static void kernel_ssm_conv_impl(
     queue &q,
-    const float *src_data,
-    const float *weights,
+    const TX *src_data,
+    const TW *weights,
     float *dst_data,
     int d_conv,
     int d_inner,
@@ -131,9 +131,9 @@ static void kernel_ssm_conv_impl(
 
 // SLM transpose tile: coalesces both the loads and the stores. The +1 pad makes the row
 // stride 33, coprime with 32 banks, so both phases are bank-conflict-free.
-template <int DC, int TT, int TC, int WG>
+template <int DC, int TT, int TC, int WG, typename TX, typename TW>
 static __dpct_inline__ void ssm_conv_tile(
-    nd_item<1> it, local_accessor<float, 1> tile, const float *src_data, const float *weights,
+    nd_item<1> it, local_accessor<float, 1> tile, const TX *src_data, const TW *weights,
     float *dst_data, int n_t, int nt_tiles, int nc_tiles, int src_stride_inner,
     int src_stride_seq, int dst_stride_token, int dst_stride_seq, bool apply_silu,
     const float *bias
@@ -153,11 +153,11 @@ static __dpct_inline__ void ssm_conv_tile(
         const int tok = t0 + ti;
         float sumf = 0.0f;
         if (tok < n_t) {
-            const float *s = src_data + static_cast<size_t>(seq) * src_stride_seq
+            const TX *s = src_data + static_cast<size_t>(seq) * src_stride_seq
                            + static_cast<size_t>(c0 + c) * src_stride_inner + tok;
-            const float *cw = weights + static_cast<size_t>(c0 + c) * DC;
+            const TW *cw = weights + static_cast<size_t>(c0 + c) * DC;
 #pragma unroll
-            for (int i = 0; i < DC; ++i) sumf += s[i] * cw[i];
+            for (int i = 0; i < DC; ++i) sumf += static_cast<float>(s[i]) * static_cast<float>(cw[i]);
             if (bias != nullptr) sumf += bias[c0 + c];
             if (apply_silu) sumf = op_silu(sumf);
         }
@@ -181,9 +181,9 @@ static __dpct_inline__ void ssm_conv_tile(
 
 // Same FUSED split as kernel_ssm_conv_impl. The fused instantiation keeps the runtime
 // apply_silu/bias branches: at n_t >= 32 they are amortized over the whole tile.
-template <int DC, bool FUSED>
+template <int DC, bool FUSED, typename TX, typename TW>
 static void kernel_ssm_conv_tiled(
-    queue &q, const float *src_data, const float *weights, float *dst_data,
+    queue &q, const TX *src_data, const TW *weights, float *dst_data,
     int d_inner, int n_t, int n_s, int src_stride_inner, int src_stride_seq,
     int dst_stride_token, int dst_stride_seq, bool apply_silu, const float *bias
 ) {
@@ -216,10 +216,11 @@ static void kernel_ssm_conv_tiled(
     }
 }
 
+template<typename TX, typename TW>
 static void kernel_ssm_conv(
     queue &q,
-    const float *src_data,
-    const float *weights,
+    const TX *src_data,
+    const TW *weights,
     float *dst_data,
     int d_conv,
     int d_inner,
@@ -276,14 +277,15 @@ static void kernel_ssm_conv(
     }
 }
 
-inline void ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst = nullptr, const float * bias = nullptr) {
+template<typename TX, typename TW>
+static void ggml_sycl_op_ssm_conv_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst = nullptr, const float * bias = nullptr) {
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
-    GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(bias == nullptr || silu_dst != nullptr);
+
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(src1));
 
     const int d_conv   = src1->ne[0];
     const int ncs      = src0->ne[0];
@@ -299,10 +301,10 @@ inline void ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
     GGML_ASSERT(dst->ne[1] == n_t);
     GGML_ASSERT(dst->ne[2] == n_s);
 
-    GGML_ASSERT(src0->nb[0] == sizeof(float));
-    GGML_ASSERT(src1->nb[0] == sizeof(float));
+    GGML_ASSERT(src0->nb[0] == sizeof(TX));
+    GGML_ASSERT(src1->nb[0] == sizeof(TW));
 
-    GGML_ASSERT(src0->nb[1] == src0->ne[0] * sizeof(float));
+    GGML_ASSERT(src0->nb[1] == src0->ne[0] * sizeof(TX));
 
     const int src_stride_inner = ncs;
     const int src_stride_seq   = ncs * d_inner;
@@ -312,8 +314,8 @@ inline void ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
     try {
         queue *q = ctx.stream();
 
-        const float *src_data = static_cast<const float *>(src0->data);
-        const float *weights  = static_cast<const float *>(src1->data);
+        const TX *src_data = static_cast<const TX *>(src0->data);
+        const TW *weights  = static_cast<const TW *>(src1->data);
         const bool apply_silu = silu_dst != nullptr;
         float *dst_data       = static_cast<float *>((silu_dst ? silu_dst : dst)->data);
 
@@ -341,6 +343,12 @@ inline void ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
         std::fprintf(stderr, "[SYCL-SSM_CONV] ERROR: %s\n", e.what());
         throw;
     }
+}
+
+static void ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst = nullptr, const float * bias = nullptr) {
+    GGML_SYCL_DISPATCH_FLOAT_TYPES(dst->src[0]->type, TX,
+        GGML_SYCL_DISPATCH_FLOAT_TYPES(dst->src[1]->type, TW,
+            ggml_sycl_op_ssm_conv_impl<TX, TW>(ctx, dst, silu_dst, bias)));
 }
 
 void ggml_sycl_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -466,7 +474,7 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
     }
 
     const ggml_tensor * weights = r.conv->src[1];
-    if (weights->type != GGML_TYPE_F32 || weights->ne[0] != state_cols + 1 || !ggml_is_contiguous(weights) ||
+    if (!ggml_sycl_float_type_supported(weights->type) || weights->ne[0] != state_cols + 1 || !ggml_is_contiguous(weights) ||
         r.conv->type != GGML_TYPE_F32) {
         return false;
     }
@@ -534,7 +542,8 @@ struct conv_window_slots {
 // output are coalesced; the window slides along the run, so each x value is loaded about once.
 // Window column w is state[w] for w < 3, else x[w - 3]. Column w of a new state is written by
 // the work-item of token max(0, w - 3), the lowest token whose window holds it.
-static void kernel_ssm_conv_window(queue & q, const float * state, const float * x, const float * weights,
+template<typename TW>
+static void kernel_ssm_conv_window(queue & q, const float * state, const float * x, const TW * weights,
                                    const float * bias, float * dst, conv_window_slots slots, int d_inner, int n_t,
                                    int n_s, int64_t st_col, int64_t st_ch, int64_t st_seq, int64_t x_tok,
                                    int64_t x_ch, int64_t x_seq, int64_t cache_seq) {
@@ -569,7 +578,7 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
         float cw[DC];
 #pragma unroll
         for (int k = 0; k < DC; ++k) {
-            cw[k] = weights[static_cast<size_t>(c) * DC + k];
+            cw[k] = static_cast<float>(weights[static_cast<size_t>(c) * DC + k]);
         }
         const float b = bias != nullptr ? bias[c] : 0.0f;
 
@@ -648,7 +657,8 @@ int ggml_sycl_conv_window_absorbs(const ggml_cgraph * cgraph, int node_idx) {
     return 0;
 }
 
-void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m) {
+template<typename TW>
+static void ggml_sycl_ssm_conv_window_impl(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m) {
     scope_op_debug_print scope_dbg_print(__func__, m.conv, /*num_src=*/2, " : fused conv window");
 
     const ggml_tensor * state = m.concat->src[0];
@@ -676,8 +686,13 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
 
     constexpr int64_t fs = sizeof(float);
     kernel_ssm_conv_window(*ctx.stream(), static_cast<const float *>(state->data),
-                           static_cast<const float *>(xt->data), static_cast<const float *>(m.conv->src[1]->data),
+                           static_cast<const float *>(xt->data), static_cast<const TW *>(m.conv->src[1]->data),
                            bias, static_cast<float *>(m.silu->data), slots, d_inner, n_t, n_s, state->nb[0] / fs,
                            state->nb[1] / fs, state->nb[2] / fs, xt->nb[0] / fs, xt->nb[1] / fs, xt->nb[2] / fs,
                            m.cpy[0]->src[1]->nb[1] / fs);
+}
+
+void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m) {
+    GGML_SYCL_DISPATCH_FLOAT_TYPES(m.conv->src[1]->type, TW,
+        ggml_sycl_ssm_conv_window_impl<TW>(ctx, m));
 }

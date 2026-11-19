@@ -2,6 +2,8 @@
 
 #include "common.hpp"
 
+#include <type_traits>
+
 // The legacy implementation uses SLM to implement sorting and top_k selection.
 // SLM is limited to 128KB on Xe, which limits how much can be sorted to k<32.
 // After a k=8, the radix selection becomes beneficial for most cases, because
@@ -14,9 +16,10 @@ constexpr int SYCL_TOP_K_SCAN_MERGE_MAX_K = 8;
 
 // Top-k of every row of src, k indices per row into dst_indices, in no particular order.
 // Picks between the one-group-per-row and the split-row kernel from the shape and the device.
+template<typename T>
 void ggml_sycl_top_k_radix(
     ggml_backend_sycl_context & ctx,
-    const float *   src,
+    const T *       src,
     int32_t *       dst_indices,
     const int64_t   ncols,
     const int64_t   nrows,
@@ -25,10 +28,10 @@ void ggml_sycl_top_k_radix(
 
 // Large-k top-k by radix select on an order-preserving unsigned key.
 //
-// The k-th largest key of a row is found by four most-significant-first passes over its
-// 8-bit digits: histogram the digit over the candidate set, walk the buckets from the
-// top, and recurse into the bucket where the running count reaches what is still
-// needed. Everything strictly above that bucket is in the top-k. A final pass emits
+// The k-th largest key of a row is found by most-significant-first passes over its 8-bit
+// digits (four for a 32-bit type, two for a 16-bit one): histogram the digit over the
+// candidate set, walk the buckets from the top, and recurse into the bucket where the
+// running count reaches what is still needed. Everything strictly above that bucket is in the top-k. A final pass emits
 // every column whose key beats the pivot, then exactly as many pivot-equal columns as
 // are still missing, so duplicate keys yield exactly k distinct indices.
 //
@@ -52,20 +55,28 @@ static constexpr int SYCL_TOP_K_RADIX_HIST_SIZE   = SYCL_TOP_K_RADIX_BUCKETS * S
 // emit counters.
 static constexpr int SYCL_TOP_K_RADIX_SLM_WORDS   = SYCL_TOP_K_RADIX_HIST_SIZE + 5;
 
-// Larger float <=> larger key. The reference comparator is a plain float '>', under which
-// -0.0 and +0.0 tie, so -0.0 is folded onto +0.0 first. NaN has no defined order in the
-// reference (its comparator is not a strict weak order on NaN); here a positive NaN keys
-// above +inf and a negative NaN below -inf, which at least makes the result deterministic.
-static inline uint32_t top_k_radix_key(float f) {
-    uint32_t u = sycl::bit_cast<uint32_t>(f);
-    if (u == 0x80000000u) {
-        u = 0u;
+// Larger value <=> larger key, on the raw bits of T: 16-bit types get 16-bit keys and need two digit passes,
+// not four. The reference comparator is a plain '>', under which -0.0 and +0.0 tie, so -0.0 is folded onto
+// +0.0 first. NaN has no defined order in the reference (its comparator is not a strict weak order on NaN);
+// here a positive NaN keys above +inf and a negative NaN below -inf, which at least makes the result deterministic.
+template<typename T>
+static constexpr int top_k_radix_key_bits = 8 * sizeof(T);
+
+template<typename T>
+static inline uint32_t top_k_radix_key(T v) {
+    static_assert(sizeof(T) == 4 || sizeof(T) == 2, "32 or 16 bit keys");
+    using U = std::conditional_t<sizeof(T) == 4, uint32_t, uint16_t>;
+    constexpr U sign = (U) 1 << (top_k_radix_key_bits<T> - 1);
+    U u = sycl::bit_cast<U>(v);
+    if (u == sign) {
+        u = 0;
     }
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return (u & sign) ? (U) ~u : (U) (u | sign);
 }
 
-static inline void top_k_radix_select_f32(
-    const float *   src,
+template<typename T>
+static inline void top_k_radix_select(
+    const T *       src,
     int32_t *       dst_idx,
     const int       ncols,
     const int       k,
@@ -97,7 +108,7 @@ static inline void top_k_radix_select_f32(
     uint32_t mask   = 0;   // which bits of prefix are fixed
     uint32_t need   = (uint32_t) k;
 
-    for (int shift = 32 - SYCL_TOP_K_RADIX_BITS; shift >= 0; shift -= SYCL_TOP_K_RADIX_BITS) {
+    for (int shift = top_k_radix_key_bits<T> - SYCL_TOP_K_RADIX_BITS; shift >= 0; shift -= SYCL_TOP_K_RADIX_BITS) {
         for (int i = tid; i < SYCL_TOP_K_RADIX_HIST_SIZE; i += block_size) {
             hist[i] = 0;
         }

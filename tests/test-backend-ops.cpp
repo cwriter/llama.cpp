@@ -244,6 +244,34 @@ static void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max) {
     ggml_backend_tensor_set(tensor, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
 }
 
+static void init_tensor_unique_rows(ggml_tensor * tensor, std::default_random_engine & rng) {
+    const ggml_type type = tensor->type;
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16);
+    for (int64_t r = 0; r < ggml_nrows(tensor); r++) {
+        std::vector<float> data(tensor->ne[0]);
+        for (int64_t i = 0; i < tensor->ne[0]; i++) {
+            if (type == GGML_TYPE_F32) {
+                data[i] = i;
+            } else {
+                // Use distinct normal values that survive the conversion to 16 bits.
+                const int first = type == GGML_TYPE_F16 ? 0x0400 : 0x0080;
+                const int count = (type == GGML_TYPE_F16 ? 0x7c00 : 0x7f80) - first;
+                GGML_ASSERT(tensor->ne[0] <= 2 * count);
+                const uint16_t bits = (first + i % count) | (i >= count ? 0x8000 : 0);
+                data[i] = type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(bits) : ggml_bf16_to_fp32({bits});
+            }
+        }
+        std::shuffle(data.begin(), data.end(), rng);
+        if (type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(tensor, data.data(), r * tensor->nb[1], data.size() * sizeof(float));
+        } else {
+            std::vector<uint8_t> converted(ggml_row_size(type, data.size()));
+            ggml_quantize_chunk(type, data.data(), converted.data(), 0, 1, data.size(), nullptr);
+            ggml_backend_tensor_set(tensor, converted.data(), r * tensor->nb[1], converted.size());
+        }
+    }
+}
+
 // generate a lower triangular matrix
 static void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
     GGML_ASSERT(tensor->type == GGML_TYPE_F32);
@@ -3222,18 +3250,21 @@ struct test_rms_norm_mul_rope : public test_case {
 struct test_argmax : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
+    const bool ties;
+    ggml_tensor * input {};
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return VARS_TO_STR3(type, ne, ties);
     }
 
     test_argmax(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {10, 100, 1, 1})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {10, 100, 1, 1}, bool ties = false)
+        : type(type), ne(ne), ties(ties) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
         ggml_set_name(a, "a");
+        input = a;
 
         ggml_tensor * out = ggml_argmax(ctx, a);
         ggml_set_name(out, "out");
@@ -3245,20 +3276,48 @@ struct test_argmax : public test_case {
         std::random_device rd;
         std::default_random_engine rng(rd());
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_F32) {
-                // initialize with unique values to avoid ties
+            if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) {
+                if (!ties) {
+                    init_tensor_unique_rows(t, rng);
+                    continue;
+                }
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
                     std::vector<float> data(t->ne[0]);
-                    for (int i = 0; i < t->ne[0]; i++) {
-                        data[i] = i;
+                    for (int64_t i = 0; i < t->ne[0]; i++) {
+                        data[i] = type != GGML_TYPE_F32 && r % 2 == 0 ? -INFINITY : float(i % 3);
                     }
-                    std::shuffle(data.begin(), data.end(), rng);
-                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+                    std::vector<uint8_t> converted(ggml_row_size(t->type, data.size()));
+                    ggml_quantize_chunk(t->type, data.data(), converted.data(), 0, 1, data.size(), nullptr);
+                    ggml_backend_tensor_set(t, converted.data(), r * t->nb[1], converted.size());
                 }
             } else {
                 init_tensor_uniform(t);
             }
         }
+    }
+
+    bool run_whole_graph() override { return ties; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (!ties) {
+            return test_case::err(a, b, n);
+        }
+        const std::vector<float> values = tensor_to_float(input);
+        const int64_t cols = input->ne[0];
+        GGML_ASSERT(n == (size_t) ggml_nrows(input));
+        for (size_t r = 0; r < n; r++) {
+            const auto row = values.begin() + r * cols;
+            const float max = *std::max_element(row, row + cols);
+            for (float index : {a[r], b[r]}) {
+                if (!(index >= 0 && index < cols && index == std::floor(index))) {
+                    return INFINITY;
+                }
+                if (row[(int64_t) index] != max) {
+                    return INFINITY;
+                }
+            }
+        }
+        return 0.0;
     }
 
     double max_nmse_err() override {
@@ -5093,21 +5152,22 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
     const ggml_type type;
+    const ggml_type type_b;
     const std::array<int64_t, 4> ne_a;
     const std::array<int64_t, 4> ne_b;
 
     std::string vars() override {
-        return VARS_TO_STR3(type, ne_a, ne_b);
+        return VARS_TO_STR4(type, ne_a, ne_b, type_b);
     }
 
     test_ssm_conv(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {10, 10, 10, 1},
-            std::array<int64_t, 4> ne_b = {3, 3, 1, 1})
-        : type(type), ne_a(ne_a), ne_b(ne_b) {}
+            std::array<int64_t, 4> ne_b = {3, 3, 1, 1}, ggml_type type_b = GGML_TYPE_COUNT)
+        : type(type), type_b(type_b == GGML_TYPE_COUNT ? type : type_b), ne_a(ne_a), ne_b(ne_b) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a   = ggml_new_tensor(ctx, type, 4, ne_a.data());
-        ggml_tensor * b   = ggml_new_tensor(ctx, type, 4, ne_b.data());
+        ggml_tensor * b   = ggml_new_tensor(ctx, type_b, 4, ne_b.data());
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
         return out;
     }
@@ -5116,6 +5176,7 @@ struct test_ssm_conv : public test_case {
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
+    const ggml_type type_b;
     const std::array<int64_t, 4> ne_a;
     const std::array<int64_t, 4> ne_b;
     const bool fuse_bias;
@@ -5128,23 +5189,23 @@ struct test_ssm_conv_bias_silu : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne_a, ne_b, fuse_bias);
+        return VARS_TO_STR5(type, ne_a, ne_b, fuse_bias, type_b);
     }
 
     test_ssm_conv_bias_silu(ggml_type type, std::array<int64_t, 4> ne_a, std::array<int64_t, 4> ne_b,
-            bool fuse_bias)
-        : type(type), ne_a(ne_a), ne_b(ne_b), fuse_bias(fuse_bias) {}
+            bool fuse_bias, ggml_type type_b = GGML_TYPE_COUNT)
+        : type(type), type_b(type_b == GGML_TYPE_COUNT ? type : type_b), ne_a(ne_a), ne_b(ne_b), fuse_bias(fuse_bias) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne_a.data());
-        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne_b.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, type_b, 4, ne_b.data());
         ggml_set_name(a, "a");
         ggml_set_name(b, "b");
 
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
 
         if (fuse_bias) {
-            ggml_tensor * bias = ggml_new_tensor_1d(ctx, type, out->ne[0]);
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, out->ne[0]);
             ggml_set_name(bias, "bias");
             out = ggml_add(ctx, out, bias);
         }
@@ -5166,6 +5227,7 @@ struct test_ssm_conv_window : public test_case {
     const bool    gather;  // state read from the cache by get_rows, as build_rs does
     const bool    bias;
     const bool    cont;    // tail copied through a cont, as before #31443; qwen4exp now copies the view
+    const ggml_type type_w;
     std::vector<ggml_tensor *> outputs;
 
     std::string op_desc(ggml_tensor * t) override {
@@ -5178,12 +5240,12 @@ struct test_ssm_conv_window : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
 
     std::string vars() override {
-        return VARS_TO_STR7(channels, n_t, n_seqs, n_slots, gather, bias, cont);
+        return VARS_TO_STR8(channels, n_t, n_seqs, n_slots, gather, bias, cont, type_w);
     }
 
     test_ssm_conv_window(int64_t channels, int64_t n_t, int64_t n_seqs = 1, int64_t n_slots = 1, bool gather = true,
-            bool bias = false, bool cont = false)
-        : channels(channels), n_t(n_t), n_seqs(n_seqs), n_slots(n_slots), gather(gather), bias(bias), cont(cont) {}
+            bool bias = false, bool cont = false, ggml_type type_w = GGML_TYPE_F32)
+        : channels(channels), n_t(n_t), n_seqs(n_seqs), n_slots(n_slots), gather(gather), bias(bias), cont(cont), type_w(type_w) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t state_cols = 3;
@@ -5220,7 +5282,7 @@ struct test_ssm_conv_window : public test_case {
             outputs.push_back(cpy);
         }
 
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_cols + 1, channels);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type_w, state_cols + 1, channels);
         ggml_tensor * out = ggml_ssm_conv(ctx, conv_input, w);
         if (bias) {
             out = ggml_add(ctx, out, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels));
@@ -8375,17 +8437,9 @@ struct test_argsort : public test_case {
                     data[i] = rand();
                 }
                 std::shuffle(data.begin(), data.end(), rng);
-                ggml_backend_tensor_set(t, data.data(), 0, ne[0]*ne[1]*ne[2]*ne[3] * sizeof(int));
-            } else if (t->type == GGML_TYPE_F32) {
-                // initialize with unique values to avoid ties
-                for (int64_t r = 0; r < ggml_nrows(t); r++) {
-                    std::vector<float> data(t->ne[0]);
-                    for (int i = 0; i < t->ne[0]; i++) {
-                        data[i] = i;
-                    }
-                    std::shuffle(data.begin(), data.end(), rng);
-                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
-                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) {
+                init_tensor_unique_rows(t, rng);
             } else {
                 GGML_ABORT("fatal error");
             }
@@ -8453,9 +8507,7 @@ struct test_top_k : public test_case {
         // the same. The logic for ties could work for non-ties, but only for
         // the output tensor, not for the sentinel tensors.
         if (ties) {
-            std::vector<float> src(ggml_nelements(input));
-
-            ggml_backend_tensor_get(input, src.data(), 0, ggml_nelements(input) * ggml_type_size(type));
+            std::vector<float> src = tensor_to_float(input);
 
             double diff = 0.0f;
 
@@ -8473,10 +8525,17 @@ struct test_top_k : public test_case {
                 }
                 // The src values for each row should match.
                 for (int64_t c = 0; c < k; c++) {
+                    if (ia[c] < 0 || ia[c] >= cols || ib[c] < 0 || ib[c] >= cols) {
+                        return INFINITY;
+                    }
                     asrc[c] = src[r * cols + ia[c]];
                     bsrc[c] = src[r * cols + ib[c]];
                 }
-                diff += jdst(asrc.data(), bsrc.data(), k);
+                std::sort(asrc.begin(), asrc.end());
+                std::sort(bsrc.begin(), bsrc.end());
+                if (asrc != bsrc) {
+                    diff += 1;
+                }
                 // There should be no duplicate indices
                 std::sort(ia.begin(), ia.end());
                 std::sort(ib.begin(), ib.end());
@@ -8528,7 +8587,12 @@ struct test_top_k : public test_case {
             for (int64_t r = 0; r < ggml_nrows(t); r++) {
                 std::vector<float> data(t->ne[0]);
                 for (int i = 0; i < t->ne[0]; i++) {
-                    if (ties) {
+                    if (type != GGML_TYPE_F32) {
+                        data[i] = (float) (i % 64 - 32);
+                        if (data[i] == 0.0f && i % 128 == 32) {
+                            data[i] = -0.0f;
+                        }
+                    } else if (ties) {
                         // integer division to introduce duplicates
                         data[i] = i / tie_denom;
                     } else {
@@ -8536,7 +8600,13 @@ struct test_top_k : public test_case {
                     }
                 }
                 std::shuffle(data.begin(), data.end(), rng);
-                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+                if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) {
+                    std::vector<uint8_t> converted(ggml_row_size(t->type, t->ne[0]));
+                    ggml_quantize_chunk(t->type, data.data(), converted.data(), 0, 1, t->ne[0], nullptr);
+                    ggml_backend_tensor_set(t, converted.data(), r * t->nb[1], converted.size());
+                } else {
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+                }
             }
         }
     }
@@ -8546,8 +8616,8 @@ struct test_top_k : public test_case {
 // than k +inf (none for k = 1, so the expected indices are unique) and many
 // -inf (masked tokens)
 struct test_top_k_inf : public test_top_k {
-    test_top_k_inf(std::array<int64_t, 4> ne, int k)
-        : test_top_k(GGML_TYPE_F32, ne, k, false) {}
+    test_top_k_inf(std::array<int64_t, 4> ne, int k, ggml_type type = GGML_TYPE_F32)
+        : test_top_k(type, ne, k, type != GGML_TYPE_F32) {}
 
     std::string vars() override {
         return test_top_k::vars() + ",inf=1";
@@ -8564,7 +8634,7 @@ struct test_top_k_inf : public test_top_k {
             for (int64_t r = 0; r < ggml_nrows(t); r++) {
                 std::vector<float> data(t->ne[0]);
                 for (int i = 0; i < t->ne[0]; i++) {
-                    data[i] = -1.0f - i;
+                    data[i] = -1.0f - (type == GGML_TYPE_F32 ? i : i % 64);
                 }
                 std::shuffle(data.begin(), data.end(), rng);
                 const int n_pinf = k / 2;
@@ -8576,7 +8646,13 @@ struct test_top_k_inf : public test_top_k {
                     }
                 }
                 std::shuffle(data.begin(), data.end(), rng);
-                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+                if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) {
+                    std::vector<uint8_t> converted(ggml_row_size(t->type, t->ne[0]));
+                    ggml_quantize_chunk(t->type, data.data(), converted.data(), 0, 1, t->ne[0], nullptr);
+                    ggml_backend_tensor_set(t, converted.data(), r * t->nb[1], converted.size());
+                } else {
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+                }
             }
         }
     }
@@ -13362,6 +13438,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_count_equal(GGML_TYPE_F32, {4, 5000, 1, 1}, same_src));
     }
 
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t n : {1, 31, 129, 255, 256, 257, 1025}) {
+            test_cases.emplace_back(new test_argmax(type, {n, 3, 1, 1}));
+        }
+    }
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t n : {1, 257, 1025}) {
+            test_cases.emplace_back(new test_argmax(type, {n, 3, 1, 1}, true));
+        }
+    }
+
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,    1, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,  513, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}));
@@ -13802,6 +13889,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_rms_norm_mul_rope({n, 2, 3, 1}, 1e-6f, false, false, true, mode, true, true, GGML_TYPE_F16, true, truncate));
                 for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
                     test_cases.emplace_back(new test_rms_norm_mul_rope({n, 2, 3, 1}, 1e-6f, false, true, true, mode, true, true, type, true, truncate));
+                }
+            }
+        }
+    }
+
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+            for (int64_t d_conv : {3, 4}) {
+                for (int64_t n_t : {1, 33}) {
+                    const int64_t channels = d_conv == 4 ? 32 : 17;
+                    const std::array<int64_t, 4> ne_a = {d_conv - 1 + n_t, channels, 2, 1};
+                    const std::array<int64_t, 4> ne_b = {d_conv, channels, 1, 1};
+                    test_cases.emplace_back(new test_ssm_conv(type, ne_a, ne_b, type_b));
+                    for (bool bias : {false, true}) {
+                        test_cases.emplace_back(new test_ssm_conv_bias_silu(type, ne_a, ne_b, bias, type_b));
+                    }
+                }
+            }
+        }
+    }
+    for (ggml_type type_w : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t n_t : {1, 33}) {
+            for (bool gather : {false, true}) {
+                for (bool bias : {false, true}) {
+                    test_cases.emplace_back(new test_ssm_conv_window(33, n_t, 2, 2, gather, bias, bias, type_w));
                 }
             }
         }
@@ -15050,6 +15162,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // Empty src0
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {0, 64, 1, 1}, 33, 0, 16));
 
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
+            for (int64_t n : {1, 31, 257, 1025, 32769}) {
+                test_cases.emplace_back(new test_argsort(type, {n, 2, 2, 1}, order));
+            }
+        }
+    }
+
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
         for (uint32_t i = 4; i <= 1024*1024; i *= 2) {
             test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {i-1, 1, 1, 1}));
@@ -15076,6 +15196,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int k : {1, 10, 40}) {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));
+    }
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_top_k(type, {32, 2, 1, 1}, 1));
+        test_cases.emplace_back(new test_top_k(type, {32, 2, 1, 1}, 9));
+        for (int n = 1; n <= 4; ++n) {
+            for (int k = 1; k <= n; ++k) {
+                test_cases.emplace_back(new test_top_k(type, {n, 2, 1, 1}, k, true));
+            }
+        }
+        test_cases.emplace_back(new test_top_k(type, {128, 2, 1, 1}, 128, true));
+        for (int k : {1, 8, 9, 40}) {
+            for (int n : {128, 4099, 8193, 65537}) {
+                test_cases.emplace_back(new test_top_k(type, {n, 2, 1, 1}, k, true));
+            }
+            test_cases.emplace_back(new test_top_k_inf({65537, 1, 1, 1}, k, type));
+        }
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));

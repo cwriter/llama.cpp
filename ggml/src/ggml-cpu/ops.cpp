@@ -11,6 +11,28 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <type_traits>
+
+#define GGML_CPU_FLOAT_TYPES(M, ...) \
+    M(GGML_TYPE_F32, float, __VA_ARGS__) \
+    M(GGML_TYPE_F16, ggml_fp16_t, __VA_ARGS__) \
+    M(GGML_TYPE_BF16, ggml_bf16_t, __VA_ARGS__)
+
+#define GGML_CPU_FLOAT_TYPE_CASE(TYPE, CPP_TYPE, TYPE_NAME, ...) \
+    case TYPE: { using TYPE_NAME = CPP_TYPE; __VA_ARGS__; } break;
+
+#define GGML_CPU_DISPATCH_FLOAT_TYPES(TYPE, TYPE_NAME, ...) \
+    do { \
+        switch (TYPE) { \
+            GGML_CPU_FLOAT_TYPES(GGML_CPU_FLOAT_TYPE_CASE, TYPE_NAME, __VA_ARGS__) \
+            default: GGML_ABORT("unsupported float type %s", ggml_type_name(TYPE)); \
+        } \
+    } while (0)
+
+template<typename T>
+static inline float load_f32(const void * data, int64_t i) {
+    return type_conversion_table<T>::to_f32(((const T *) data)[i]);
+}
 
 // ggml_compute_forward_dup
 
@@ -1597,7 +1619,8 @@ void ggml_compute_forward_mean(
 
 // ggml_compute_forward_argmax
 
-static void ggml_compute_forward_argmax_f32(
+template<typename T>
+static void ggml_compute_forward_argmax_impl(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
@@ -1607,8 +1630,8 @@ static void ggml_compute_forward_argmax_f32(
         return;
     }
 
-    assert(src0->nb[0] == sizeof(float));
-    assert(dst->nb[0] == sizeof(float));
+    GGML_ASSERT(src0->nb[0] == sizeof(T));
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->nb[0] == sizeof(int32_t));
 
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
@@ -1617,30 +1640,28 @@ static void ggml_compute_forward_argmax_f32(
     const size_t nb0 = dst->nb[0];
 
     for (int64_t i1 = 0; i1 < ne01; i1++) {
-        float * src = (float *) ((char *) src0->data + i1*nb01);
+        const void * src = (const char *) src0->data + i1*nb01;
         int32_t * dst_ = (int32_t *) ((char *)  dst->data + i1*nb0);
         int v = 0;
-        ggml_vec_argmax_f32(ne00, &v, src);
+        if constexpr (std::is_same_v<T, float>) {
+            ggml_vec_argmax_f32(ne00, &v, (const float *) src);
+        } else {
+            float max = -INFINITY;
+            for (int64_t i = 0; i < ne00; i++) {
+                const float value = load_f32<T>(src, i);
+                if (value >= max) {
+                    max = value;
+                    v = i;
+                }
+            }
+        }
         dst_[0] = v;
     }
 }
 
-void ggml_compute_forward_argmax(
-        const ggml_compute_params * params,
-        ggml_tensor * dst) {
-
-    const ggml_tensor * src0 = dst->src[0];
-
-    switch (src0->type) {
-        case GGML_TYPE_F32:
-            {
-                ggml_compute_forward_argmax_f32(params, dst);
-            } break;
-        default:
-            {
-                GGML_ABORT("fatal error");
-            }
-    }
+void ggml_compute_forward_argmax(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_CPU_DISPATCH_FLOAT_TYPES(dst->src[0]->type, T,
+        ggml_compute_forward_argmax_impl<T>(params, dst));
 }
 
 // ggml_compute_forward_count_equal
@@ -8798,19 +8819,20 @@ void ggml_compute_forward_timestep_embedding(
 
 // ggml_compute_forward_argsort
 
-template<enum ggml_sort_order order>
+template<typename T, ggml_sort_order order>
 struct cmp_argsort {
-    const float * data;
+    const void * data;
     bool operator()(int32_t a, int32_t b) const {
         if constexpr (order == GGML_SORT_ORDER_ASC) {
-            return data[a] < data[b];
+            return load_f32<T>(data, a) < load_f32<T>(data, b);
         } else {
-            return data[a] > data[b];
+            return load_f32<T>(data, a) > load_f32<T>(data, b);
         }
     }
 };
 
-static void ggml_compute_forward_argsort_f32(
+template<typename T>
+static void ggml_compute_forward_argsort_impl(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
 
@@ -8818,7 +8840,8 @@ static void ggml_compute_forward_argsort_f32(
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
-    GGML_ASSERT(nb0 == sizeof(float));
+    GGML_ASSERT(nb00 == sizeof(T));
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && nb0 == sizeof(int32_t));
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -8828,7 +8851,7 @@ static void ggml_compute_forward_argsort_f32(
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
 
     for (int64_t i = ith; i < nr; i += nth) {
-        const float * src_data = (float *)((char *) src0->data + i*nb01);
+        const void * src_data = (const char *) src0->data + i*nb01;
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
@@ -8838,11 +8861,11 @@ static void ggml_compute_forward_argsort_f32(
 
         switch (order) {
             case GGML_SORT_ORDER_ASC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_ASC>{src_data});
+                std::sort(dst_data, dst_data + ne0, cmp_argsort<T, GGML_SORT_ORDER_ASC>{src_data});
                 break;
 
             case GGML_SORT_ORDER_DESC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_DESC>{src_data});
+                std::sort(dst_data, dst_data + ne0, cmp_argsort<T, GGML_SORT_ORDER_DESC>{src_data});
                 break;
 
             default:
@@ -8851,34 +8874,23 @@ static void ggml_compute_forward_argsort_f32(
     }
 }
 
-void ggml_compute_forward_argsort(
-    const ggml_compute_params * params,
-    ggml_tensor * dst) {
-
-    const ggml_tensor * src0 = dst->src[0];
-
-    switch (src0->type) {
-        case GGML_TYPE_F32:
-            {
-                ggml_compute_forward_argsort_f32(params, dst);
-            } break;
-        default:
-            {
-                GGML_ABORT("fatal error");
-            }
-    }
+void ggml_compute_forward_argsort(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_CPU_DISPATCH_FLOAT_TYPES(dst->src[0]->type, T,
+        ggml_compute_forward_argsort_impl<T>(params, dst));
 }
 
 // ggml_compute_forward_top_k
 
+template<typename T>
 struct cmp_top_k {
-    const float * data;
+    const void * data;
     bool operator()(int32_t a, int32_t b) const {
-        return data[a] > data[b];
+        return load_f32<T>(data, a) > load_f32<T>(data, b);
     }
 };
 
-static void ggml_compute_forward_top_k_f32(
+template<typename T>
+static void ggml_compute_forward_top_k_impl(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
 
@@ -8886,7 +8898,8 @@ static void ggml_compute_forward_top_k_f32(
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
-    GGML_ASSERT(nb0 == sizeof(float));
+    GGML_ASSERT(nb00 == sizeof(T));
+    GGML_ASSERT(nb0 == sizeof(int32_t));
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -8898,13 +8911,13 @@ static void ggml_compute_forward_top_k_f32(
     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
     for (int64_t i = ith; i < nr; i += nth) {
-        const float * src_data = (float *)((char *) src0->data + i*nb01);
+        const void * src_data = (const char *) src0->data + i*nb01;
 
         for (int64_t j = 0; j < ne00; j++) {
             tmp[j] = j;
         }
 
-        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k<T>{src_data});
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
@@ -8917,22 +8930,9 @@ static void ggml_compute_forward_top_k_f32(
     }
 }
 
-void ggml_compute_forward_top_k(
-    const ggml_compute_params * params,
-    ggml_tensor * dst) {
-
-    const ggml_tensor * src0 = dst->src[0];
-
-    switch (src0->type) {
-        case GGML_TYPE_F32:
-            {
-                ggml_compute_forward_top_k_f32(params, dst);
-            } break;
-        default:
-            {
-                GGML_ABORT("fatal error");
-            }
-    }
+void ggml_compute_forward_top_k(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_CPU_DISPATCH_FLOAT_TYPES(dst->src[0]->type, T,
+        ggml_compute_forward_top_k_impl<T>(params, dst));
 }
 
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
@@ -10019,7 +10019,8 @@ void ggml_compute_forward_flash_attn_back(
 
 // ggml_compute_forward_ssm_conv
 
-static void ggml_compute_forward_ssm_conv_f32(
+template<typename TX, typename TW>
+static void ggml_compute_forward_ssm_conv_impl(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0]; // conv_x
@@ -10035,9 +10036,10 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int n_s =  dst->ne[2]; // number of sequences in the batch
 
     GGML_ASSERT( dst->ne[0] == nr);
-    GGML_ASSERT(src0->nb[0] == sizeof(float));
-    GGML_ASSERT(src1->nb[0] == sizeof(float));
-    GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float));
+    GGML_ASSERT(src0->nb[0] == sizeof(TX));
+    GGML_ASSERT(src1->nb[0] == sizeof(TW));
+    GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(TX));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -10051,8 +10053,8 @@ static void ggml_compute_forward_ssm_conv_f32(
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
             // sliding window
-            const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
-            const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
+            const void * s = ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
+            const void * c = ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
             float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
 
             // TODO: transpose the output for smaller strides for big batches?
@@ -10064,7 +10066,7 @@ static void ggml_compute_forward_ssm_conv_f32(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                    sumf += load_f32<TX>(s, i0 + i1*ncs) * load_f32<TW>(c, i0 + i1*nc);
                 }
                 x[i1] = sumf;
             }
@@ -10072,19 +10074,10 @@ static void ggml_compute_forward_ssm_conv_f32(
     }
 }
 
-void ggml_compute_forward_ssm_conv(
-        const ggml_compute_params * params,
-        ggml_tensor * dst) {
-    switch (dst->src[0]->type) {
-        case GGML_TYPE_F32:
-            {
-                ggml_compute_forward_ssm_conv_f32(params, dst);
-            } break;
-        default:
-            {
-                GGML_ABORT("fatal error");
-            }
-    }
+void ggml_compute_forward_ssm_conv(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_CPU_DISPATCH_FLOAT_TYPES(dst->src[0]->type, TX,
+        GGML_CPU_DISPATCH_FLOAT_TYPES(dst->src[1]->type, TW,
+            ggml_compute_forward_ssm_conv_impl<TX, TW>(params, dst)));
 }
 
 // ggml_compute_forward_ssm_scan

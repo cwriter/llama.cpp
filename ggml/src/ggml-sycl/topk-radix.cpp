@@ -5,9 +5,10 @@
 #include <algorithm>
 
 
-static void top_k_radix_f32_sycl(
+template<typename T>
+static void top_k_radix_sycl(
     ggml_backend_sycl_context & ctx,
-    const float * src,
+    const T * src,
     int32_t * dst_indices,
     const int64_t ncols,
     const int64_t nrows,
@@ -33,7 +34,7 @@ static void top_k_radix_f32_sycl(
             [=](sycl::nd_item<1> item_ct1) {
                 const int row = item_ct1.get_group(0);
 
-                top_k_radix_select_f32(
+                top_k_radix_select(
                     src + (int64_t) row * ncols, dst_indices + (int64_t) row * k,
                     (int) ncols, k,
                     slm.get_multi_ptr<sycl::access::decorated::no>().get(),
@@ -55,7 +56,7 @@ static void top_k_radix_f32_sycl(
 // does the scan for the row and clears the histogram for the next pass, which keeps the
 // launch count at one per digit rather than two.
 //
-// Running all four digits unconditionally costs nothing in correctness: once a bucket
+// Running every digit unconditionally costs nothing in correctness: once a bucket
 // holds exactly the elements still needed, later digits only extend the prefix, and the
 // count of columns above that longer prefix grows by exactly as much as `need` shrinks.
 // The emit below therefore stays exact whatever pass the answer settled on.
@@ -79,7 +80,7 @@ static constexpr int SYCL_TOP_K_RADIX_ROW_WORDS  = SYCL_TOP_K_RADIX_BUCKETS + 6;
 // on Xe2 and lands in the flat region on Xe-HPG. It is the one number here that a correct
 // core count would remove; it was tuned on Xe2 and has not been measured on Xe-HPG.
 static constexpr int SYCL_TOP_K_RADIX_GROUPS_PER_NSM = 2;
-// Splitting trades one kernel for five. Below the width at which the single-group kernel
+// Splitting trades one kernel for five (three for 16-bit types). Below the width at which the single-group kernel
 // runs longer than those four extra launches, it wins on its own; measured break-even on
 // this device sits just under 64K columns.
 static constexpr int SYCL_TOP_K_RADIX_MIN_SPLIT_COLS = 65536;
@@ -105,8 +106,9 @@ using top_k_radix_gatomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relax
                                              sycl::memory_scope::device,
                                              sycl::access::address_space::global_space>;
 
-static void top_k_radix_split_pass_f32(
-    const float *   src,
+template<typename T>
+static void top_k_radix_split_pass(
+    const T *       src,
     uint32_t *      state,
     const int       ncols,
     const int       k,
@@ -214,8 +216,9 @@ static void top_k_radix_split_pass_f32(
     }
 }
 
-static void top_k_radix_split_emit_f32(
-    const float *   src,
+template<typename T>
+static void top_k_radix_split_emit(
+    const T *       src,
     int32_t *       dst_idx,
     uint32_t *      state,
     const int       ncols,
@@ -298,9 +301,10 @@ static void top_k_radix_split_emit_f32(
     }
 }
 
-static void top_k_radix_split_f32_sycl(
+template<typename T>
+static void top_k_radix_split_sycl(
     ggml_backend_sycl_context & ctx,
-    const float * src,
+    const T * src,
     int32_t * dst_indices,
     const int64_t ncols,
     const int64_t nrows,
@@ -327,7 +331,7 @@ static void top_k_radix_split_f32_sycl(
     const sycl::range<1> grid_dims(nrows * nparts);
 
     bool first = true;
-    for (int shift = 32 - SYCL_TOP_K_RADIX_BITS; shift >= 0; shift -= SYCL_TOP_K_RADIX_BITS) {
+    for (int shift = top_k_radix_key_bits<T> - SYCL_TOP_K_RADIX_BITS; shift >= 0; shift -= SYCL_TOP_K_RADIX_BITS) {
         const bool is_first = first;
         first = false;
         main_stream->submit([&](sycl::handler &cgh) {
@@ -340,7 +344,7 @@ static void top_k_radix_split_f32_sycl(
                     const int row  = g / nparts;
                     const int part = g % nparts;
 
-                    top_k_radix_split_pass_f32(
+                    top_k_radix_split_pass(
                         src + (int64_t) row * ncols,
                         state + (int64_t) row * SYCL_TOP_K_RADIX_ROW_WORDS,
                         (int) ncols, k, shift, is_first, part, nparts,
@@ -360,7 +364,7 @@ static void top_k_radix_split_f32_sycl(
                 const int row  = g / nparts;
                 const int part = g % nparts;
 
-                top_k_radix_split_emit_f32(
+                top_k_radix_split_emit(
                     src + (int64_t) row * ncols,
                     dst_indices + (int64_t) row * k,
                     state + (int64_t) row * SYCL_TOP_K_RADIX_ROW_WORDS,
@@ -371,9 +375,10 @@ static void top_k_radix_split_f32_sycl(
     });
 }
 
+template<typename T>
 void ggml_sycl_top_k_radix(
     ggml_backend_sycl_context & ctx,
-    const float *   src,
+    const T *       src,
     int32_t *       dst_indices,
     const int64_t   ncols,
     const int64_t   nrows,
@@ -382,8 +387,14 @@ void ggml_sycl_top_k_radix(
 ) {
     const int nparts = top_k_radix_split_groups(ctx.device, ncols, nrows);
     if (nparts > 1) {
-        top_k_radix_split_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, nparts, main_stream);
+        top_k_radix_split_sycl(ctx, src, dst_indices, ncols, nrows, k, nparts, main_stream);
     } else {
-        top_k_radix_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, main_stream);
+        top_k_radix_sycl(ctx, src, dst_indices, ncols, nrows, k, main_stream);
     }
 }
+
+template void ggml_sycl_top_k_radix<float>(ggml_backend_sycl_context &, const float *, int32_t *, int64_t, int64_t, int, dpct::queue_ptr);
+template void ggml_sycl_top_k_radix<sycl::half>(ggml_backend_sycl_context &, const sycl::half *, int32_t *, int64_t, int64_t, int, dpct::queue_ptr);
+#ifdef GGML_SYCL_HAS_BF16
+template void ggml_sycl_top_k_radix<sycl::ext::oneapi::bfloat16>(ggml_backend_sycl_context &, const sycl::ext::oneapi::bfloat16 *, int32_t *, int64_t, int64_t, int, dpct::queue_ptr);
+#endif

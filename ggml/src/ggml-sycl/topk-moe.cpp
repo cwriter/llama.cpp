@@ -258,7 +258,7 @@ static void topk_moe_radix_kernel(const float * __restrict__ logits,
     weights += (size_t) n_expert_used * row;
     ids     += (size_t) n_experts * row;  // ids row stride is n_experts (matches the argsort tensor)
 
-    top_k_radix_select_f32(logits, ids, n_experts, n_expert_used, slm, item_ct1);
+    top_k_radix_select(logits, ids, n_experts, n_expert_used, slm, item_ct1);
     // ids is global memory filled by the whole group; the gather below crosses lanes.
     sycl::group_barrier(item_ct1.get_group());
 
