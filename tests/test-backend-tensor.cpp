@@ -441,6 +441,8 @@ static ggml_backend_buffer_type_t mock_buft(void) {
             /* .get_max_size     = */ NULL,
             /* .get_alloc_size   = */ NULL,
             /* .get_alloc_size_n = */ NULL,
+            /* .get_max_alloc_size = */ NULL,
+            /* .set_tensor_is_copy = */ NULL,
             /* .is_host          = */ mock_buft_is_host,
         },
         /* .device  = */ NULL,
