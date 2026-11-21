@@ -695,9 +695,8 @@ static void ggml_check_sycl() try {
                       (g_ggml_sycl_fuse_types & GGML_SYCL_FUSE_FLAT_BATCH)  != 0);
         GGML_LOG_INFO("  GGML_SYCL_FLOAT_COMMUTATIVE: %d\n", g_ggml_sycl_float_commutative);
         GGML_LOG_INFO("  GGML_SYCL_KV_SOA: %d\n", g_ggml_sycl_kv_soa);
-        GGML_LOG_INFO("  GGML_SYCL_KQ_MASK_BITS: %d (pack=%d tail=%d compact=%d)\n", g_ggml_sycl_kq_mask_bits,
-                      g_ggml_sycl_kq_mask_bits ? 1 : 0, (g_ggml_sycl_kq_mask_bits & 2) ? 1 : 0,
-                      (g_ggml_sycl_kq_mask_bits & 4) ? 1 : 0);
+        GGML_LOG_INFO("  GGML_SYCL_KQ_MASK_BITS: %d (pack=%d tail=%d)\n", g_ggml_sycl_kq_mask_bits,
+                      g_ggml_sycl_kq_mask_bits ? 1 : 0, (g_ggml_sycl_kq_mask_bits & 2) ? 1 : 0);
         GGML_LOG_INFO("  GGML_SYCL_MOE_MMV_ROWS: %d\n", g_ggml_sycl_moe_mmv_rows);
         GGML_LOG_INFO("  GGML_SYCL_MOE_ESIMD: %d\n", g_ggml_sycl_moe_esimd);
         GGML_LOG_INFO("  GGML_SYCL_Q8_0_MMV_TAIL: %d\n", g_ggml_sycl_q8_0_mmv_tail);
@@ -1420,13 +1419,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
             data = mask_buf.data();
             size = mask_buf.size();
         } else {
-            // a value one bit cannot hold: this upload stays dense, and its readers see that.
-            // Later allocations stay dense too, but one already compacted has no room for it
-            ggml_sycl_kq_mask_compact_veto("an upload holds values other than 0 and -inf", tensor->name);
-            if (ggml_sycl_kq_mask_is_compact(tensor)) {
-                GGML_ABORT("compact KQ mask %s was handed values other than 0 and -inf; "
-                           "run without GGML_SYCL_KQ_MASK_BITS bit 2", tensor->name);
-            }
+            // a value one bit cannot hold: this upload stays dense, and its readers see that
             static_cast<ggml_tensor_extra_gpu *>(tensor->extra)->optimized_feature.layout.kind =
                 GGML_SYCL_LAYOUT_CANONICAL;
         }
@@ -1673,7 +1666,7 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     ggml_sycl_set_device(ctx->device);
     auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
 
-    // a packed mask holds fewer bytes than size, and a compact one has no more allocated
+    // a packed mask holds fewer bytes than size
     if (!bits && !ggml_sycl_buffer_download_staged(ctx, (char *) data, (const char *) tensor->data + offset, size, soa)) {
         SYCL_CHECK(CHECK_TRY_ERROR(stream.memcpy(data, (const char *) tensor->data + offset, size).wait()));
 
@@ -1888,7 +1881,7 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         }
         if (src_bits) {
             size = ggml_sycl_kq_mask_row_bytes(src->ne[0]) * (size_t) (ggml_nelements(src) / src->ne[0]);
-            GGML_ASSERT(size <= ggml_compacted_nbytes(src) && size <= ggml_compacted_nbytes(dst));
+            GGML_ASSERT(size <= ggml_nbytes(src) && size <= ggml_nbytes(dst));
         }
 
         // This entry point is synchronous by contract, so the copy is still waited out below.
@@ -11665,8 +11658,6 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             params->add_alloc_dep(params->user_data, x->view_src ? x->view_src : x, cgraph->nodes[unary_idx + 1]);
         }
     }
-    // before ggml-alloc sizes anything: a compact KQ mask is only allowed when every reader is taught
-    ggml_sycl_kq_mask_compact_check(cgraph);
     // the tail of a packed KQ mask is lent as scratch for the whole split, so the mask must stay
     // allocated to the end of it; see kq-mask-bits.hpp
     if (cgraph->n_nodes > 0) {

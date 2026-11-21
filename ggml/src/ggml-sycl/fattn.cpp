@@ -248,9 +248,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MKL;
     }
 
-    // oneDNN needs a dense f16 mask, and a compact one could only be expanded into as much
-    // scratch as the compaction saved; the MKL kernel below reads the bits directly
-    if (Q->ne[1] >= 32 && !stage_capped && !ggml_sycl_kq_mask_is_compact(mask) && !ggml_sycl_flash_attn_ext_onednn_failed(device)
+    // oneDNN needs a dense f16 mask (a packed one is expanded for it); the MKL kernel below reads the bits directly
+    if (Q->ne[1] >= 32 && !stage_capped && !ggml_sycl_flash_attn_ext_onednn_failed(device)
         && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN;
     }

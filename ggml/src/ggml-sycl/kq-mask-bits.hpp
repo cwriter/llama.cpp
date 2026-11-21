@@ -8,12 +8,10 @@
 // the bytes inside the backend's own allocation change, so ggml, the scheduler and
 // supports_op() are unaffected and no other backend can be handed one.
 //
-// ggml sizes the allocation from type x shape, so packing alone saves read traffic and upload
-// bytes (257 -> 16 MiB per card at a 131k prefill), not footprint; at head_size 256 the mask is
-// ~0.4% of what flash attention reads. The footprint saving comes from COMPACT below, which
-// reports the packed size to the allocator: measured on qwen4exp at -c 131072, 3x B60,
-// -240..-272 MiB peak VRAM per card, and -928..-957 MiB in pipeline mode, where every graph copy
-// holds its own mask; prefill and text unchanged.
+// ggml sizes the allocation from type x shape, so packing saves read traffic and upload bytes
+// (257 -> 16 MiB per card at a 131k prefill), not footprint; at head_size 256 the mask is ~0.4% of
+// what flash attention reads. (A COMPACT mode that allocated only the packed size was removed: any
+// reader added later that could not read the packed form silently corrupted attention.)
 //
 // Row r of the packed form lives at r * ggml_sycl_kq_mask_row_bytes(ne0), bit (c & 31) of word
 // (c >> 5) set meaning "attend to cell c". A packed row is always smaller than the f16 row it
@@ -28,22 +26,8 @@ static inline size_t ggml_sycl_kq_mask_row_bytes(int64_t ne0) {
 enum ggml_sycl_kq_mask_mode {
     GGML_SYCL_KQ_MASK_PACK    = 1 << 0,  // pack the upload; the allocation stays f16-sized
     GGML_SYCL_KQ_MASK_TAIL    = 1 << 1,  // lend the unused part of the allocation as pool scratch
-    GGML_SYCL_KQ_MASK_COMPACT = 1 << 2,  // allocate only the packed size; takes precedence over TAIL
 };
-static constexpr int GGML_SYCL_KQ_MASK_DEFAULT = GGML_SYCL_KQ_MASK_PACK | GGML_SYCL_KQ_MASK_COMPACT;
-
-// COMPACT: get_alloc_size reports the packed size, below ggml_nbytes. Nothing can expand such a
-// mask in place, so it is only chosen when every reader is taught. graph_optimize runs before
-// each allocation and checks the readers; one untaught reader, or ALiBi (whose mask one bit
-// cannot hold), turns COMPACT off for the rest of the process and the mask is allocated at its
-// f16 size again.
-// Only masks a scheduled graph has shown to graph_optimize are compacted, and only while every
-// graph passes; a mask whose values turn out to be more than 0/-inf switches it off for good.
-bool ggml_sycl_kq_mask_compact_on();
-void ggml_sycl_kq_mask_compact_check(const ggml_cgraph * cgraph);
-void ggml_sycl_kq_mask_compact_veto(const char * why, const char * name);
-// true when t was allocated at the packed size
-bool ggml_sycl_kq_mask_is_compact(const ggml_tensor * t);
+static constexpr int GGML_SYCL_KQ_MASK_DEFAULT = GGML_SYCL_KQ_MASK_PACK;
 
 // Shape/type/name eligibility of a tensor that owns its bytes.
 bool ggml_sycl_kq_mask_eligible(const ggml_tensor * t);
