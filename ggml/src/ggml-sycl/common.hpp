@@ -564,6 +564,7 @@ struct ggml_sycl_layout {
     ggml_sycl_layout_kind kind = GGML_SYCL_LAYOUT_CANONICAL;
     ggml_type             type = GGML_TYPE_COUNT;  // the block type the permutation applies to
     int32_t               span = 0;                // elements per self-contained unit
+    size_t                nbytes = 0;              // bytes held when below ggml_nbytes, else 0
 
     bool is_canonical() const { return kind == GGML_SYCL_LAYOUT_CANONICAL; }
 };

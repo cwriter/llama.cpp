@@ -6,13 +6,23 @@
 #include <cstring>
 #include <atomic>
 #include <mutex>
+#include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
 extern int g_ggml_sycl_enable_graph;
 
+static bool kq_mask_compact_applies(const ggml_tensor * t);
+
+static size_t kq_mask_packed_bytes(const ggml_tensor * t) {
+    return ggml_sycl_kq_mask_row_bytes(t->ne[0]) * (size_t) (ggml_nelements(t) / t->ne[0]);
+}
+
 bool ggml_sycl_kq_mask_eligible(const ggml_tensor * t) {
-    if (!g_ggml_sycl_kq_mask_bits || t == nullptr || t->type != GGML_TYPE_F16) {
+    // init_tensor marks masks only with the optimizations on; get_alloc_size must agree, or it sizes a compact
+    // mask that is then written dense
+    if (!g_ggml_sycl_kq_mask_bits || !g_ggml_sycl_enable_optimize || t == nullptr || t->type != GGML_TYPE_F16) {
         return false;
     }
     // the RECV of a GGML_SEND_CODEC_MASK_BITS package is a mask by construction, whatever its name, and stays
@@ -24,8 +34,14 @@ bool ggml_sycl_kq_mask_eligible(const ggml_tensor * t) {
     if (t->view_src != nullptr || t->op != GGML_OP_NONE || !ggml_is_contiguous(t)) {
         return false;
     }
-    // the scheduler names its copy "<backend>#<src name>#<n>", so match anywhere in the name
-    if (strstr(t->name, "kq_mask") == nullptr) {
+    if ((g_ggml_sycl_kq_mask_bits & GGML_SYCL_KQ_MASK_COMPACT) && !ggml_sycl_kq_mask_compact_on()) {
+        return false;  // COMPACT was vetoed: the mask stays dense f16
+    }
+    // the scheduler names its copy "<backend>#<src name>#<n>", so match anywhere in the name.
+    // The QSA indexer's pool mask (0/-inf per pool and token) packs the same way; it is only
+    // compacted, never lent out as tail scratch, which assumes one mask per graph
+    const bool pool = strstr(t->name, "pool_mask") != nullptr;
+    if (strstr(t->name, "kq_mask") == nullptr && !(pool && (g_ggml_sycl_kq_mask_bits & GGML_SYCL_KQ_MASK_COMPACT))) {
         return false;
     }
     // a packed row must fit inside the f16 row it replaces
@@ -55,6 +71,8 @@ void ggml_sycl_kq_mask_mark(ggml_tensor * t) {
     extra->optimized_feature.layout.kind = GGML_SYCL_LAYOUT_MASK_BITS;
     extra->optimized_feature.layout.type = GGML_TYPE_F16;
     extra->optimized_feature.layout.span = 32;
+    // recorded rather than recomputed, so a later COMPACT veto cannot change a live tensor's size
+    extra->optimized_feature.layout.nbytes = kq_mask_compact_applies(t) ? kq_mask_packed_bytes(t) : 0;
 }
 
 // Branch-free over 32 columns so the compiler vectorizes it: the scalar loop cost ~120 ms per
@@ -334,7 +352,47 @@ extern "C" __attribute__((weak)) void ggml_sycl_kq_mask_tail_probe(int device, c
                                                                    size_t size);
 
 bool ggml_sycl_kq_mask_tail_on() {
-    return (g_ggml_sycl_kq_mask_bits & GGML_SYCL_KQ_MASK_TAIL) && !g_ggml_sycl_enable_graph;
+    return (g_ggml_sycl_kq_mask_bits & GGML_SYCL_KQ_MASK_TAIL) &&
+           !(g_ggml_sycl_kq_mask_bits & GGML_SYCL_KQ_MASK_COMPACT) && !g_ggml_sycl_enable_graph;
+}
+
+static std::atomic<bool> g_kq_mask_compact_veto{ false };
+
+bool ggml_sycl_kq_mask_compact_on() {
+    return (g_ggml_sycl_kq_mask_bits & GGML_SYCL_KQ_MASK_COMPACT) && !g_kq_mask_compact_veto.load();
+}
+
+void ggml_sycl_kq_mask_compact_veto(const char * why, const char * name) {
+    if (!g_kq_mask_compact_veto.exchange(true) && (g_ggml_sycl_kq_mask_bits & GGML_SYCL_KQ_MASK_COMPACT)) {
+        GGML_LOG_WARN("%s: KQ mask %s: %s; compact mask allocation is off from here on\n", __func__, name, why);
+    }
+}
+
+// Masks graph_optimize has approved for COMPACT, by the name the model gave them. The scheduler's
+// per-backend and per-copy duplicates ("<backend>#<name>#<copy>") share it, including the copies a
+// pipelined graph never shows graph_optimize. Nothing else is ever compacted: a mask built outside
+// the scheduler, as in test-backend-ops, stays f16-sized and packs only when its values allow.
+static std::mutex            g_kq_mask_approved_mtx;
+static std::set<std::string> g_kq_mask_approved;
+
+static std::string kq_mask_base_name(const ggml_tensor * t) {
+    const char * n = t->name;
+    const char * a = strchr(n, '#');
+    const char * b = strrchr(n, '#');
+    return a && b > a ? std::string(a + 1, b) : std::string(n);
+}
+
+static bool kq_mask_compact_applies(const ggml_tensor * t) {
+    if (!ggml_sycl_kq_mask_compact_on() || !ggml_sycl_kq_mask_eligible(t)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_kq_mask_approved_mtx);
+    return g_kq_mask_approved.count(kq_mask_base_name(t)) != 0;
+}
+
+bool ggml_sycl_kq_mask_is_compact(const ggml_tensor * t) {
+    const ggml_tensor * owner = kq_mask_owner(t);
+    return owner && ggml_sycl_kq_mask_is_bits(owner) && ggml_compacted_nbytes(owner) < ggml_nbytes(owner);
 }
 
 // largest eligible mask per device; every eligible mask is given this slot
@@ -342,6 +400,16 @@ static std::mutex g_kq_mask_slot_mtx;
 static size_t     g_kq_mask_slot[GGML_SYCL_MAX_DEVICES] = {};
 
 size_t ggml_sycl_kq_mask_alloc_size(int device, const ggml_tensor * t, size_t size) {
+    // a marked mask keeps the size it was allocated with
+    if (ggml_sycl_kq_mask_is_bits(t) && t->view_src == nullptr) {
+        const size_t n = static_cast<const ggml_tensor_extra_gpu *>(t->extra)->optimized_feature.layout.nbytes;
+        if (n != 0) {
+            return n;
+        }
+    }
+    if (kq_mask_compact_applies(t)) {
+        return kq_mask_packed_bytes(t);
+    }
     if (!ggml_sycl_kq_mask_tail_on() || device < 0 || device >= GGML_SYCL_MAX_DEVICES ||
         !ggml_sycl_kq_mask_eligible(t)) {
         return size;
@@ -497,6 +565,48 @@ static const char * kq_mask_untaught_reader(const ggml_cgraph * cgraph, const gg
     return nullptr;
 }
 
+void ggml_sycl_kq_mask_compact_check(const ggml_cgraph * cgraph) {
+    if (!ggml_sycl_kq_mask_compact_on()) {
+        return;
+    }
+    // One bit holds 0 or -inf and nothing else. llama writes other values only for ALiBi, which
+    // every attention op then announces with a non-zero max_bias, whichever mask it reads.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op != GGML_OP_FLASH_ATTN_EXT && n->op != GGML_OP_SOFT_MAX) {
+            continue;
+        }
+        float max_bias = 0.0f;
+        memcpy(&max_bias, (const float *) n->op_params + 1, sizeof(float));
+        if (max_bias != 0.0f) {
+            ggml_sycl_kq_mask_compact_veto("ALiBi (max_bias != 0) makes the mask more than 0/-inf", n->name);
+            return;
+        }
+    }
+    std::vector<const ggml_tensor *> masks;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * o = cgraph->nodes[i]->src[j] ? kq_mask_owner(cgraph->nodes[i]->src[j]) : nullptr;
+            if (o && ggml_sycl_kq_mask_eligible(o) && std::find(masks.begin(), masks.end(), o) == masks.end()) {
+                masks.push_back(o);
+            }
+        }
+    }
+    for (const ggml_tensor * owner : masks) {
+        const ggml_tensor * who = nullptr;
+        if (const char * why = kq_mask_untaught_reader(cgraph, owner, nullptr, &who)) {
+            const std::string msg = std::string(why) + " " + (who ? who->name : "") + " (" +
+                                    (who ? ggml_op_desc(who) : "") + ") reads it";
+            ggml_sycl_kq_mask_compact_veto(msg.c_str(), owner->name);
+            return;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_kq_mask_approved_mtx);
+    for (const ggml_tensor * owner : masks) {
+        g_kq_mask_approved.insert(kq_mask_base_name(owner));
+    }
+}
+
 // Expand the mask to dense f16 in its own allocation, for a graph with an untaught reader.
 static void kq_mask_unpack_in_place(ggml_backend_sycl_context & ctx, const ggml_tensor * owner) {
     const int64_t ne0   = owner->ne[0];
@@ -540,6 +650,11 @@ void ggml_sycl_kq_mask_graph_begin(ggml_backend_sycl_context & ctx, const ggml_c
         const ggml_tensor *              who = nullptr;
         std::vector<const ggml_tensor *> readers;
         const char *                     why = kq_mask_untaught_reader(cgraph, owner, &readers, &who);
+        if (why && ggml_sycl_kq_mask_is_compact(owner)) {
+            // graph_optimize runs the same check before allocating, so this cannot happen
+            GGML_ABORT("compact KQ mask %s: %s %s (%s) cannot read it, and it has no room to expand", owner->name,
+                       why, who ? who->name : "", who ? ggml_op_desc(who) : "");
+        }
         if (why) {
             static std::once_flag warned;
             std::call_once(warned, [&] {

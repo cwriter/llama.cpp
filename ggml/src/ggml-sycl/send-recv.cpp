@@ -81,6 +81,8 @@ void ggml_sycl_op_recv(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         if (ggml_sycl_kq_mask_is_bits(dst)) {
             SYCL_CHECK(CHECK_TRY_ERROR(ctx.stream()->memcpy(dst->data, dst->src[0]->data, ggml_nbytes(dst->src[0]))));
         } else {
+            // a compact mask has room for the bits only
+            GGML_ASSERT(!dst->buffer || ggml_backend_buffer_get_alloc_size(dst->buffer, dst) >= ggml_nbytes(dst));
             ggml_sycl_kq_mask_to_f16(dst->src[0]->data, (sycl::half *) dst->data, dst->ne[0], nrows, ctx.stream());
         }
         return;
