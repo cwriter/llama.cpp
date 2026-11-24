@@ -1064,7 +1064,7 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
-void llama_prefetch(llama_memory_ranges mr) {
+void llama_prefetch(llama_memory_ranges mr, bool populate) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {
         return;
@@ -1135,6 +1135,29 @@ void llama_prefetch(llama_memory_ranges mr) {
             return;
         }
     }
+#if defined(__linux__)
+    // the reads above are all in flight; now wait for them and map the pages, range by range
+    if (populate) {
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+        static bool have_populate = true;
+        for (const auto & range : mr) {
+            if (have_populate && madvise(const_cast<void *>(range.addr), range.size, MADV_POPULATE_READ) == 0) {
+                continue;
+            }
+            if (have_populate && errno == EINVAL) {
+                have_populate = false; // kernel before 5.14
+            }
+            // touch one byte per page instead
+            for (size_t off = 0; off < range.size; off += page) {
+                (void) *((const volatile char *) range.addr + off);
+            }
+        }
+    }
+#else
+    GGML_UNUSED(populate);
+#endif
 #endif
 #else
     GGML_UNUSED(mr);

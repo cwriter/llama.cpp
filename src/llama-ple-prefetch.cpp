@@ -116,7 +116,9 @@ void llama_ple_prefetcher::run() {
             }
             llama_ple_hash_rows(hp, tok, j.tokens.data() + i, rows.data() + (i - i0) * n_heads);
         }
-        llama_prefetch_rows(table, rows.data(), rows.size());
+        // lookahead: wait here until the rows are read and mapped, so the gather on the submit thread does not
+        // fault on them later (the gather's own rows, above, only get the readahead: it starts right away)
+        llama_prefetch_rows(table, rows.data(), rows.size(), /*populate =*/ true);
 
         // the rest of this job goes back after any rows jobs, which a ubatch is waiting for
         j.done = i1;

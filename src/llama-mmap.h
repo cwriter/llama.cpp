@@ -87,6 +87,8 @@ struct llama_memory_range {
 using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
-void llama_prefetch(llama_memory_ranges mr);
+// populate: also wait until they are read in and mapped (Linux MADV_POPULATE_READ), so a later access does not
+// fault; it blocks the caller for the I/O, so it is meant for a background thread.
+void llama_prefetch(llama_memory_ranges mr, bool populate = false);
 
 size_t llama_path_max();
