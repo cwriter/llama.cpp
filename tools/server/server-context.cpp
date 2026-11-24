@@ -4749,11 +4749,18 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
-        // the prompts being processed continue past this batch
+        // the prompts being processed continue past this batch; the later ubatches of this batch gather after the
+        // first, so the window starts at the first token this batch adds for the slot and ends n_ahead past it
         if (prefetch.enabled() && prefetch.rolling) {
             for (const auto & slot : slots) {
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task) {
-                    prefetch.hint(slot.task->id, slot.id, slot.task->tokens.get_tokens(), slot.prompt.n_tokens());
+                    const size_t n_end = slot.prompt.n_tokens();
+                    size_t n_in_batch = 0;
+                    for (const auto & t : batch.tokens) {
+                        n_in_batch += t.id_slot == slot.id && t.is_prompt;
+                    }
+                    const size_t start = n_end - std::min(n_end, n_in_batch);
+                    prefetch.hint(slot.task->id, slot.id, slot.task->tokens.get_tokens(), start, n_end + prefetch.n_ahead);
                 }
             }
         }

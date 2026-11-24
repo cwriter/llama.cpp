@@ -44,6 +44,7 @@ struct server_prefetch {
         if (const char * v = std::getenv("LLAMA_SERVER_PREFETCH_ROLLING")) {
             rolling = std::atoi(v) != 0;
         }
+
     }
 
     void add_consumer(consumer c) {
@@ -58,12 +59,13 @@ struct server_prefetch {
     // not decoded yet). tokens: the whole prompt, LLAMA_TOKEN_NULL at non-text positions; a run
     // stops at the first one. Only what was not hinted before is handed on. Thread-safe.
     // Returns the number of tokens hinted by this call.
-    int32_t hint(int id_task, int id_slot, const std::vector<llama_token> & tokens, size_t pos) {
+    // end: hint up to here instead of n_ahead past pos (0: pos + n_ahead)
+    int32_t hint(int id_task, int id_slot, const std::vector<llama_token> & tokens, size_t pos, size_t end_req = 0) {
         if (!enabled() || pos >= tokens.size()) {
             return 0;
         }
 
-        const size_t end = std::min(tokens.size(), pos + (size_t) n_ahead);
+        const size_t end = std::min(tokens.size(), end_req ? end_req : pos + (size_t) n_ahead);
         {
             std::lock_guard<std::mutex> lock(mtx);
             if (hinted_end.size() > 4096) {

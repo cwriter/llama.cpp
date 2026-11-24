@@ -80,6 +80,57 @@ The idle-server cost (about 30 ms on a cold 3.8k prompt) is not competition with
 Holding the rolling hint back until that ubatch had issued its reads did not remove it (+1.2%), and it made S2
 erratic, so that change was dropped.
 
+## Three concurrent cold prompts (S4)
+
+Three cold 3.8k prompts, one per slot, arrive 0.5 s apart. The table shows the time until all three finish,
+median of 3 interleaved rounds against off:
+
+| | rep 0 | rep 1 (re-plan state) |
+|---|---|---|
+| off | 6.49 s | 10.99 s |
+| on (waiting tasks only) | +0.4% | −1.2% |
+| rolling | **−2.8%** | **−3.5%** |
+
+When all slots start at once nothing waits, so only the rolling lookahead has lead time.
+
+## What the CPU split costs, per node
+
+Nodes of the one CPU split in each graph, timed one at a time (the split runs synchronously on the submit
+thread anyway):
+
+| per graph | PLE gather + package send (`node_0#send`) | pool mask send | input embedding send |
+|---|---|---|---|
+| warm prefill | 2.1–2.7 ms | 0.8–1.9 ms | 0.3 ms |
+| cold prefill, one request | 104–114 ms | 1.2–1.7 ms | 0.3 ms |
+| cold, 3 concurrent | 74–82 ms | 1.0 ms | 0.3 ms |
+| decode, one token | 0.01–0.06 ms | ~0 | |
+
+The cold cost is page faults in the PLE gather, even with rolling on. `MADV_WILLNEED` only starts the reads. In a
+burst of three cold prompts, the submit thread spends about 1.3 s of a 6.3 s burst faulting in PLE rows, and it
+cannot submit other slots' work meanwhile. Warm and during decode, the split costs nothing measurable.
+
+## Waiting for the lookahead reads, and covering the batch being submitted
+
+Two more changes remove most of the remaining faults:
+- **Populate.** For lookahead hints, the worker issues `MADV_WILLNEED` over a whole 512-token slice, so all the
+  reads are in flight at once. Then `MADV_POPULATE_READ` waits for them and maps the pages into the process,
+  so the gather on the submit thread no longer faults on them. On kernels before 5.14 it touches one byte per
+  page instead. The gather's own rows keep plain `MADV_WILLNEED`: their gather starts right away.
+- **Current batch.** The rolling window now starts at the first token the batch being submitted adds for each
+  slot, not at the end of that batch. It ends `n_ahead` tokens past the batch. The later ubatches of a batch
+  gather after the first one, so their rows get read while the first one runs.
+
+Median of 3 interleaved rounds of B's time against off (S4: time until all three prompts finish):
+
+| | S1 idle | S2 during decode | S3 during 16k prefill | S4 3 concurrent |
+|---|---|---|---|---|
+| rolling, `WILLNEED` only | +1.6% / −0.8% | −4.3% / −2.1% | −2.1% / −2.2% | −1.6% / +4.3% (erratic) |
+| rolling + populate | +0.4% / −0.6% | −5.4% / −1.9% | −2.4% / −2.3% | −1.4% / −2.9% |
+| **rolling + populate + current batch** (default) | **−1.4% / −5.2%** | **−5.3% / −5.6%** | **−3.2% / −2.9%** | **−3.6% / −11.2%** |
+
+The first two rows are from one run and the last from another, each against its own off. The cold idle
+request that rolling used to slow down by 1.6% now gains as well.
+
 ## The gather's own readahead is asynchronous
 
 Each ubatch also hints its own rows right before the CPU gather. On the submit thread that cost
@@ -101,4 +152,5 @@ That is about 50 ms per request, three ubatches of about 16 ms. While the host r
 - Separately, in every arm, a 3.8k prompt that follows a 16k or a concurrent prompt re-plans every
   ubatch (about 5 graph reallocations per request) and takes about 3.9 s instead of 2.0 s. This is far
   larger than anything prefetch can win.
-- The +30 ms of rolling on a cold prompt to an idle server is not explained yet. A candidate is CPU contention between the prefetch worker and the gather threads.
+- The idle-server cost of rolling with `WILLNEED` only (+30 ms) is gone with populate + current batch. Its cause was
+  never pinned down: a worker at `SCHED_IDLE` changed nothing, and holding the hint back changed nothing either.
