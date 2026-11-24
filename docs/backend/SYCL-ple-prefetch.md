@@ -1,0 +1,69 @@
+# Server prefetch strand (PLE page-cache readahead)
+
+The Flash-Next PLE table (`per_layer_token_embd`, 26.8 GiB IQ4_NL) stays mmapped on the host.
+Prefill gathers 16 rows per token from it, so a prompt whose rows are not in the page cache waits for
+random 4 KiB reads.
+
+## Where the cold cost is
+
+Measured with temporary timing of the host time of each ubatch in `llama_context::decode` (not
+committed), on a 3,847-token prompt at `-ub 1024`:
+
+| | ub0 host | ub1 host | ub2 host | prompt |
+|---|---|---|---|---|
+| warm | ~114 ms | ~114 ms | ~112 ms | 1805 ms |
+| cold | ~257 ms | ~258 ms | ~217 ms | 1950 ms |
+
+The host runs far ahead of the GPU, which spends about 480 ms on each ubatch, so the faults of later
+ubatches are hidden already. Only the first ubatch of a request is exposed, about 150 ms per cold
+request. Gathering later ubatches early inside one decode call (lookahead depth 2) hid ub1 and ub2. But
+it slowed ub0 by about 50 ms, because its reads competed for the same disk, and the request got slower.
+That GPU-ring prototype is kept outside the tree as
+`patches/ple-prefill-gpu-ring-codex-2026-11-24.patch`.
+
+## Design
+
+- `llama_prefetch_tokens(ctx, prefix, n_prefix, tokens, n_tokens)` hints that tokens will be decoded
+  soon. For a model with a lazily loaded PLE table, one worker thread hashes the rows and issues
+  `madvise(MADV_WILLNEED)` in consumption order, in slices of 512 tokens. The call is only a hint: no
+  graph, input or tensor changes, so graph replay is unaffected.
+- The server's prefetch strand (`tools/server/server-prefetch.h`) hands known upcoming token runs to
+  registered consumers. Today the only consumer is the call above.
+  - A task that has to wait gets its first `n_ubatch` uncached tokens hinted. A task waits when it
+    arrives during a decode, or when no slot or the requested slot is free. The strand predicts the
+    slot and the cached prefix with the slot scheduler's read-only `select()`.
+  - In rolling mode, the next window of prompts that are being processed is hinted at each decode.
+  - Each task is hinted at most once per token.
+
+| variable | default | |
+|---|---|---|
+| `LLAMA_SERVER_PREFETCH_TOKENS` | `n_ubatch` | tokens hinted ahead per task, 0 disables the strand |
+| `LLAMA_SERVER_PREFETCH_ROLLING` | 0 | also hint ahead of prompts being processed |
+
+## Results (2026-11-24, production flags, 3 slots)
+
+B is a cold 3,847-token prompt. The values are B's prompt time in ms for reps 0/1/2.
+
+| | off | on | on + rolling |
+|---|---|---|---|
+| S1: idle server | 1987 / 3920 / 3855 | 1992 / 3856 / 3881 | 2022 / 3794 / 3721 |
+| S2: B arrives while A decodes | 2897 / 3979 / 4031 | 2749 / 3883 / 3924 | 2638 (rep 0) |
+| S3: B arrives during A's 16k prefill | 8692 / 8658 / 8574 | 8581 / 8510 / 8470 | 8305 (rep 0) |
+
+- In S1 the strand never fires: an idle server launches the task at once, so there is no lead time.
+- The rolling reps 1 and 2 were not fully evicted, so only rep 0 counts for that arm.
+- Each cell is one run. The arms ran in a fixed order (off, on, rolling), and the pages left
+  resident after eviction grew over the run, which favours the later arms. No off-vs-off spread was
+  measured, so the 1 to 3% differences are not separated from noise. An interleaved rerun is still
+  needed.
+- A `mincore` check confirms the mechanism. Within 0.5 s of posting, all of a waiting task's
+  first-ubatch pages are resident, and the rest of its pages are not. Without the strand they stay at
+  about 4% until the task starts.
+- Greedy outputs vary run to run in the third token with the strand off as well (QSA top-k).
+
+## Open
+
+- Separately, in every arm, a 3.8k prompt that follows a 16k or a concurrent prompt re-plans every
+  ubatch (about 5 graph reallocations per request) and takes about 3.9 s instead of 2.0 s. This is far
+  larger than anything prefetch can win.
+- Rolling needs a cleanly evicted rerun before it can become the default.

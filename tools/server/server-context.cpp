@@ -10,6 +10,7 @@
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
+#include "server-prefetch.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
@@ -1140,6 +1141,9 @@ private:
 
     server_slot_sched slot_sched;
 
+    // looks ahead at known work and hints it to whoever can prepare for it, see server-prefetch.h
+    server_prefetch prefetch;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -1675,6 +1679,16 @@ private:
         GGML_ASSERT(model_tgt != nullptr);
 
         GGML_ASSERT(!sleeping);
+
+        // one ubatch ahead covers the reads a cold prompt waits for before its first ubatch can run;
+        // later ubatches overlap the GPU anyway, and hinting them early competes for the same disk
+        prefetch.init_from_env(llama_n_ubatch(ctx_tgt));
+        prefetch.add_consumer([this](const server_prefetch_item & item) {
+            llama_prefetch_tokens(ctx_tgt, item.prefix, item.n_prefix, item.tokens, item.n_tokens);
+        });
+        if (prefetch.enabled()) {
+            SRV_INF("prefetch: %d tokens ahead%s\n", prefetch.n_ahead, prefetch.rolling ? ", rolling" : "");
+        }
 
         // wiring up server queues
         queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
@@ -2980,10 +2994,39 @@ private:
     }
 
     // returns false to decline the task, it is offered again after the decode is done
+    // The prefetch strand for a task that has to wait: hint its prompt from where its decode is
+    // expected to start. Only reads the server state, so it is safe while a decode runs.
+    void prefetch_pending(const server_task & task) {
+        if (!prefetch.enabled() || task.tokens.size() == 0) {
+            return;
+        }
+        switch (task.type) {
+            case SERVER_TASK_TYPE_COMPLETION:
+            case SERVER_TASK_TYPE_INFILL:
+            case SERVER_TASK_TYPE_EMBEDDING:
+            case SERVER_TASK_TYPE_RERANK:
+                break;
+            default:
+                return;
+        }
+        // the same choice process_single_task() will make once the task runs, if nothing changes meanwhile
+        const auto plan = slot_sched.select(get_slot_infos(), task);
+        size_t n_past = 0;
+        if (plan.id_slot >= 0 && !plan.update_cache) {
+            const server_slot * slot = get_slot_by_id(plan.id_slot);
+            if (slot && !slot->is_processing()) {
+                n_past = slot->prompt.tokens.get_common_prefix(task.tokens);
+            }
+        }
+        n_past = std::min(n_past, task.tokens.size() - 1);
+        prefetch.hint(task.id, plan.id_slot, task.tokens.get_tokens(), n_past);
+    }
+
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
+            prefetch_pending(task);
             return false;
         }
 
@@ -3029,6 +3072,7 @@ private:
                     if (slot == nullptr) {
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
+                        prefetch_pending(task);
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -3036,6 +3080,7 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
+                        prefetch_pending(task);
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -4702,6 +4747,15 @@ private:
         bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
+        }
+
+        // the prompts being processed continue past this batch
+        if (prefetch.enabled() && prefetch.rolling) {
+            for (const auto & slot : slots) {
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task) {
+                    prefetch.hint(slot.task->id, slot.id, slot.task->tokens.get_tokens(), slot.prompt.n_tokens());
+                }
+            }
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
