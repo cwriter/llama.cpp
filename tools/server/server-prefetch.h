@@ -32,8 +32,9 @@ struct server_prefetch {
     // tokens hinted ahead per task, 0 disables the strand
     int32_t n_ahead = 0;
 
-    // also hint the next tokens of prompts that are being processed, at the start of each decode
-    bool rolling = false;
+    // also hint the next tokens of prompts that are being processed, at the start of each decode:
+    // -2.5..-4.6% for a prompt that arrives while another slot works, about +30 ms on a cold prompt to an idle server
+    bool rolling = true;
 
     void init_from_env(int32_t n_ahead_default) {
         n_ahead = n_ahead_default;

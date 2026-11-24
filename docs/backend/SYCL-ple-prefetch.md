@@ -38,7 +38,7 @@ That GPU-ring prototype is kept outside the tree as
 | variable | default | |
 |---|---|---|
 | `LLAMA_SERVER_PREFETCH_TOKENS` | `n_ubatch` | tokens hinted ahead per task, 0 disables the strand |
-| `LLAMA_SERVER_PREFETCH_ROLLING` | 0 | also hint ahead of prompts being processed |
+| `LLAMA_SERVER_PREFETCH_ROLLING` | 1 | also hint ahead of prompts being processed |
 
 ## Results (2026-11-24, production flags, 3 slots)
 
@@ -61,6 +61,25 @@ B is a cold 3,847-token prompt. The values are B's prompt time in ms for reps 0/
   about 4% until the task starts.
 - Greedy outputs vary run to run in the third token with the strand off as well (QSA top-k).
 
+## Interleaved rerun (rolling is now on by default)
+
+The first A/B above ran the arms in a fixed order with leaky eviction. This rerun uses a prompt no earlier
+request used for every measurement, so it is cold without relying on eviction. It alternates off, on and
+rolling over 3 rounds. The values are the medians of B's prompt time against off. Off against off varies by
+0.3 to 0.8% per cell.
+
+| | S1 idle (rep 0 / rep 1) | S2 during decode | S3 during A's 16k prefill |
+|---|---|---|---|
+| on (waiting tasks only) | −0.3% / −0.2% | −2.5% / −1.0% | −0.9% / −0.7% |
+| rolling | +1.7% / −1.4% | −4.1% / −1.9% | −2.5% / −2.3% |
+
+A second run reproduced rolling at +1.6% / −1.4% (S1), −4.6% / −2.7% (S2) and −2.5% / −2.4% (S3). With rolling,
+A's own 16k prefill is also about 1% faster, and its decode slightly faster.
+
+The idle-server cost (about 30 ms on a cold 3.8k prompt) is not competition with the first ubatch's reads.
+Holding the rolling hint back until that ubatch had issued its reads did not remove it (+1.2%), and it made S2
+erratic, so that change was dropped.
+
 ## The gather's own readahead is asynchronous
 
 Each ubatch also hints its own rows right before the CPU gather. On the submit thread that cost
@@ -82,4 +101,4 @@ That is about 50 ms per request, three ubatches of about 16 ms. While the host r
 - Separately, in every arm, a 3.8k prompt that follows a 16k or a concurrent prompt re-plans every
   ubatch (about 5 graph reallocations per request) and takes about 3.9 s instead of 2.0 s. This is far
   larger than anything prefetch can win.
-- Rolling needs a cleanly evicted rerun before it can become the default.
+- The +30 ms of rolling on a cold prompt to an idle server is not explained yet. A candidate is CPU contention between the prefetch worker and the gather threads.
