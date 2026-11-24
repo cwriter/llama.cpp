@@ -261,6 +261,14 @@ static bool ggml_sycl_dnnl_detect_optimized_gemm(int device) {
 #endif
 
 static ggml_sycl_device_info ggml_sycl_init() {
+    // the staged reads copy out on the runtime's host-task threads; the runtime reads this once, at its first host task
+#ifdef _WIN32
+    if (getenv("SYCL_QUEUE_THREAD_POOL_SIZE") == nullptr) {
+        _putenv_s("SYCL_QUEUE_THREAD_POOL_SIZE", "4");
+    }
+#else
+    setenv("SYCL_QUEUE_THREAD_POOL_SIZE", "4", 0);
+#endif
     GGML_SYCL_DEBUG("[SYCL] call ggml_sycl_init\n");
     ggml_sycl_device_info info = {};
 
@@ -1560,11 +1568,25 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// host tasks of the staged reads, per device: an out-of-order queue, so the copy-outs of different chunks can run
+// on the runtime's host-task threads at the same time, and nothing on the compute queue waits behind them
+static sycl::queue & ggml_sycl_host_task_queue(const sycl::queue & q, int device) {
+    static std::mutex                   mtx;
+    static std::unique_ptr<sycl::queue> queues[GGML_SYCL_MAX_DEVICES];
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!queues[device]) {
+        queues[device] = std::make_unique<sycl::queue>(q.get_context(), q.get_device());
+    }
+    return *queues[device];
+}
+
 // Large reads go through the pinned staging block, as a copy into pageable memory is slow. The
 // caller often hands over freshly allocated memory, where the first write to each 4 KiB page takes a
-// page fault. Each worker owns one stage slot and loops over the chunks: queue the device copy, touch
-// the destination pages while it is in flight, wait, copy out. So the faults overlap the transfer and
-// run on several threads. Returns false when there is no staging, and the caller copies directly.
+// page fault. The device copies of the chunks stay on the compute queue, after the work that produced
+// the tensor. Host tasks touch the destination pages while the copies are in flight and copy each chunk
+// out of its pinned slot when it lands, on the SYCL runtime's host-task threads (SYCL_QUEUE_THREAD_POOL_SIZE,
+// raised to 4 in ggml_sycl_init), so no thread is created per read. Returns false when there is no
+// staging, and the caller copies directly.
 static bool ggml_sycl_buffer_download_staged(ggml_backend_sycl_buffer_context * ctx, char * dst, const char * src,
                                              size_t size, bool soa) {
     constexpr size_t min_size  = 1*1024*1024;
@@ -1590,34 +1612,44 @@ static bool ggml_sycl_buffer_download_staged(ggml_backend_sycl_buffer_context * 
     const size_t align  = soa ? ggml_sycl_q8_0_access<GGML_SYCL_LAYOUT_SOA_SPAN>::span_size : 1;
     const size_t chunk  = chunk_max / align * align;
     const size_t n_chnk = (size + chunk - 1) / chunk;
-    const size_t n_work = std::min(n_max, n_chnk);
 
-    sycl::queue &       q = *ctx->stream;
-    std::atomic<size_t> next{ 0 };
-    auto work = [&](size_t w) {
-        char * stage = stage_data + w * chunk;
-        for (size_t i = next++; i < n_chnk; i = next++) {
-            const size_t off = i * chunk;
-            const size_t n   = std::min(chunk, size - off);
-            sycl::event  ev  = q.memcpy(stage, src + off, n);
-            for (size_t j = 0; j < n; j += page) {
-                ((volatile char *) dst)[off + j] = 0;
-            }
-            ev.wait_and_throw();
-            if (soa) {
-                ggml_sycl_kv_soa_span_to_canonical(dst + off, stage, n);
-            } else {
-                memcpy(dst + off, stage, n);
-            }
-        }
-    };
-    std::vector<std::thread> workers;
-    for (size_t w = 1; w < n_work; ++w) {
-        workers.emplace_back(work, w);
+    sycl::queue & q  = *ctx->stream;
+    sycl::queue & hq = ggml_sycl_host_task_queue(q, ctx->device);
+    sycl::event   slot_free[n_max];   // the last copy-out of each slot
+    bool          slot_used[n_max] = {};
+    for (size_t i = 0; i < n_chnk; ++i) {
+        const size_t slot  = i % n_max;
+        const size_t off   = i * chunk;
+        const size_t n     = std::min(chunk, size - off);
+        char *       stage = stage_data + slot * chunk_max;
+        char *       d     = dst + off;
+
+        // the device may refill a slot only after the previous chunk was copied out of it
+        const sycl::event cp = slot_used[slot] ? q.memcpy(stage, src + off, n, slot_free[slot])
+                                               : q.memcpy(stage, src + off, n);
+        const sycl::event touch = hq.submit([&](sycl::handler & h) {
+            h.host_task([=]() {
+                for (size_t j = 0; j < n; j += page) {
+                    ((volatile char *) d)[j] = 0;
+                }
+            });
+        });
+        slot_free[slot] = hq.submit([&](sycl::handler & h) {
+            h.depends_on({ cp, touch });
+            h.host_task([=]() {
+                if (soa) {
+                    ggml_sycl_kv_soa_span_to_canonical(d, stage, n);
+                } else {
+                    memcpy(d, stage, n);
+                }
+            });
+        });
+        slot_used[slot] = true;
     }
-    work(0);
-    for (auto & t : workers) {
-        t.join();
+    for (size_t s = 0; s < n_max; ++s) {
+        if (slot_used[s]) {
+            slot_free[s].wait_and_throw();
+        }
     }
     return true;
 }
