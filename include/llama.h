@@ -988,6 +988,18 @@ extern "C" {
               struct llama_batch   batch),
             "use llama_process with LLAMA_PROCESS_TYPE_ENCODE instead");
 
+    // Hint that these tokens will be decoded soon, right after prefix (the up to few tokens before
+    // tokens[0], oldest first; may be empty). The context may start fetching what decoding them
+    // will need, e.g. reading paged-out table rows into the page cache. Returns immediately and
+    // changes no state that a decode depends on, so a wrong or unused hint only costs I/O.
+    // Safe to call from another thread while a decode runs. Does nothing for most models.
+    LLAMA_API void llama_prefetch_tokens(
+            struct llama_context * ctx,
+               const llama_token * prefix,
+                         int32_t   n_prefix,
+               const llama_token * tokens,
+                         int32_t   n_tokens);
+
     // Process a batch of tokens.
     // Requires the context to have a memory.
     // For encode-decoder contexts, processes the batch using the decoder.

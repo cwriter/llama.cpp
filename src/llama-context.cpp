@@ -5531,6 +5531,29 @@ int32_t llama_encode(
     return ret;
 }
 
+void llama_context::prefetch_tokens(const llama_token * prefix, int32_t n_prefix, const llama_token * tokens, int32_t n_tokens) {
+    if (n_tokens <= 0 || !tokens) {
+        return;
+    }
+    std::call_once(ple_prefetch_once, [this] {
+        if (llama_ple_prefetcher::supported(model)) {
+            ple_prefetch = std::make_unique<llama_ple_prefetcher>(model);
+        }
+    });
+    if (ple_prefetch) {
+        ple_prefetch->hint(prefix, prefix ? n_prefix : 0, tokens, n_tokens);
+    }
+}
+
+void llama_prefetch_tokens(
+        llama_context * ctx,
+    const llama_token * prefix,
+              int32_t   n_prefix,
+    const llama_token * tokens,
+              int32_t   n_tokens) {
+    ctx->prefetch_tokens(prefix, n_prefix, tokens, n_tokens);
+}
+
 int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
