@@ -5,10 +5,12 @@
 #include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory.h"
+#include "llama-ple-prefetch.h"
 #include "llama-vocab.h"
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1037,11 +1039,20 @@ struct llama_model {
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
+    // PLE page-cache readahead worker, shared by every context of the model; nullptr if the model has no
+    // host-mapped PLE table to prefetch. Created on first use, thread-safe.
+    llama_ple_prefetcher * get_ple_prefetcher() const;
+
 protected:
     llama_model_params params;
 
     struct impl;
     std::unique_ptr<impl> pimpl;
+
+private:
+    // declared last: the worker stops before anything it reads is destroyed
+    mutable std::once_flag                        ple_prefetch_once;
+    mutable std::unique_ptr<llama_ple_prefetcher> ple_prefetch;
 };
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params);

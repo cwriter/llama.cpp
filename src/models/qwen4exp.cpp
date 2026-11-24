@@ -1397,7 +1397,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+            // the readahead syscalls cost ~16 ms per 1024-token ubatch even when every page is resident,
+            // so the worker issues them while this thread submits; the gather faults in what is not there yet
+            if (auto * pf = model.get_ple_prefetcher()) {
+                pf->hint_rows(idx.data(), idx.size());
+            } else {
+                llama_prefetch_rows(ple, idx.data(), idx.size());
+            }
         }
     }
 

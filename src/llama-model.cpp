@@ -1460,9 +1460,20 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    ple_prefetch.reset();
+
     for (auto * lora : loras) {
         delete lora;
     }
+}
+
+llama_ple_prefetcher * llama_model::get_ple_prefetcher() const {
+    std::call_once(ple_prefetch_once, [this] {
+        if (llama_ple_prefetcher::supported(*this)) {
+            ple_prefetch = std::make_unique<llama_ple_prefetcher>(*this);
+        }
+    });
+    return ple_prefetch.get();
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {

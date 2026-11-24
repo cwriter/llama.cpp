@@ -29,9 +29,15 @@ public:
     // prefix: up to ple_ngram_size - 1 tokens just before tokens[0], oldest first
     void hint(const llama_token * prefix, int32_t n_prefix, const llama_token * tokens, int32_t n_tokens);
 
+    // rows a ubatch is about to gather: served before the token hints, which are for later work.
+    // Takes the madvise() syscalls (about 1 us per row, 16 ms for a 1024-token ubatch) off the caller.
+    void hint_rows(const int32_t * rows, size_t n_rows);
+
 private:
     struct job {
         std::vector<llama_token> tokens; // n_prev history tokens, then the hinted tokens
+        std::vector<int32_t>     rows;   // or table rows, when tokens is empty
+        size_t                   done = 0; // hinted tokens so far: a token job yields after each slice
     };
 
     void run();

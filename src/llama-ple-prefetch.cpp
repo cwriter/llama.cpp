@@ -63,6 +63,19 @@ void llama_ple_prefetcher::hint(const llama_token * prefix, int32_t n_prefix, co
     cv.notify_one();
 }
 
+void llama_ple_prefetcher::hint_rows(const int32_t * rows, size_t n_rows) {
+    if (n_rows == 0) {
+        return;
+    }
+    job j;
+    j.rows.assign(rows, rows + n_rows);
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        jobs.push_front(std::move(j));
+    }
+    cv.notify_one();
+}
+
 void llama_ple_prefetcher::run() {
     const auto & hp    = model.hparams;
     const auto * table = model.per_layer_tok_embd;
@@ -86,24 +99,37 @@ void llama_ple_prefetcher::run() {
             jobs.pop_front();
         }
 
-        const size_t n = j.tokens.size() - n_prev;
-        for (size_t i0 = 0; i0 < n; i0 += chunk) {
-            const size_t i1 = std::min(n, i0 + chunk);
-            rows.resize((i1 - i0) * n_heads);
-            for (size_t i = i0; i < i1; ++i) {
-                llama_token tok = j.tokens[n_prev + i];
-                if (tok < 0) {
-                    // a non-text position (image); its row is not known here
-                    tok = (llama_token) hp.ple_eos_token_id;
-                }
-                llama_ple_hash_rows(hp, tok, j.tokens.data() + i, rows.data() + (i - i0) * n_heads);
-            }
-            llama_prefetch_rows(table, rows.data(), rows.size());
+        if (j.tokens.empty()) {
+            llama_prefetch_rows(table, j.rows.data(), j.rows.size());
+            continue;
+        }
 
+        const size_t n  = j.tokens.size() - n_prev;
+        const size_t i0 = j.done;
+        const size_t i1 = std::min(n, i0 + chunk);
+        rows.resize((i1 - i0) * n_heads);
+        for (size_t i = i0; i < i1; ++i) {
+            llama_token tok = j.tokens[n_prev + i];
+            if (tok < 0) {
+                // a non-text position (image); its row is not known here
+                tok = (llama_token) hp.ple_eos_token_id;
+            }
+            llama_ple_hash_rows(hp, tok, j.tokens.data() + i, rows.data() + (i - i0) * n_heads);
+        }
+        llama_prefetch_rows(table, rows.data(), rows.size());
+
+        // the rest of this job goes back after any rows jobs, which a ubatch is waiting for
+        j.done = i1;
+        if (j.done < n) {
             std::lock_guard<std::mutex> lock(mtx);
             if (stop) {
                 return;
             }
+            auto it = jobs.begin();
+            while (it != jobs.end() && it->tokens.empty()) {
+                ++it;
+            }
+            jobs.insert(it, std::move(j));
         }
     }
 }

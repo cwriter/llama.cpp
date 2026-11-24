@@ -61,6 +61,22 @@ B is a cold 3,847-token prompt. The values are B's prompt time in ms for reps 0/
   about 4% until the task starts.
 - Greedy outputs vary run to run in the third token with the strand off as well (QSA top-k).
 
+## The gather's own readahead is asynchronous
+
+Each ubatch also hints its own rows right before the CPU gather. On the submit thread that cost
+15.5 to 16.7 ms per 1024-token ubatch, even with every page resident: about 16k `madvise` calls of
+about 1 us each. The rows now go to the prefetch worker ahead of any token hints. The prefetch worker
+belongs to `llama_model`, so the graph input can reach it. A warm 3,847-token prompt (alternated
+sync/async/sync/async, the same binary with a switch that was not committed):
+
+| | sync | async | sync | async |
+|---|---|---|---|---|
+| alone (rep 1/2) | 3314 / 3315 | 3259 / 3262 | 3319 / 3320 | 3275 / 3260 |
+| while another slot decodes (rep 1/2) | 3468 / 3502 | 3417 / 3433 | 3476 / 3480 | 3425 / 3459 |
+
+That is about 50 ms per request, three ubatches of about 16 ms. While the host runs ahead of the GPU
+(rep 0, before the re-plan issue below sets in), it was hidden anyway.
+
 ## Open
 
 - Separately, in every arm, a 3.8k prompt that follows a 16k or a concurrent prompt re-plans every

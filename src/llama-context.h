@@ -7,14 +7,12 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
-#include "llama-ple-prefetch.h"
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
 #include <array>
-#include <mutex>
 #include <map>
 #include <vector>
 
@@ -526,10 +524,6 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
-
-    // PLE page-cache readahead for hinted tokens, created on the first hint
-    std::once_flag                        ple_prefetch_once;
-    std::unique_ptr<llama_ple_prefetcher> ple_prefetch;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;
