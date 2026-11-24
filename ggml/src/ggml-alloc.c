@@ -476,6 +476,7 @@ struct hash_node {
     struct buffer_address addr;
     bool allocated;
     bool absorbed; // the backend fuses this node away, so it gets no buffer
+    size_t size_floor; // planned size carried over from the previous plan of the same topology
 };
 
 struct tensor_alloc {
@@ -511,6 +512,21 @@ struct ggml_gallocr {
 
     bool * fusion_absorbed; // [fusion_n_nodes], NULL if no plan
     int fusion_n_nodes;
+
+    // during a reserve: the planned sizes of an earlier plan of a graph with the same number of nodes and leafs
+    // ([n_nodes][1 + GGML_MAX_SRC], then [n_leafs]); NULL otherwise
+    size_t * carry;
+
+    // the last planned sizes per topology (n_nodes, n_leafs): a scheduler can alternate between graphs of two shapes
+    // (single- and multi-sequence ubatches), and each keeps its own high-water mark
+#define GGML_GALLOCR_N_PLANS 4
+    struct {
+        int      n_nodes;
+        int      n_leafs;
+        size_t * sizes; // NULL if unused
+        uint64_t used;  // LRU stamp
+    } plans[GGML_GALLOCR_N_PLANS];
+    uint64_t plan_stamp;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -556,6 +572,10 @@ ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
     if (galloc == NULL) {
         return;
+    }
+
+    for (int k = 0; k < GGML_GALLOCR_N_PLANS; k++) {
+        free(galloc->plans[k].sizes);
     }
 
     for (int i = 0; i < galloc->n_buffers; i++) {
@@ -635,9 +655,13 @@ static bool ggml_gallocr_inplace_views(ggml_gallocr_t galloc) {
 }
 
 // a tensor gets the most space its backend may need for it in any later graph of the same topology,
-// so such a graph still fits the plan; size_max records exactly this planned size
+// so such a graph still fits the plan; size_max records exactly this planned size. It is never less than the same
+// tensor was planned with before: a smaller graph of the same topology (the last ubatch of a prompt) must not shrink
+// the plan, or the next larger one re-plans, with a sync of every device, ubatch by ubatch
 static size_t ggml_gallocr_plan_size(ggml_gallocr_t galloc, int buffer_id, const struct ggml_tensor * t) {
-    return ggml_backend_buft_get_max_alloc_size(galloc->bufts[buffer_id], t);
+    const size_t size = ggml_backend_buft_get_max_alloc_size(galloc->bufts[buffer_id], t);
+    const size_t floor = ggml_gallocr_hash_get(galloc, (struct ggml_tensor *) t)->size_floor;
+    return size > floor ? size : floor;
 }
 
 static bool ggml_gallocr_is_own(ggml_gallocr_t galloc, struct ggml_tensor * t) {
@@ -725,6 +749,11 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                 INPL_DIAG("[INPL] %s (%.0f MiB) parent %s: n_children=%d n_views=%d is_view=%d\n",
                         node->name, ggml_nbytes(node)/1048576.0, parent->name,
                         p_hn->n_children, p_hn->n_views, ggml_impl_is_view(parent));
+                // a carried-over floor can plan the node larger than the parent it would reuse
+                if (ggml_gallocr_plan_size(galloc, buffer_id, node) >
+                        ggml_gallocr_plan_size(galloc, ggml_gallocr_hash_get(galloc, p_owner)->buffer_id, p_owner)) {
+                    continue;
+                }
                 if (p_hn->n_children == 1 && p_hn->n_views == 0) {
                     if (ggml_impl_is_view(parent)) {
                         struct ggml_tensor * view_src = parent->view_src;
@@ -849,6 +878,26 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     ggml_hash_set_reset(&galloc->hash_set);
     memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
 
+    if (galloc->carry) {
+        const size_t * c = galloc->carry;
+        for (int i = 0; i < graph->n_nodes; i++) {
+            struct ggml_tensor * node = graph->nodes[i];
+            struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+            if (c[0] > hn->size_floor) { hn->size_floor = c[0]; }
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                if (node->src[j] && c[1 + j] > 0) {
+                    struct hash_node * shn = ggml_gallocr_hash_get(galloc, node->src[j]);
+                    if (c[1 + j] > shn->size_floor) { shn->size_floor = c[1 + j]; }
+                }
+            }
+            c += 1 + GGML_MAX_SRC;
+        }
+        for (int i = 0; i < graph->n_leafs; i++) {
+            struct hash_node * hn = ggml_gallocr_hash_get(galloc, graph->leafs[i]);
+            if (c[i] > hn->size_floor) { hn->size_floor = c[i]; }
+        }
+    }
+
     // allocate leafs
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
     for (int i = 0; i < graph->n_leafs; i++) {
@@ -965,8 +1014,21 @@ static bool ggml_gallocr_reserve_n_impl(
         ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
     }
 
+    // the same number of nodes and leafs is taken as the same topology: carry its last planned sizes over (a larger
+    // size is always safe, it only keeps the buffers at their high-water mark)
+    galloc->carry = NULL;
+    int plan_slot = -1;
+    for (int k = 0; k < GGML_GALLOCR_N_PLANS; k++) {
+        if (galloc->plans[k].sizes && galloc->plans[k].n_nodes == graph->n_nodes && galloc->plans[k].n_leafs == graph->n_leafs) {
+            plan_slot = k;
+            galloc->carry = galloc->plans[k].sizes;
+            break;
+        }
+    }
+
     // allocate in hash table
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    galloc->carry = NULL;
 
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {
@@ -1022,6 +1084,39 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
             galloc->leaf_allocs[i].leaf.size_max = ggml_gallocr_plan_size(galloc, hn->buffer_id, leaf);
+        }
+    }
+
+    // remember this plan's sizes for the next reserve of the same topology
+    {
+        if (plan_slot < 0) {
+            plan_slot = 0;
+            for (int k = 1; k < GGML_GALLOCR_N_PLANS; k++) {
+                if (!galloc->plans[k].sizes || galloc->plans[k].used < galloc->plans[plan_slot].used) {
+                    plan_slot = k;
+                    if (!galloc->plans[k].sizes) {
+                        break;
+                    }
+                }
+            }
+            free(galloc->plans[plan_slot].sizes);
+            galloc->plans[plan_slot].sizes = malloc(sizeof(size_t) * ((size_t) graph->n_nodes * (1 + GGML_MAX_SRC) + graph->n_leafs));
+            galloc->plans[plan_slot].n_nodes = graph->n_nodes;
+            galloc->plans[plan_slot].n_leafs = graph->n_leafs;
+        }
+        size_t * c = galloc->plans[plan_slot].sizes;
+        if (c) {
+            for (int i = 0; i < graph->n_nodes; i++) {
+                c[0] = galloc->node_allocs[i].dst.size_max;
+                for (int j = 0; j < GGML_MAX_SRC; j++) {
+                    c[1 + j] = galloc->node_allocs[i].src[j].size_max;
+                }
+                c += 1 + GGML_MAX_SRC;
+            }
+            for (int i = 0; i < graph->n_leafs; i++) {
+                c[i] = galloc->leaf_allocs[i].leaf.size_max;
+            }
+            galloc->plans[plan_slot].used = ++galloc->plan_stamp;
         }
     }
 
