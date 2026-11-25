@@ -250,6 +250,9 @@ public:
     // for compatibility with speculative decoding, ctx shift
     const llama_tokens & get_tokens() const;
 
+    // one entry per position, LLAMA_TOKEN_NULL where a media chunk sits; read-only, so also allowed with mtmd
+    const llama_tokens & get_tokens_with_null() const { return tokens; }
+
     llama_tokens get_text_tokens() const;
 
     std::vector<char> serialize() const;

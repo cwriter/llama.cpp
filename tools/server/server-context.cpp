@@ -3019,7 +3019,7 @@ private:
             }
         }
         n_past = std::min(n_past, task.tokens.size() - 1);
-        prefetch.hint(task.id, plan.id_slot, task.tokens.get_tokens(), n_past);
+        prefetch.hint(task.id, plan.id_slot, task.tokens.get_tokens_with_null(), n_past);
     }
 
     bool process_single_task(server_task && task, bool is_yielding) {
@@ -4760,7 +4760,7 @@ private:
                         n_in_batch += t.id_slot == slot.id && t.is_prompt;
                     }
                     const size_t start = n_end - std::min(n_end, n_in_batch);
-                    prefetch.hint(slot.task->id, slot.id, slot.task->tokens.get_tokens(), start, n_end + prefetch.n_ahead);
+                    prefetch.hint(slot.task->id, slot.id, slot.task->tokens.get_tokens_with_null(), start, n_end + prefetch.n_ahead);
                 }
             }
         }
