@@ -110,12 +110,6 @@ jobs:
           #  arch: 'arm64'
           #  os: macos-14
           #  defines: "-DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DGGML_CPU_KLEIDIAI=ON"
-          - build: 'x64'
-            arch: 'x64'
-            os: macos-15-intel
-            # Metal is disabled on x64 due to intermittent failures with Github runners not having a GPU:
-            # https://github.com/ggml-org/llama.cpp/actions/runs/8635935781/job/23674807267#step:5:2313
-            defines: "-DGGML_METAL=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3"
 
     runs-on: ${{ matrix.os }}
 
@@ -130,7 +124,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
@@ -196,7 +190,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Dependencies
         id: depends
@@ -274,7 +268,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Dependencies
         id: depends
@@ -381,7 +375,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Dependencies
         id: depends
@@ -479,7 +473,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Set up JDK
         uses: actions/setup-java@v5
@@ -571,7 +565,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Build
         id: cmake_build
@@ -624,7 +618,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Build
         id: cmake_build
@@ -658,8 +652,8 @@ jobs:
 
     env:
       # Sync versions in build-openvino.yml, ci-self-hosted-openvino.yml, release.yml, release-publish.yml, build-cache.yml, .devops/openvino.Dockerfile, docs/backend/OPENVINO.md
-      OPENVINO_VERSION_MAJOR: "2026.4.1"
-      OPENVINO_VERSION_FULL: "2026.4.1.22982.07f9c262b05"
+      OPENVINO_VERSION_MAJOR: "2026.5"
+      OPENVINO_VERSION_FULL: "2026.5.0.23836.73088206582"
 
     steps:
       - name: Clone
@@ -672,7 +666,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
@@ -691,7 +685,7 @@ jobs:
         id: cache-openvino
         with:
           path: ./openvino_toolkit
-          key: cache-gha-openvino-toolkit-v${{ env.OPENVINO_VERSION_FULL }}-${{ runner.os }}
+          key: cache-gha-openvino-toolkit-ubuntu24-v${{ env.OPENVINO_VERSION_FULL }}-${{ runner.os }}
 
       - name: Setup OpenVINO Toolkit
         if: steps.cache-openvino.outputs.cache-hit != 'true'
@@ -700,6 +694,7 @@ jobs:
           path: ./openvino_toolkit
           version_major: ${{ env.OPENVINO_VERSION_MAJOR }}
           version_full: ${{ env.OPENVINO_VERSION_FULL }}
+          ubuntu_version: "24"
 
       - name: Install OpenVINO dependencies
         run: |
@@ -767,8 +762,8 @@ jobs:
 
     env:
       # Sync versions in build-openvino.yml, ci-self-hosted-openvino.yml, release.yml, release-publish.yml, build-cache.yml, .devops/openvino.Dockerfile, docs/backend/OPENVINO.md
-      OPENVINO_VERSION_MAJOR: "2026.4.1"
-      OPENVINO_VERSION_FULL: "2026.4.1.22982.07f9c262b05"
+      OPENVINO_VERSION_MAJOR: "2026.5"
+      OPENVINO_VERSION_FULL: "2026.5.0.23836.73088206582"
 
     steps:
       - name: Clone
@@ -894,11 +889,16 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Install Ninja
         run: |
           choco install ninja
+
+      - name: Install LLVM
+        run: |
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
@@ -1124,7 +1124,7 @@ jobs:
             target: 'ggml-vulkan'
           - backend: 'opencl-adreno'
             arch: 'arm64'
-            defines: '-G "Ninja Multi-Config" -D CMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP/opencl-arm64-release" -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON'
+            defines: '-G "Ninja Multi-Config" -D CMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP/opencl-arm64-release" -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF'
             target: 'ggml-opencl'
 
     steps:
@@ -1145,6 +1145,11 @@ jobs:
         id: install_ninja
         run: |
           choco install ninja
+
+      - name: Install LLVM
+        run: |
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
       # TODO: these jobs need to use llvm toolchain in order to utilize the ccache
       #- name: ccache
@@ -1460,7 +1465,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Dependencies
         id: depends
@@ -1532,7 +1537,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Free up disk space
         uses: ggml-org/free-disk-space@v1.3.1
@@ -1647,7 +1652,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: llama-ui.zip
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Dependencies
         id: depends

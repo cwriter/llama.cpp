@@ -38,6 +38,7 @@ struct llama_file {
     void write_u32(uint32_t val) const;
 
     size_t read_alignment() const;
+    const char * path() const;
     bool has_direct_io() const;
 private:
     struct impl;
@@ -90,5 +91,3 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 // populate: also wait until they are read in and mapped (Linux MADV_POPULATE_READ), so a later access does not
 // fault; it blocks the caller for the I/O, so it is meant for a background thread.
 void llama_prefetch(llama_memory_ranges mr, bool populate = false);
-
-size_t llama_path_max();
