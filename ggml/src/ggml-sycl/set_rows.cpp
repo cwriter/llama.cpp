@@ -2,6 +2,7 @@
 #include "kv-soa.hpp"
 #include "cpy.hpp"
 #include "fill.hpp"
+#include "float-types.hpp"
 #include "kq-mask-bits.hpp"
 
 #include "convert.hpp"
@@ -117,40 +118,10 @@ void ggml_sycl_op_set_rows_filled_add(ggml_backend_sycl_context & ctx, ggml_tens
     }
 }
 
-namespace utils {
-template<typename T>
-static constexpr bool is_arithmetic_v() {
-    return std::is_arithmetic_v<T> || std::is_same_v<T, sycl::half>
-#ifdef GGML_SYCL_HAS_BF16
-        || std::is_same_v<T, sycl::ext::oneapi::bfloat16>
-#endif
-        || std::is_same_v<T, ggml_fp8_e4m3_t>
-        ;
-}
-}
-
 template<typename TIn, typename TOut>
-static inline std::enable_if_t<utils::is_arithmetic_v<TIn>() && utils::is_arithmetic_v<TOut>(), void>
-convert (const char* src, char* dst) {
-    auto src_val = *reinterpret_cast<const TIn*>(src);
-    if constexpr (std::is_same_v<TIn, ggml_fp8_e4m3_t> || std::is_same_v<TOut, ggml_fp8_e4m3_t>) {
-        // sycl::vec does not support ggml_fp8_e4m3_t, so f8 uses ggml_sycl_cast
-        *reinterpret_cast<TOut*>(dst) = ggml_sycl_cast<TOut>(src_val);
-    } else {
-        auto dst_val = sycl::vec<TIn, 1>(src_val).template convert<TOut, sycl::rounding_mode::automatic>()[0];
-        *reinterpret_cast<TOut*>(dst) = dst_val;
-    }
+static inline void convert(const char * src, char * dst) {
+    *reinterpret_cast<TOut *>(dst) = ggml_sycl_cast<TOut>(*reinterpret_cast<const TIn *>(src));
 }
-
-#ifdef GGML_SYCL_HAS_BF16
-// sycl::vec::convert does not provide a half -> bfloat16 path, so route through float.
-template<>
-inline void convert<sycl::half, sycl::ext::oneapi::bfloat16>(const char* src, char* dst) {
-    const float tmp = sycl::vec<sycl::half, 1>(*reinterpret_cast<const sycl::half*>(src))
-                          .template convert<float, sycl::rounding_mode::automatic>()[0];
-    *reinterpret_cast<sycl::ext::oneapi::bfloat16*>(dst) = sycl::ext::oneapi::bfloat16(tmp);
-}
-#endif
 
 template <typename TIn, typename TIdx, typename blockType, int qk, cpy_kernel_t cpyblck>
 static void set_rows_sycl_q(const char * __restrict__ src0_d,
@@ -759,21 +730,11 @@ void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32 || dst->src[0]->type == GGML_TYPE_F16);
-    GGML_ASSERT(dst->src[1]->type == GGML_TYPE_I64 || dst->src[1]->type == GGML_TYPE_I32);
-
-    // dispatch on the index type (src1) and the source value type (src0)
-    if (src0->type == GGML_TYPE_F16) {
+    GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
+    GGML_SYCL_DISPATCH_FLOAT_TYPES(src0->type, TIn,
         if (src1->type == GGML_TYPE_I64) {
-            set_rows_sycl<sycl::half, int64_t>(ctx, src0, src1, dst);
+            set_rows_sycl<TIn, int64_t>(ctx, src0, src1, dst);
         } else {
-            set_rows_sycl<sycl::half, int32_t>(ctx, src0, src1, dst);
-        }
-    } else {
-        if (src1->type == GGML_TYPE_I64) {
-            set_rows_sycl<float, int64_t>(ctx, src0, src1, dst);
-        } else {
-            set_rows_sycl<float, int32_t>(ctx, src0, src1, dst);
-        }
-    }
+            set_rows_sycl<TIn, int32_t>(ctx, src0, src1, dst);
+        });
 }
