@@ -518,9 +518,11 @@ struct ggml_gallocr {
     // ([n_nodes][1 + GGML_MAX_SRC], then [n_leafs]); NULL otherwise
     size_t * carry;
 
-    // the last planned sizes per topology (n_nodes, n_leafs): a scheduler can alternate between graphs of two shapes
-    // (single- and multi-sequence ubatches), and each keeps its own high-water mark
-#define GGML_GALLOCR_N_PLANS 4
+    // the last planned sizes per topology (n_nodes, n_leafs): a scheduler alternates between graphs of several shapes
+    // (single- and multi-sequence ubatches, raw and chat prompts, 1-3 slots), and each keeps its own high-water mark.
+    // An evicted shape is planned again from its current ubatch, and inputs that grow with n_kv then re-plan (and
+    // synchronize every device) on each following ubatch of a long prompt: keep more shapes than a server visits
+#define GGML_GALLOCR_N_PLANS 16
     struct {
         int      n_nodes;
         int      n_leafs;
@@ -528,6 +530,7 @@ struct ggml_gallocr {
         uint64_t used;  // LRU stamp
     } plans[GGML_GALLOCR_N_PLANS];
     uint64_t plan_stamp;
+    int      plan_cur; // 1 + the slot of the plan in force, 0 if none
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -1118,6 +1121,7 @@ static bool ggml_gallocr_reserve_n_impl(
                 c[i] = galloc->leaf_allocs[i].leaf.size_max;
             }
             galloc->plans[plan_slot].used = ++galloc->plan_stamp;
+            galloc->plan_cur              = plan_slot + 1;
         }
     }
 
@@ -1302,6 +1306,12 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
 #endif
             return false;
         }
+    }
+
+    // a graph that runs on the plan in force uses its topology: the LRU stamp must count uses, not only re-plans,
+    // or the shape that never needs a re-plan is the first one evicted
+    if (galloc->plan_cur > 0) {
+        galloc->plans[galloc->plan_cur - 1].used = ++galloc->plan_stamp;
     }
 
     // reset buffers
