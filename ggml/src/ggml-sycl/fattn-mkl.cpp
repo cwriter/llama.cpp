@@ -280,7 +280,7 @@ static void mkl_fa_softmax_chunk_1p(
             sycl::half4 *        s4  = (sycl::half4 *) (S_f16 + (int64_t) row * ld);
             const sycl::half4 *  m4  = nullptr;
             if (SEL != 2 && mask_data) {
-                const int m_head = mask_n_heads > 1 ? kvh_head + gqa_group : 0;
+                const int m_head = mask_n_heads > 1 ? (kvh_head + gqa_group) % mask_n_heads : 0;
                 m4 = (const sycl::half4 *) (mask_data + m_head * mask_head_stride + q_row * mask_row_stride + chunk_start);
             }
             const uint32_t * sel_row = SEL ? sel_bits + q_row * sel_words : nullptr;
