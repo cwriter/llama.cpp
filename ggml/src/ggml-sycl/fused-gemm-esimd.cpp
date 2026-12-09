@@ -1650,3 +1650,170 @@ DENSE_GEMM_ESIMD_INSTANCE(block_iq1_s)
 DENSE_GEMM_ESIMD_INSTANCE(block_iq1_m)
 #undef DENSE_GEMM_ESIMD_INSTANCE
 #undef DENSE_GEMM_ESIMD_INSTANCE_T
+
+// Lightning indexer on quantized keys: the keys are the weight rows (M = n_kv, K = 128), q packed as B with
+// column t * hp + h. A thread owns MR keys x TT tokens and runs the k loop once per tile of 64 head columns.
+// The last key block starts at n_kv - MR, so it overlaps the one before and writes the same values again.
+template <typename block_q_t, typename T, typename A, int HPT> struct lightning_indexer_esimd_kernel {
+    using F                = grouped_gemm_esimd_a<block_q_t, A::MR>;
+    static constexpr int K   = GGML_SYCL_LI_ESIMD_EMBD;
+    static constexpr int NT  = 4;
+    static constexpr int BNT = NT * A::NW;
+    static constexpr int TT  = BNT / HPT;
+    static_assert(BNT % HPT == 0, "head columns must fill the tile");
+
+    const char * k;
+    const T *    packed;
+    const char * w;
+    const char * m;
+    char *       dst;
+    int          n_kv;
+    int          n_head;
+    int          n_batch;
+    int          n_htiles;
+    int          Npad;
+    int          nem3;
+    int          GM;
+    size_t       nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        if constexpr (grouped_gemm_built<A>()) {
+            run(it);
+        }
+    }
+
+    ESIMD_INLINE void run(sycl::nd_item<1> it) const {
+        using namespace sycl::ext::intel::esimd;
+        constexpr int MR = A::MR;
+
+        if constexpr (F::slm_bytes > 0) {
+            slm_init<F::slm_bytes>();
+            F::init_slm();
+        }
+
+        const int mblocks = (n_kv + MR - 1) / MR;
+        const int ntg     = (n_batch + TT - 1) / TT;
+        const int per_s   = mblocks * ntg;
+        const int gall    = it.get_global_id(0);
+        const int s       = gall / per_s;
+        const int gid     = gall - s * per_s;
+        const int grp     = gid / (GM * ntg);
+        const int in      = gid - grp * GM * ntg;
+        const int gm      = GM < mblocks - grp * GM ? GM : mblocks - grp * GM;
+        const int mb      = grp * GM + in % gm;
+        const int tg      = in / gm;
+        const int m0      = mb * MR < n_kv - MR ? mb * MR : n_kv - MR;
+        const int t0      = tg * TT;
+        const int hp      = HPT * n_htiles;
+
+        const int                                           bpr = K / F::qk;
+        const grouped_gemm_esimd::slice<MR, typename A::HW> sl  = {
+            (const uint8_t *) (k + s * nbk3), n_kv, bpr, n_kv * bpr, m0, true, F::bytes
+        };
+        const uint32_t * bp = (const uint32_t *) (packed + (size_t) s * K * Npad);
+        const float *    ws = (const float *) (w + s * nbw3);
+
+        simd<float, MR> score[TT];
+#pragma unroll
+        for (int tl = 0; tl < TT; ++tl) {
+            score[tl] = 0.0f;
+        }
+
+        for (int ht = 0; ht < n_htiles; ++ht) {
+            const int n0 = t0 * hp + ht * BNT;
+
+            grouped_gemm_core<F, T, A, NT, 1, true> core;
+            core.init(K / GROUPED_GEMM_QK);
+#pragma unroll
+            for (int kb = 0; kb < K / GROUPED_GEMM_QK; ++kb) {
+                core.step(sl, bp, Npad, K, n0, kb);
+            }
+
+            // the head weights of the tile's columns, 0 for padded heads and tokens
+            simd<float, BNT> wv;
+#pragma unroll
+            for (int u = 0; u < BNT / 32; ++u) {
+                simd<uint32_t, 32> c(u * 32, 1);
+                simd<uint32_t, 32> t = c / HPT + t0;
+                simd<uint32_t, 32> h = c % HPT + ht * HPT;
+                simd_mask<32>      bad = (t >= (uint32_t) n_batch) | (h >= (uint32_t) n_head);
+                t.merge(0u, bad);
+                h.merge(0u, bad);
+                simd<float, 32> v = gather<float, 32>(ws, simd<uint32_t, 32>(t * (uint32_t) nbw1 + h * (uint32_t) sizeof(float)));
+                v.merge(0.0f, bad);
+                wv.template select<32, 1>(u * 32) = v;
+            }
+
+#pragma unroll
+            for (int c = 0; c < BNT; ++c) {
+                simd<float, MR> col = core.column(c);
+                col.merge(0.0f, col < 0.0f);
+                score[c / HPT] += col * (float) wv[c];
+            }
+        }
+
+        const simd<uint32_t, MR> moff(0, sizeof(sycl::half));
+#pragma unroll
+        for (int tl = 0; tl < TT; ++tl) {
+            const int t = t0 + tl;
+            if (t < n_batch) {
+                const uint16_t * mrow = (const uint16_t *) (m + t * nbm1 + (s % nem3) * nbm3) + m0;
+                simd<uint16_t, MR>   mb16 = gather<uint16_t, MR>(mrow, moff);
+                simd<float, MR>      mv   = simd<sycl::half, MR>(mb16.template bit_cast_view<sycl::half>());
+                float *              out  = (float *) (dst + t * nb1 + s * nb3) + m0;
+                block_store<float, MR>(out, score[tl] + mv, element_aligned_tag{});
+            }
+        }
+    }
+
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+template <typename block_q_t, typename T, int HPT>
+static void lightning_indexer_esimd_launch(const ggml_sycl_li_esimd_args & a, const T * packed, int Npad,
+                                           dpct::queue_ptr stream) {
+    using A          = grouped_gemm_arch<ggml_sycl_xmx::xe2, GROUPED_GEMM_MR>;
+    using KERNEL     = lightning_indexer_esimd_kernel<block_q_t, T, A, HPT>;
+    const int mb     = (a.n_kv + A::MR - 1) / A::MR;
+    const int ntg    = (a.n_batch + KERNEL::TT - 1) / KERNEL::TT;
+    const int ht     = a.n_head > HPT ? (a.n_head + HPT - 1) / HPT : 1;
+    stream->parallel_for(sycl::nd_range<1>((size_t) a.n_stream * mb * ntg, 1),
+                         KERNEL{ a.k, packed, a.w, a.m, a.dst, a.n_kv, a.n_head, a.n_batch, ht, Npad, a.nem3,
+                                 GGML_SYCL_LI_ESIMD_GM, a.nbk3, a.nbw1, a.nbw3, a.nbm1, a.nbm3, a.nb1, a.nb3 });
+}
+
+template <typename block_q_t, typename T>
+bool ggml_sycl_lightning_indexer_esimd(const ggml_sycl_li_esimd_args & a, const T * packed, int hp, int Npad,
+                                       dpct::queue_ptr stream) {
+    using F = grouped_gemm_esimd_a<block_q_t, GROUPED_GEMM_MR>;
+    constexpr int K = GGML_SYCL_LI_ESIMD_EMBD;
+    if (!F::supported || !F::ok(K, true) || a.n_kv < GROUPED_GEMM_MR || a.nbk2 != (size_t) (K / F::qk) * sizeof(block_q_t) ||
+        (uintptr_t) a.k % 4 != 0 || a.nbk3 % 4 != 0 || (uintptr_t) packed % 64 != 0 || Npad % 64 != 0 ||
+        hp != ggml_sycl_li_esimd_hp(a.n_head) || Npad != ggml_sycl_li_esimd_npad(a.n_head, a.n_batch) ||
+        (int64_t) a.n_stream * ((a.n_kv + GROUPED_GEMM_MR - 1) / GROUPED_GEMM_MR) * Npad > INT32_MAX) {
+        return false;
+    }
+    switch (hp < 64 ? hp : 64) {
+        case 4:  lightning_indexer_esimd_launch<block_q_t, T, 4>(a, packed, Npad, stream);  return true;
+        case 8:  lightning_indexer_esimd_launch<block_q_t, T, 8>(a, packed, Npad, stream);  return true;
+        case 16: lightning_indexer_esimd_launch<block_q_t, T, 16>(a, packed, Npad, stream); return true;
+        case 32: lightning_indexer_esimd_launch<block_q_t, T, 32>(a, packed, Npad, stream); return true;
+        case 64: lightning_indexer_esimd_launch<block_q_t, T, 64>(a, packed, Npad, stream); return true;
+        default: return false;
+    }
+}
+
+#define LI_ESIMD_INSTANCE_T(block_q_t, T)                                                                     \
+    template bool ggml_sycl_lightning_indexer_esimd<block_q_t, T>(const ggml_sycl_li_esimd_args &, const T *, \
+                                                                   int, int, dpct::queue_ptr);
+#define LI_ESIMD_INSTANCE(block_q_t)            \
+    LI_ESIMD_INSTANCE_T(block_q_t, sycl::half) \
+    LI_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16)
+LI_ESIMD_INSTANCE(block_q8_0)
+LI_ESIMD_INSTANCE(block_q4_0)
+LI_ESIMD_INSTANCE(block_q4_1)
+LI_ESIMD_INSTANCE(block_q5_0)
+LI_ESIMD_INSTANCE(block_q5_1)
+LI_ESIMD_INSTANCE(block_iq4_nl)
+#undef LI_ESIMD_INSTANCE
+#undef LI_ESIMD_INSTANCE_T

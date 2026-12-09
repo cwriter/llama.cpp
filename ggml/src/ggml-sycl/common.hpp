@@ -175,8 +175,9 @@ enum ggml_sycl_lightning_indexer_xmx_type {
     GGML_SYCL_LIGHTNING_INDEXER_XMX_F32  = 1 << 0,
     GGML_SYCL_LIGHTNING_INDEXER_XMX_F16  = 1 << 1,
     GGML_SYCL_LIGHTNING_INDEXER_XMX_BF16 = 1 << 2,
+    GGML_SYCL_LIGHTNING_INDEXER_XMX_QUANT = 1 << 3,
 };
-static constexpr int GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT = 7;
+static constexpr int GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT = 15;
 extern int g_ggml_sycl_lightning_indexer_xmx_types;
 extern int g_ggml_sycl_lightning_indexer_xmx_shapes;
 extern int g_ggml_sycl_memtrace;

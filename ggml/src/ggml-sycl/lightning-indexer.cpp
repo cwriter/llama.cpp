@@ -1,6 +1,7 @@
 #include "lightning-indexer.hpp"
 #include "dequantize.hpp"
 #include "xmx.hpp"
+#include "fused-gemm-esimd.hpp"
 
 // one sub-group of 4 x WARP_SIZE work-items per row: the most rows one launch can take
 static constexpr int64_t LI_F32_MAX_ROWS = INT32_MAX / (4 * WARP_SIZE) * 4;
@@ -505,6 +506,76 @@ static void lightning_indexer_fast_sycl(ggml_backend_sycl_context & ctx, ggml_te
 // f16 16x16x16 (bit 2 of GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES): B60, 4 heads 8-19% and 64 heads 33-47% faster than 8x16x16
 static constexpr int LI_XMX_PREFER = 1 << 1;
 
+template <typename T>
+static void li_esimd_pack_q(const char * q, T * packed, int n_head, int n_batch, int n_stream, int hp, int Npad,
+                            size_t nbq1, size_t nbq2, size_t nbq3, queue_ptr stream) {
+    stream->parallel_for(sycl::range<3>(n_stream, LI_EMBD / 2, Npad), [=](sycl::id<3> id) {
+        const int s  = id[0];
+        const int kp = id[1];
+        const int col = id[2];
+        const int t  = col / hp;
+        const int h  = col % hp;
+        float a = 0.0f;
+        float b = 0.0f;
+        if (t < n_batch && h < n_head) {
+            const float * row = (const float *) (q + h*nbq1 + t*nbq2 + s*nbq3);
+            a = row[2*kp];
+            b = row[2*kp + 1];
+        }
+        T * p = packed + (((size_t) s*(LI_EMBD/2) + kp)*Npad + col)*2;
+        p[0] = T(a);
+        p[1] = T(b);
+    });
+}
+
+// quantized keys: dequantized into the dpas operand by the ESIMD dense GEMM k loop
+static bool lightning_indexer_esimd(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+
+    if (!(g_ggml_sycl_lightning_indexer_xmx_types & GGML_SYCL_LIGHTNING_INDEXER_XMX_QUANT) ||
+        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 || q->ne[0] != GGML_SYCL_LI_ESIMD_EMBD ||
+        q->ne[1] > INT32_MAX || q->ne[2] > INT32_MAX / 64 || q->ne[3] > INT32_MAX || k->ne[2] > INT32_MAX) {
+        return false;
+    }
+    const int combo = xmx_pick_combo(ctx.stream(), GGML_TYPE_F32, GGML_TYPE_F16, GGML_PREC_UNDEFINED,
+                                     g_ggml_sycl_lightning_indexer_xmx_shapes, LI_XMX_PREFER);
+    if (combo < 0) {
+        return false;
+    }
+
+    const ggml_sycl_li_esimd_args a = {
+        (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data,
+        (int) k->ne[2], (int) q->ne[1], (int) q->ne[2], (int) q->ne[3], (int) m->ne[3],
+        k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
+    };
+    const int hp   = ggml_sycl_li_esimd_hp(a.n_head);
+    const int Npad = ggml_sycl_li_esimd_npad(a.n_head, a.n_batch);
+
+    bool done = false;
+    xmx_visit_combo(combo, [&](auto c) {
+        using S = decltype(c);
+        using T = typename S::tsb;
+        if constexpr (S::SG == 16 && (std::is_same_v<T, sycl::half> || std::is_same_v<T, sycl::ext::oneapi::bfloat16>)) {
+            ggml_sycl_pool_alloc<T> packed(ctx.pool(), (size_t) a.n_stream * LI_EMBD * Npad);
+            li_esimd_pack_q<T>((const char *) q->data, packed.get(), a.n_head, a.n_batch, a.n_stream, hp, Npad,
+                               q->nb[1], q->nb[2], q->nb[3], ctx.stream());
+            switch (k->type) {
+                case GGML_TYPE_Q8_0:   done = ggml_sycl_lightning_indexer_esimd<block_q8_0,   T>(a, packed.get(), hp, Npad, ctx.stream()); break;
+                case GGML_TYPE_Q4_0:   done = ggml_sycl_lightning_indexer_esimd<block_q4_0,   T>(a, packed.get(), hp, Npad, ctx.stream()); break;
+                case GGML_TYPE_Q4_1:   done = ggml_sycl_lightning_indexer_esimd<block_q4_1,   T>(a, packed.get(), hp, Npad, ctx.stream()); break;
+                case GGML_TYPE_Q5_0:   done = ggml_sycl_lightning_indexer_esimd<block_q5_0,   T>(a, packed.get(), hp, Npad, ctx.stream()); break;
+                case GGML_TYPE_Q5_1:   done = ggml_sycl_lightning_indexer_esimd<block_q5_1,   T>(a, packed.get(), hp, Npad, ctx.stream()); break;
+                case GGML_TYPE_IQ4_NL: done = ggml_sycl_lightning_indexer_esimd<block_iq4_nl, T>(a, packed.get(), hp, Npad, ctx.stream()); break;
+                default: break;
+            }
+        }
+    });
+    return done;
+}
+
 void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
     const ggml_tensor * q = dst->src[0];
@@ -552,6 +623,9 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     const bool small_shape = n_head > 0 && n_batch > 0 && n_stream > 0 && n_kv > 0 && nem3 > 0 &&
                              n_head <= max_index && n_batch <= max_index && n_stream <= max_index &&
                              n_kv <= max_index && nem3 <= max_index;
+    if (g_ggml_sycl_lightning_indexer && ggml_is_quantized(k->type) && lightning_indexer_esimd(ctx, dst)) {
+        return;
+    }
     if (g_ggml_sycl_lightning_indexer && aligned && small_shape) {
         const int type_bit = k->type == GGML_TYPE_F32  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F32 :
                              k->type == GGML_TYPE_F16  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F16 :

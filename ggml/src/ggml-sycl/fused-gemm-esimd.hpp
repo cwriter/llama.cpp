@@ -49,6 +49,43 @@ template <typename block_q_t, typename T>
 bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * dst, int M, int N, int Npad, int K,
                                 bool reordered, dpct::queue_ptr stream);
 
+// Lightning indexer with quantized keys on the dense dequant GEMM k loop. q is packed as B: [n_stream][K/2][Npad][2] T,
+// column t * hp + h, zero for padded heads and tokens. Xe2 / Xe-HPC only; false when the shape is not covered.
+static constexpr int GGML_SYCL_LI_ESIMD_EMBD = 128;
+static constexpr int GGML_SYCL_LI_ESIMD_GM   = 8;
+
+// head columns of one token: a power of two from 4 to 64, then whole tiles of 64
+inline int ggml_sycl_li_esimd_hp(int n_head) {
+    if (n_head > 64) {
+        return (n_head + 63) / 64 * 64;
+    }
+    int hp = 4;
+    while (hp < n_head) {
+        hp *= 2;
+    }
+    return hp;
+}
+
+// columns of packed q: whole token groups of one 64-column tile
+inline int ggml_sycl_li_esimd_npad(int n_head, int n_batch) {
+    const int hp = ggml_sycl_li_esimd_hp(n_head);
+    const int tt = hp < 64 ? 64 / hp : 1;
+    return (n_batch + tt - 1) / tt * tt * hp;
+}
+
+struct ggml_sycl_li_esimd_args {
+    const char * k;
+    const char * w;
+    const char * m;
+    char *       dst;
+    int          n_kv, n_head, n_batch, n_stream, nem3;
+    size_t       nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3;
+};
+
+template <typename block_q_t, typename T>
+bool ggml_sycl_lightning_indexer_esimd(const ggml_sycl_li_esimd_args & a, const T * packed, int hp, int Npad,
+                                       dpct::queue_ptr stream);
+
 // GGML_SYCL_MMID_ESIMD: 1 (default) takes the ESIMD kernel above where it applies, 0 never does
 bool ggml_sycl_grouped_gemm_esimd_enabled();
 
