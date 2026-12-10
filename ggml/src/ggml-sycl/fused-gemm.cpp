@@ -1385,13 +1385,17 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, cons
 
 // Dense MUL_MAT on the ESIMD dequant GEMM: src1 packed once as the dpas B operand, the weight decoded
 // straight into the A operand per 64 columns (ggml_sycl_dense_gemm_esimd).
+static constexpr int FG_DENSE_BN = 64;  // columns of one dense thread tile
+
 template <typename S>
 static bool fg_dense_esimd_run(ggml_type src0_type, bool reordered, const void * src0, const float * src1, float * dst,
                                int64_t M, int64_t N, int64_t K, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    if constexpr (!fg_esimd_combo<S>() || S::SG != 16) {
+    if constexpr (!fg_esimd_combo<S>()) {
         return false;
     } else {
-        const int Npad = (int) (((N + S::BN - 1) / S::BN) * S::BN);
+        // padded to the kernel's 64-column thread tile: without 2D block loads (Xe-HPG) nothing clamps
+        // the reads of the last tile's columns to the surface, so they must stay inside the buffer
+        const int Npad = (int) (((N + FG_DENSE_BN - 1) / FG_DENSE_BN) * FG_DENSE_BN);
         ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
         fused_gemm_pack_b<typename S::EB>(src1, packed_b.get(), (int) N, Npad, (int) K, stream);
         const typename S::tsb * packed   = packed_b.get();
@@ -1400,7 +1404,7 @@ static bool fg_dense_esimd_run(ggml_type src0_type, bool reordered, const void *
             using block_q_t = typename decltype(tag)::type;
             if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t> && !std::is_same_v<block_q_t, sycl::half> &&
                           !std::is_same_v<block_q_t, sycl::ext::oneapi::bfloat16>) {
-                launched = ggml_sycl_dense_gemm_esimd<block_q_t, typename S::tsb>(
+                launched = ggml_sycl_dense_gemm_esimd<block_q_t, typename S::tsb, S::SG>(
                     (const char *) src0, packed, dst, (int) M, (int) N, Npad, (int) K, reordered, stream);
             }
         });
@@ -1414,8 +1418,8 @@ bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, 
     if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 || !ggml_sycl_grouped_gemm_esimd_enabled() ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
         !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) || N <= 0 ||
-        N > INT32_MAX / 4 - GGML_SYCL_FG_BN || M > INT32_MAX / K ||
-        ((N + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN) * GGML_SYCL_FG_BN > INT32_MAX / K) {
+        N > INT32_MAX / 4 - FG_DENSE_BN || M > INT32_MAX / K ||
+        ((N + FG_DENSE_BN - 1) / FG_DENSE_BN) * FG_DENSE_BN > INT32_MAX / K) {
         return false;
     }
     bool covered = false;

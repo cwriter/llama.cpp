@@ -44,8 +44,9 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
 
 // Dense dequant GEMM on the same formats (not F16 / BF16): MR x 64 tiles over the whole K, thread order
 // grouped by row blocks so concurrent threads share weight rows in L2. B packed as [K/2][Npad][2] T, dst
-// [N][M]. Xe2 / Xe-HPC only (2D block loads); false when the shape is not covered.
-template <typename block_q_t, typename T>
+// [N][M]. NW as above: 16 (Xe2 / Xe-HPC, 32 rows a thread), 8 (Xe-HPG, 16 rows). False when the shape is
+// not covered.
+template <typename block_q_t, typename T, int NW>
 bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * dst, int M, int N, int Npad, int K,
                                 bool reordered, dpct::queue_ptr stream);
 

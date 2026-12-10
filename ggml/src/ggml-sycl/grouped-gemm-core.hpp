@@ -210,7 +210,6 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
     static constexpr int QK  = GROUPED_GEMM_QK;
     static constexpr int KPB = F::qk / QK;  // k steps a stored block
 
-    static_assert(!A_FIRST || A::L2D, "A_FIRST reads B with 2D block loads");
     static_assert(!A_FIRST || KS == 1, "A_FIRST sums K in one range");
 
     template <typename V, int N> using simd = sycl::ext::intel::esimd::simd<V, N>;
@@ -239,11 +238,25 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
         split_end = KS > 1 ? nstep / KS : nstep;
     }
 
-    // B tile nt of k step kb: [16 k pairs][NW columns]. bw: bytes of one packed B row
+    // B tile nt of k step kb: [16 k pairs][NW columns]. bw: bytes of one packed B row. Without 2D block
+    // messages (Xe-HPG): one block load of the tile's NW dwords per packed row (b0 + nt * NW is a
+    // multiple of 8 dwords, so each starts on 32 bytes)
     static ESIMD_INLINE simd<uint32_t, 16 * NW> load_b(const uint32_t * bp, const unsigned bw, const int K,
                                                        const int b0, const int kb, const int nt) {
-        return ggml_sycl_xmx::esimd::load_2d<typename A::HW, uint32_t, NW, 16>(bp, bw - 1, K / 2 - 1, bw - 1,
-                                                                             b0 + nt * NW, kb * 16);
+        if constexpr (A::L2D) {
+            return ggml_sycl_xmx::esimd::load_2d<typename A::HW, uint32_t, NW, 16>(bp, bw - 1, K / 2 - 1, bw - 1,
+                                                                                 b0 + nt * NW, kb * 16);
+        } else {
+            using namespace sycl::ext::intel::esimd;
+            const uint32_t *        p = bp + (size_t) kb * 16 * (bw / 4) + b0 + nt * NW;
+            simd<uint32_t, 16 * NW> b;
+#pragma unroll
+            for (int r16 = 0; r16 < 16; ++r16) {
+                b.template select<NW, 1>(r16 * NW) =
+                    block_load<uint32_t, NW>(p + (size_t) r16 * (bw / 4), overaligned_tag<16>{});
+            }
+            return b;
+        }
     }
 
     // The A operand of row group g, k half h (rows x k [16h, 16h+16), row major), from the decoded or
