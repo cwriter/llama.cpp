@@ -78,6 +78,8 @@ extern int g_ggml_sycl_dense_esimd_max_cols;
 extern int64_t g_ggml_sycl_dense_esimd_min_weights;
 extern int g_ggml_sycl_dense_esimd_gm;
 extern int g_ggml_sycl_dense_esimd_kranges;
+extern int g_ggml_sycl_dense_esimd_tile_b;
+extern int g_ggml_sycl_dense_esimd_wg;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;
 extern int g_ggml_sycl_xmx_max_cols;

@@ -121,6 +121,8 @@ int g_ggml_sycl_dense_esimd_max_cols = -1;  // -1: per weight type (ggml_sycl_de
 int64_t g_ggml_sycl_dense_esimd_min_weights = 16 * 1024 * 1024;
 int g_ggml_sycl_dense_esimd_gm = 8;
 int g_ggml_sycl_dense_esimd_kranges = -1;
+int g_ggml_sycl_dense_esimd_tile_b = 0;
+int g_ggml_sycl_dense_esimd_wg = 8;
 int g_ggml_sycl_mmvq_wide = 1;
 int g_ggml_sycl_enable_xmx_esimd = 1;
 int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
@@ -463,6 +465,8 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_dense_esimd_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS", 16 * 1024 * 1024);
         g_ggml_sycl_dense_esimd_gm = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_GM", 8);
         g_ggml_sycl_dense_esimd_kranges = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_KRANGES", -1);
+        g_ggml_sycl_dense_esimd_tile_b = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_TILE_B", 0);
+        g_ggml_sycl_dense_esimd_wg = std::max(1, std::min(16, ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_WG", 8)));
         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));

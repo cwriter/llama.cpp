@@ -353,7 +353,7 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type 
 // src1 [N][K] -> packed [K/V][Npad][V] so B tiles load straight from global memory
 template <typename E, typename T_src>
 static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N, int Npad, int K,
-                              dpct::queue_ptr stream) {
+                              dpct::queue_ptr stream, int tw = 0) {
     constexpr int V   = 4 / sizeof(typename E::store);
     const int     kqs = K / V;
     stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
@@ -368,7 +368,10 @@ static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N
                 vals[v] = E::cvt((float) src[v]);
             }
         }
-        typename E::store * out = packed + ((size_t) kq * Npad + n) * V;
+        // tw > 0: tile-major, [kq / 16][n / tw][kq % 16][n % tw], one contiguous block per tile and k step
+        const size_t        dw  = tw > 0 ? (((size_t) (kq / 16) * (Npad / tw) + n / tw) * 16 + kq % 16) * tw + n % tw :
+                                           (size_t) kq * Npad + n;
+        typename E::store * out = packed + dw * V;
 #pragma unroll
         for (int v = 0; v < V; ++v) {
             out[v] = vals[v];
@@ -1387,6 +1390,29 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, cons
 // straight into the A operand per 64 columns (ggml_sycl_dense_gemm_esimd).
 static constexpr int FG_DENSE_BN = 64;  // columns of one dense thread tile
 
+// Xe-HPG (Arc A-series): the widest product the dense kernel takes by default, lower than the Xe2 table of
+// ggml_sycl_mul_mat (an A770 with Gemma 4 31B IQ3_M gained at 64 columns and broke even at 128).
+// GGML_SYCL_DENSE_ESIMD_MAX_COLS replaces both.
+static int fg_dense_esimd_xehpg_max_cols(ggml_type type) {
+    if (g_ggml_sycl_dense_esimd_max_cols >= 0) {
+        return g_ggml_sycl_dense_esimd_max_cols;
+    }
+    switch (type) {
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+            return 128;
+        default:
+            return 64;
+    }
+}
+
 template <typename S>
 static bool fg_dense_esimd_run(ggml_type src0_type, bool reordered, const void * src0, const float * src1, float * dst,
                                int64_t M, int64_t N, int64_t K, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
@@ -1397,7 +1423,8 @@ static bool fg_dense_esimd_run(ggml_type src0_type, bool reordered, const void *
         // the reads of the last tile's columns to the surface, so they must stay inside the buffer
         const int Npad = (int) (((N + FG_DENSE_BN - 1) / FG_DENSE_BN) * FG_DENSE_BN);
         ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
-        fused_gemm_pack_b<typename S::EB>(src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+        const bool tile_b = g_ggml_sycl_dense_esimd_tile_b != 0;
+        fused_gemm_pack_b<typename S::EB>(src1, packed_b.get(), (int) N, Npad, (int) K, stream, tile_b ? S::SG : 0);
         const typename S::tsb * packed   = packed_b.get();
         bool                    launched = false;
         fg_visit_type(src0_type, reordered, [&](auto tag) {
@@ -1405,7 +1432,7 @@ static bool fg_dense_esimd_run(ggml_type src0_type, bool reordered, const void *
             if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t> && !std::is_same_v<block_q_t, sycl::half> &&
                           !std::is_same_v<block_q_t, sycl::ext::oneapi::bfloat16>) {
                 launched = ggml_sycl_dense_gemm_esimd<block_q_t, typename S::tsb, S::SG>(
-                    (const char *) src0, packed, dst, (int) M, (int) N, Npad, (int) K, reordered, stream);
+                    (const char *) src0, packed, dst, (int) M, (int) N, Npad, (int) K, reordered, tile_b, stream);
             }
         });
         return launched;
@@ -1437,6 +1464,9 @@ bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, 
     }
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
+        if (decltype(s)::SG == 8 && N > fg_dense_esimd_xehpg_max_cols(src0_type)) {
+            return;  // wider products: dequantize + oneDNN
+        }
         launched = fg_dense_esimd_run<decltype(s)>(src0_type, reordered, src0, src1, dst, M, N, K, pool, stream);
     });
     return launched;

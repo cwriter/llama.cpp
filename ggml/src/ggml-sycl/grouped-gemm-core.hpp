@@ -202,7 +202,9 @@ using a_halves = simd<sycl::half, GROUPED_GEMM_RC * GROUPED_GEMM_QK>;
 // columns. KS > 1 reproduces the joint_matrix kernel's K split, KS ranges summed in ascending order, at the
 // cost of a second set of accumulators. A_FIRST: decode all row groups first, then stream the B tiles with
 // one live (for wide NT); else load all B tiles first and decode one row group at a time.
-template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> struct grouped_gemm_core {
+// TILE_B: B is packed tile-major, [K/32][Npad/NW][16][NW] dwords, so a tile of one k step is one contiguous
+// block (one load, no 2D message); otherwise [K/2][Npad] dwords, read with 2D block loads where they exist
+template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST, bool TILE_B = false> struct grouped_gemm_core {
     static constexpr int MR  = A::MR;
     static constexpr int NW  = A::NW;
     static constexpr int RC  = GROUPED_GEMM_RC;
@@ -243,7 +245,12 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
     // multiple of 8 dwords, so each starts on 32 bytes)
     static ESIMD_INLINE simd<uint32_t, 16 * NW> load_b(const uint32_t * bp, const unsigned bw, const int K,
                                                        const int b0, const int kb, const int nt) {
-        if constexpr (A::L2D) {
+        if constexpr (TILE_B) {
+            using namespace sycl::ext::intel::esimd;
+            const unsigned   tiles = (bw / 4) / NW;  // tiles of a packed row
+            const uint32_t * p     = bp + ((size_t) kb * tiles + (unsigned) (b0 / NW + nt)) * (16 * NW);
+            return block_load<uint32_t, 16 * NW>(p, overaligned_tag<16>{});
+        } else if constexpr (A::L2D) {
             return ggml_sycl_xmx::esimd::load_2d<typename A::HW, uint32_t, NW, 16>(bp, bw - 1, K / 2 - 1, bw - 1,
                                                                                  b0 + nt * NW, kb * 16);
         } else {

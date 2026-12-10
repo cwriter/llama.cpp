@@ -1359,7 +1359,7 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
 // range), so one decode feeds NT dpas column tiles. Threads go in groups of GM row blocks with all column tiles
 // of the group together, so concurrent threads share weight rows in L2 instead of streaming the whole weight
 // per column tile.
-template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct dense_gemm_esimd_kernel {
+template <typename block_q_t, typename T, bool AOS, typename A, int NT, bool TILE_B> struct dense_gemm_esimd_kernel {
     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
 
     const char * weights;
@@ -1371,6 +1371,7 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
     int          K;
     int          GM;
     int          KR;  // K ranges over separate threads; > 1 adds them atomically into a zeroed dst
+    int          total;  // threads with a tile: the last work-group may have more
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         if constexpr (grouped_gemm_built<A>()) {
@@ -1385,9 +1386,19 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
         constexpr int KPB = F::qk / GROUPED_GEMM_QK;
 
         if constexpr (F::slm_bytes > 0) {
-            // the format's lookup table; a work-group is one thread, so nothing else writes it
+            // the format's lookup table, one per work-group: its first thread fills it. Shared by several
+            // threads, the tables stop limiting how many threads an Xe-core holds (64 KB of SLM for 64 slots
+            // on Xe-HPG, 128 KB for 32 on Xe2)
             slm_init<F::slm_bytes>();
-            F::init_slm();
+            if (it.get_local_id(0) == 0) {
+                F::init_slm();
+            }
+            if (it.get_local_range(0) > 1) {
+                barrier();
+            }
+        }
+        if ((int) it.get_global_id(0) >= total) {
+            return;
         }
 
         const int mblocks = M / MR;
@@ -1411,7 +1422,7 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
         const int kb_begin = (kr * bpr / KR) * KPB;
         const int kb_end   = ((kr + 1) * bpr / KR) * KPB;
 
-        grouped_gemm_core<F, T, A, NT, 1, true> core;
+        grouped_gemm_core<F, T, A, NT, 1, true, TILE_B> core;
         core.init(kb_end - kb_begin);
         for (int kb = kb_begin; kb < kb_end; ++kb) {
             core.step(sl, (const uint32_t *) packed, Npad, K, n0, kb);
@@ -1580,25 +1591,32 @@ GROUPED_GEMM_ESIMD_INSTANCE(sycl::ext::oneapi::bfloat16)
 
 // The dense kernel of this translation unit's dpas width, like the grouped one above: each device image holds
 // the kernels of one width only (see the top of this file).
-template <typename block_q_t, typename T, bool AOS, typename A, int NT>
+template <typename block_q_t, typename T, bool AOS, typename A, int NT, bool TILE_B>
 static void dense_gemm_esimd_launch(const char * weights, const T * packed, float * dst, int M, int N, int Npad, int K,
-                                    int gm, int kr, dpct::queue_ptr stream) {
-    const int               nt = (N + NT * A::NW - 1) / (NT * A::NW);
-    const sycl::nd_range<1> range((size_t) kr * nt * (M / A::MR), 1);
+                                    int gm, int kr, int wg, dpct::queue_ptr stream) {
+    const int               nt    = (N + NT * A::NW - 1) / (NT * A::NW);
+    const int               total = kr * nt * (M / A::MR);
+    const sycl::nd_range<1> range((size_t) (total + wg - 1) / wg * wg, (size_t) wg);
     if (kr > 1) {
         stream->memset(dst, 0, (size_t) M * N * sizeof(float));
     }
-    stream->parallel_for(
-        range, dense_gemm_esimd_kernel<block_q_t, T, AOS, A, NT>{ weights, packed, dst, M, N, Npad, K, gm, kr });
+    stream->parallel_for(range, dense_gemm_esimd_kernel<block_q_t, T, AOS, A, NT, TILE_B>{
+                                    weights, packed, dst, M, N, Npad, K, gm, kr, total });
 }
 
 template <typename block_q_t, typename T, typename A, int NT>
 static void dense_gemm_esimd_launch(const char * weights, const T * packed, float * dst, int M, int N, int Npad, int K,
-                                    int gm, int kr, bool reordered, dpct::queue_ptr stream) {
-    if (reordered) {
-        dense_gemm_esimd_launch<block_q_t, T, false, A, NT>(weights, packed, dst, M, N, Npad, K, gm, kr, stream);
+                                    int gm, int kr, int wg, bool reordered, bool tile_b, dpct::queue_ptr stream) {
+    if (tile_b) {
+        if (reordered) {
+            dense_gemm_esimd_launch<block_q_t, T, false, A, NT, true>(weights, packed, dst, M, N, Npad, K, gm, kr, wg, stream);
+        } else {
+            dense_gemm_esimd_launch<block_q_t, T, true, A, NT, true>(weights, packed, dst, M, N, Npad, K, gm, kr, wg, stream);
+        }
+    } else if (reordered) {
+        dense_gemm_esimd_launch<block_q_t, T, false, A, NT, false>(weights, packed, dst, M, N, Npad, K, gm, kr, wg, stream);
     } else {
-        dense_gemm_esimd_launch<block_q_t, T, true, A, NT>(weights, packed, dst, M, N, Npad, K, gm, kr, stream);
+        dense_gemm_esimd_launch<block_q_t, T, true, A, NT, false>(weights, packed, dst, M, N, Npad, K, gm, kr, wg, stream);
     }
 }
 
@@ -1612,7 +1630,7 @@ static int dense_gemm_esimd_slots(dpct::queue_ptr stream) {
 // with 1D block loads. Fewer tiles than thread slots split K instead.
 template <typename block_q_t, typename T, int NW>
 bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * dst, int M, int N, int Npad, int K,
-                                bool reordered, dpct::queue_ptr stream) {
+                                bool reordered, bool tile_b, dpct::queue_ptr stream) {
     static_assert(NW == GGML_SYCL_GROUPED_GEMM_ESIMD_NW, "built in the translation unit of its dpas width");
     using HW  = typename grouped_gemm_arch_of<NW>::HW;
     using A32 = grouped_gemm_arch<HW, 32>;
@@ -1627,30 +1645,38 @@ bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * 
     const bool     ok     = mr == 32 ? F32::ok(K, !reordered) : F16::ok(K, !reordered);
     if (M <= 0 || N <= 0 || M % mr != 0 || !ok || K < GROUPED_GEMM_QK ||
         !grouped_gemm_esimd_weights_ok(weights, 0, reordered && L2D) || ((uintptr_t) packed % 64) != 0 ||
-        Npad % 16 != 0 || N > Npad || (!L2D && Npad % 64 != 0)) {
+        Npad % 16 != 0 || N > Npad || (!L2D && Npad % 64 != 0) || (tile_b && Npad % 64 != 0)) {
         return false;
     }
     const int gm = std::max(1, g_ggml_sycl_dense_esimd_gm);
-    // fewer tiles than thread slots: give K ranges (>= 8 stored blocks each) to separate threads, summed with atomics
+    // formats with an SLM table share it over a work-group of GGML_SYCL_DENSE_ESIMD_WG threads; the others
+    // run one thread a group
+    const int wg = F32::slm_bytes > 0 ? g_ggml_sycl_dense_esimd_wg : 1;
+    // fewer tiles than thread slots: give K ranges (>= 8 stored blocks each) to separate threads, summed with
+    // atomics. With several threads a group, round up: a launch that does not fill the slots is packed onto
+    // fewer Xe-cores and leaves the others idle
     const int64_t tiles = (int64_t) (M / mr) * ntiles;
+    const int64_t slots = dense_gemm_esimd_slots(stream);
     int           kr    = g_ggml_sycl_dense_esimd_kranges >= 1 ?
                               g_ggml_sycl_dense_esimd_kranges :
-                              (int) std::min<int64_t>(4, std::max<int64_t>(1, dense_gemm_esimd_slots(stream) / tiles));
+                              (int) std::min<int64_t>(4, std::max<int64_t>(1, wg > 1 ? (slots + tiles - 1) / tiles :
+                                                                                         slots / tiles));
     kr                  = std::max(1, std::min(kr, (K / F32::qk) / 8));
     if constexpr (L2D) {
         if (mr == 32) {
-            dense_gemm_esimd_launch<block_q_t, T, A32, NT>(weights, packed, dst, M, N, Npad, K, gm, kr, reordered,
-                                                           stream);
+            dense_gemm_esimd_launch<block_q_t, T, A32, NT>(weights, packed, dst, M, N, Npad, K, gm, kr, wg, reordered,
+                                                           tile_b, stream);
             return true;
         }
     }
-    dense_gemm_esimd_launch<block_q_t, T, A16, NT>(weights, packed, dst, M, N, Npad, K, gm, kr, reordered, stream);
+    dense_gemm_esimd_launch<block_q_t, T, A16, NT>(weights, packed, dst, M, N, Npad, K, gm, kr, wg, reordered, tile_b,
+                                                   stream);
     return true;
 }
 
 #define DENSE_GEMM_ESIMD_INSTANCE_T(block_q_t, T, NW)                                                         \
     template bool ggml_sycl_dense_gemm_esimd<block_q_t, T, NW>(const char *, const T *, float *, int, int, int, int, \
-                                                               bool, dpct::queue_ptr);
+                                                               bool, bool, dpct::queue_ptr);
 #define DENSE_GEMM_ESIMD_INSTANCE(block_q_t)                                                  \
     DENSE_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, GGML_SYCL_GROUPED_GEMM_ESIMD_NW) \
     DENSE_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, GGML_SYCL_GROUPED_GEMM_ESIMD_NW)
