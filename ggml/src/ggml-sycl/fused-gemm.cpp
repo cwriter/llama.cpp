@@ -304,10 +304,18 @@ static bool fg_mode_meets(int mode, int32_t src1_prec) {
     }
 }
 
+// whether XMX operands of type mode hold every value of a src0 of type src0_type: f16 lacks the range
+// of BF16 weights, which would overflow to inf above 65504.
+static bool fg_mode_holds_src0(int mode, ggml_type src0_type) {
+    return !(src0_type == GGML_TYPE_BF16 && mode == GGML_SYCL_DYNAMIC_PRECISION_F16);
+}
+
 // Best allowed combination for this call, or -1 if none. The type is GGML_SYCL_DYNAMIC_PRECISION if it
-// meets the src1 request; if not, bf16 then tf32 for a BF16 request (fastest first) and tf32 then bf16
-// for an F32 request (most mantissa first). `bn`, if not 0, keeps only combinations of that tile width.
-static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src1_type, int32_t src1_prec, int bn = 0) {
+// meets the src1 request and holds src0; if not, bf16 then tf32 for a BF16 request or a BF16 src0
+// (fastest first) and tf32 then bf16 for an F32 request (most mantissa first). `bn`, if not 0, keeps
+// only combinations of that tile width.
+static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type src1_type, int32_t src1_prec,
+                         int bn = 0) {
     if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32) {
         return -1;
     }
@@ -323,7 +331,7 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src1_type, int32_t sr
     int64_t best_rank = 0;
     for (int i = 0; i < 3 && best < 0; ++i) {
         const int mode = modes[i];
-        if (!fg_mode_meets(mode, src1_prec)) {
+        if (!fg_mode_meets(mode, src1_prec) || !fg_mode_holds_src0(mode, src0_type)) {
             continue;
         }
         for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
@@ -344,12 +352,15 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src1_type, int32_t sr
         }
     }
     // log each distinct decision once
-    static std::mutex                                           mtx;
-    static std::set<std::tuple<size_t, int, int32_t, int, int>> seen;
-    std::lock_guard<std::mutex>                                 lock(mtx);
-    if (seen.emplace(std::hash<sycl::device>{}(dev), (int) src1_type, src1_prec, bn, best).second) {
-        GGML_LOG_INFO("%s: src1 %s, src1 prec %d%s -> %s\n", __func__, ggml_type_name(src1_type), src1_prec,
-                      bn != 0 ? ", device schedule" : "", best >= 0 ? fg_combo_name(best).c_str() : "none (library GEMM)");
+    // BF16 weights are the only src0 that changes the pick, so other weights log under one key
+    const int src0_key = src0_type == GGML_TYPE_BF16 ? (int) GGML_TYPE_BF16 : -1;
+    static std::mutex                                                mtx;
+    static std::set<std::tuple<size_t, int, int, int32_t, int, int>> seen;
+    std::lock_guard<std::mutex>                                      lock(mtx);
+    if (seen.emplace(std::hash<sycl::device>{}(dev), src0_key, (int) src1_type, src1_prec, bn, best).second) {
+        GGML_LOG_INFO("%s: %ssrc1 %s, src1 prec %d%s -> %s\n", __func__, src0_key >= 0 ? "src0 bf16, " : "",
+                      ggml_type_name(src1_type), src1_prec, bn != 0 ? ", device schedule" : "",
+                      best >= 0 ? fg_combo_name(best).c_str() : "none (library GEMM)");
     }
     return best;
 }
@@ -819,6 +830,97 @@ static __dpct_inline__ void fg_stage_a(const block_q6_K * __restrict__ xrow, con
     fg_decode_q6_k<E>(blk->ql + 64 * h, blk->qh + 32 * h, blk->scales + 8 * h + 2 * r, (float) blk->d, r, a);
 }
 
+// The MoE-only formats below (fg_plain_ok) are one value lambda each: a[i] = (v(2 i), v(2 i + 1)) for k in
+// [0, 32) of the k step.
+template <typename E, typename V> static __dpct_inline__ void fg_stage_values(V && v, typename E::pair * a) {
+#pragma unroll
+    for (int i = 0; i < FG_BK / 2; ++i) {
+        a[i] = E::make(v(2 * i), v(2 * i + 1));
+    }
+}
+
+// 32-value blocks of nibbles: byte j holds k = j (low nibble) and k = j + 16 (high nibble)
+static __dpct_inline__ int fg_nibble(const uint8_t * qs, const int k) {
+    return (k < 16 ? qs[k] : qs[k - 16] >> 4) & 0xf;
+}
+
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_q4_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    static_assert(QK4_0 == FG_BK, "the q4_0 A stage assumes one block per k step");
+    const block_q4_0 blk = xrow[kb];
+    const float      d   = (float) blk.d;
+    fg_stage_values<E>([&](int k) { return d * (fg_nibble(blk.qs, k) - 8); }, a);
+}
+
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_q4_1 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    static_assert(QK4_1 == FG_BK, "the q4_1 A stage assumes one block per k step");
+    const block_q4_1 blk = xrow[kb];
+    const float      d = (float) blk.dm[0], m = (float) blk.dm[1];
+    fg_stage_values<E>([&](int k) { return d * fg_nibble(blk.qs, k) + m; }, a);
+}
+
+// q5_1: bit k of qh is the fifth bit of value k
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_q5_1 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    static_assert(QK5_1 == FG_BK, "the q5_1 A stage assumes one block per k step");
+    const block_q5_1 blk = xrow[kb];
+    const float      d = (float) blk.dm[0], m = (float) blk.dm[1];
+    uint32_t         qh;
+    memcpy(&qh, blk.qh, sizeof(qh));
+    fg_stage_values<E>([&](int k) { return d * (fg_nibble(blk.qs, k) | (int) (((qh >> k) & 1) << 4)) + m; }, a);
+}
+
+// mxfp4: kvalues_mxfp4 holds the e2m1 values doubled, hence the 0.5
+template <typename E>
+static __dpct_inline__ void fg_decode_mxfp4(const uint8_t * __restrict__ qs, const uint8_t e, typename E::pair * a) {
+    const float d = 0.5f * ggml_sycl_e8m0_to_fp32(e);
+    fg_stage_values<E>([&](int k) { return d * kvalues_mxfp4[fg_nibble(qs, k)]; }, a);
+}
+
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_mxfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    static_assert(QK_MXFP4 == FG_BK, "the mxfp4 A stage assumes one block per k step");
+    fg_decode_mxfp4<E>(xrow[kb].qs, xrow[kb].e, a);
+}
+
+// q1_0: 128 values per block, four k steps; bit j % 8 of byte j / 8 picks +d or -d
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_q1_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    const block_q1_0 * blk = xrow + kb / (QK1_0 / FG_BK);
+    const uint8_t *    qs  = blk->qs + (kb % (QK1_0 / FG_BK)) * (FG_BK / 8);
+    const float        d   = (float) blk->d;
+    fg_stage_values<E>([&](int k) { return (qs[k / 8] >> (k % 8)) & 1 ? d : -d; }, a);
+}
+
+// nvfp4: 64 values per block, two k steps of two 16-value sub-blocks with a UE4M3 scale each; byte j of
+// a sub-block holds its value j (low nibble) and j + 8 (high nibble). ggml_sycl_ue4m3_to_fp32() already
+// carries the 0.5 of the doubled kvalues_mxfp4.
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    const block_nvfp4 * blk = xrow + kb / (QK_NVFP4 / FG_BK);
+    const int           s0  = (kb % (QK_NVFP4 / FG_BK)) * (FG_BK / QK_NVFP4_SUB);
+    const float         d0 = ggml_sycl_ue4m3_to_fp32(blk->d[s0]), d1 = ggml_sycl_ue4m3_to_fp32(blk->d[s0 + 1]);
+    fg_stage_values<E>(
+        [&](int k) {
+            const uint8_t q = blk->qs[(s0 + k / QK_NVFP4_SUB) * (QK_NVFP4_SUB / 2) + k % (QK_NVFP4_SUB / 2)];
+            return (k < QK_NVFP4_SUB ? d0 : d1) * kvalues_mxfp4[(k % QK_NVFP4_SUB) < QK_NVFP4_SUB / 2 ? q & 0xf : q >> 4];
+        },
+        a);
+}
+
+// f16 / bf16 weights: nothing to decode, one k step is 32 consecutive values
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const sycl::half * __restrict__ xrow, const int kb, typename E::pair * a) {
+    fg_stage_values<E>([&](int k) { return (float) xrow[kb * FG_BK + k]; }, a);
+}
+
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const sycl::ext::oneapi::bfloat16 * __restrict__ xrow, const int kb,
+                                       typename E::pair * a) {
+    fg_stage_values<E>([&](int k) { return (float) xrow[kb * FG_BK + k]; }, a);
+}
+
 // Copy N bytes of one stored block into a private array. The weight base of a MoE slice is not
 // dword aligned for every format, so the copy stays byte wide and the compiler widens what it can,
 // exactly as the A stages already read these fields byte by byte.
@@ -1236,6 +1338,40 @@ template <> struct fg_reorder_a<block_q8_0> {
     }
 };
 
+template <> struct fg_reorder_a<block_mxfp4> {
+    static constexpr bool supported = true;
+    static constexpr bool lite      = false;  // one block is one k step
+
+    static_assert(QK_MXFP4 / 2 + 1 == sizeof(block_mxfp4),
+                  "the mxfp4 reorder layout must be a byte permutation of the canonical block");
+
+    // reorder_qw_mxfp4_moe() writes each expert slice as [qs][e]: 16 nibble bytes per block, then
+    // one E8M0 byte per block, each contiguous over the nblocks of the slice
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
+                                      const int kb, typename E::pair * a) {
+        const int ib = ib_row + kb;
+        fg_decode_mxfp4<E>(xb + (size_t) ib * (QK_MXFP4 / 2), xb[(size_t) nblocks * (QK_MXFP4 / 2) + ib], a);
+    }
+
+    struct regs {
+        uint8_t qs[QK_MXFP4 / 2];
+        uint8_t e;
+    };
+
+    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
+        regs r;
+        fg_load_bytes<QK_MXFP4 / 2>(r.qs, xb + (size_t) ib * (QK_MXFP4 / 2));
+        r.e = xb[(size_t) nblocks * (QK_MXFP4 / 2) + ib];
+        return r;
+    }
+
+    template <typename E>
+    static __dpct_inline__ void decode(const regs & r, const int, typename E::pair * a) {
+        fg_decode_mxfp4<E>(r.qs, r.e, a);
+    }
+};
+
 template <> struct fg_reorder_a<block_q2_K> {
     static constexpr bool supported = true;
     static constexpr bool lite      = false;
@@ -1554,6 +1690,21 @@ template <> struct fg_block_traits<block_q3_K>     { static constexpr int qk = Q
 template <> struct fg_block_traits<block_q4_K>     { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q5_K>     { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q6_K>     { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_q4_0>     { static constexpr int qk = QK4_0; };
+template <> struct fg_block_traits<block_q4_1>     { static constexpr int qk = QK4_1; };
+template <> struct fg_block_traits<block_q5_1>     { static constexpr int qk = QK5_1; };
+template <> struct fg_block_traits<block_q1_0>     { static constexpr int qk = QK1_0; };
+template <> struct fg_block_traits<block_mxfp4>    { static constexpr int qk = QK_MXFP4; };
+template <> struct fg_block_traits<block_nvfp4>    { static constexpr int qk = QK_NVFP4; };
+template <> struct fg_block_traits<sycl::half>     { static constexpr int qk = 1; };
+template <> struct fg_block_traits<sycl::ext::oneapi::bfloat16> { static constexpr int qk = 1; };
+
+// The A-stage arms that work on whole stored blocks (the SLM staged image, the register-held block)
+// need a block to cover at least one k step. f16 and bf16 store single values, so they keep the
+// plain A stage.
+template <typename block_q_t> static constexpr bool fg_block_arms_ok() {
+    return fg_block_traits<block_q_t>::qk >= FG_BK;
+}
 
 // Which half of a stored block the register k loop holds: the whole block (MMID_SCHED_REGS_A) or
 // only its cheap streams (MMID_SCHED_REGS_LITE_A). The walk over stored blocks is the same either
@@ -1646,6 +1797,11 @@ template <> struct fg_soa_layout<block_q5_0> {
     static constexpr int stream[3] = { QK5_0 / 2, (int) sizeof(uint32_t), (int) sizeof(ggml_half) };
 };
 
+template <> struct fg_soa_layout<block_mxfp4> {
+    static constexpr int nstreams  = 2;
+    static constexpr int stream[2] = { QK_MXFP4 / 2, 1 };
+};
+
 template <> struct fg_soa_layout<block_iq2_s> {
     static constexpr int nstreams  = 4;
     static constexpr int stream[4] = { QK_K / 4, QK_K / 32, QK_K / 32, (int) sizeof(ggml_half) };
@@ -1692,6 +1848,7 @@ static_assert(fg_soa_total<block_iq3_xxs>() == (int) sizeof(block_iq3_xxs), "iq3
 static_assert(fg_soa_total<block_iq4_xs>()  == (int) sizeof(block_iq4_xs),  "iq4_xs SoA streams must cover the block");
 static_assert(fg_soa_total<block_q8_0>()   == (int) sizeof(block_q8_0),   "q8_0 SoA streams must cover the block");
 static_assert(fg_soa_total<block_q5_0>()   == (int) sizeof(block_q5_0),   "q5_0 SoA streams must cover the block");
+static_assert(fg_soa_total<block_mxfp4>()  == (int) sizeof(block_mxfp4),  "mxfp4 SoA streams must cover the block");
 static_assert(fg_soa_total<block_iq2_s>()  == (int) sizeof(block_iq2_s),  "iq2_s SoA streams must cover the block");
 static_assert(fg_soa_total<block_q4_K>()   == (int) sizeof(block_q4_K),   "q4_K SoA streams must cover the block");
 static_assert(fg_soa_total<block_q5_K>()   == (int) sizeof(block_q5_K),   "q5_K SoA streams must cover the block");
@@ -2536,6 +2693,14 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
         case GGML_TYPE_Q4_K:    return fg_visit_layout<block_q4_K>(reordered, f);
         case GGML_TYPE_Q5_K:    return fg_visit_layout<block_q5_K>(reordered, f);
         case GGML_TYPE_Q6_K:    return fg_visit_layout<block_q6_K>(reordered, f);
+        case GGML_TYPE_Q4_0:    return fg_visit_layout<block_q4_0>(reordered, f);
+        case GGML_TYPE_Q4_1:    return fg_visit_layout<block_q4_1>(reordered, f);
+        case GGML_TYPE_Q5_1:    return fg_visit_layout<block_q5_1>(reordered, f);
+        case GGML_TYPE_Q1_0:    return fg_visit_layout<block_q1_0>(reordered, f);
+        case GGML_TYPE_MXFP4:   return fg_visit_layout<block_mxfp4>(reordered, f);
+        case GGML_TYPE_NVFP4:   return fg_visit_layout<block_nvfp4>(reordered, f);
+        case GGML_TYPE_F16:     return fg_visit_layout<sycl::half>(reordered, f);
+        case GGML_TYPE_BF16:    return fg_visit_layout<sycl::ext::oneapi::bfloat16>(reordered, f);
         default:                return false;
     }
 }
@@ -2750,9 +2915,13 @@ template <typename S> struct grouped_gemm_launcher {
     // along as a second parameter instead of adding an arm of its own.
     template <typename block_q_t, bool reordered, int SG_ROWS, bool GRF256, bool BLK_A, bool GRID_SLM>
     void launch_a_blk() const {
-        if (arms.slm_a) {
-            launch<block_q_t, reordered, SG_ROWS, GRF256, true, false, false, false, BLK_A, GRID_SLM>();
-        } else if (arms.pipeline_a) {
+        if constexpr (fg_block_arms_ok<block_q_t>()) {
+            if (arms.slm_a) {
+                launch<block_q_t, reordered, SG_ROWS, GRF256, true, false, false, false, BLK_A, GRID_SLM>();
+                return;
+            }
+        }
+        if (arms.pipeline_a) {
             launch<block_q_t, reordered, SG_ROWS, GRF256, false, true, false, false, BLK_A, GRID_SLM>();
         } else {
             launch<block_q_t, reordered, SG_ROWS, GRF256, false, false, false, false, BLK_A, GRID_SLM>();
@@ -2849,6 +3018,15 @@ template <typename S> struct grouped_gemm_launcher {
     }
 };
 
+// The formats the grouped MoE GEMM gained with the other XMX gather types (q4_0, q4_1, q5_1, q1_0, mxfp4,
+// nvfp4, f16, bf16) take only the grouped path, as upstream: the plain kernel decodes A again for every
+// BN columns of a dense batch, which for them is not measured against the library GEMM.
+template <typename T> static constexpr bool fg_plain_ok() {
+    return !std::is_same_v<T, block_q4_0> && !std::is_same_v<T, block_q4_1> && !std::is_same_v<T, block_q5_1> &&
+           !std::is_same_v<T, block_q1_0> && !std::is_same_v<T, block_mxfp4> && !std::is_same_v<T, block_nvfp4> &&
+           !std::is_same_v<T, sycl::half> && !std::is_same_v<T, sycl::ext::oneapi::bfloat16>;
+}
+
 template <typename S>
 static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
                          float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd, bool reordered,
@@ -2878,9 +3056,11 @@ static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * sr
             }
             return;
         }
-        fused_dequant_gemm_launch<S, typename T::type, T::reordered>(src0, packed, dst, (int) M, (int) N, Npad, (int) K,
-                                                                     (int) ldd, groups_n, groups_m, stream);
-        launched = true;
+        if constexpr (fg_plain_ok<typename T::type>()) {
+            fused_dequant_gemm_launch<S, typename T::type, T::reordered>(src0, packed, dst, (int) M, (int) N, Npad,
+                                                                         (int) K, (int) ldd, groups_n, groups_m, stream);
+            launched = true;
+        }
     });
     return launched;
 }
@@ -2903,7 +3083,7 @@ bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, 
     if (!covered) {
         return false;
     }
-    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec), { {src0_type, reordered} });
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), { {src0_type, reordered} });
     if (combo < 0) {
         return false;
     }
@@ -2925,7 +3105,10 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const 
     }
     // every BN columns dequantize A again, so wide N is left to the library GEMM. q8_0 and the
     // k-quants take this path too: Qwen3-30B-A3B Q4_K_M on B60 measured pp16 +5%, pp32 +5.5%, pp64 flat
-    if (!ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type(src0_type, reordered, [](auto) {})) {
+    bool plain = false;
+    if (!ggml_sycl_xmx_gather_type_enabled(src0_type) ||
+        !fg_visit_type(src0_type, reordered, [&](auto tag) { plain = fg_plain_ok<typename decltype(tag)::type>(); }) ||
+        !plain) {
         return false;
     }
     if (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) {
@@ -2934,7 +3117,7 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const 
     if (!ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd)) {
         return false;
     }
-    const int combo = fg_pick_combo(stream, src1_type, src1_prec);
+    const int combo = fg_pick_combo(stream, src0_type, src1_type, src1_prec);
     if (combo < 0) {
         return false;
     }
@@ -3029,7 +3212,7 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, const void * src0_base,
     // the SoA offsets are derived from the slice block count, so a slice must be exactly that
     GGML_ASSERT(!reordered ||
                 expert_stride == (size_t) M * (K / ggml_blck_size(src0_type)) * ggml_type_size(src0_type));
-    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec), { { src0_type, reordered } });
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), { { src0_type, reordered } });
     if (combo < 0) {
         return false;
     }
@@ -3177,7 +3360,7 @@ bool ggml_sycl_grouped_dequant_gemm_dev_ok(ggml_type src0_type, int64_t M, int64
         return false;
     }
     // the device builds its tiles GGML_SYCL_FG_BN wide
-    return fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec, GGML_SYCL_FG_BN),
+    return fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec, GGML_SYCL_FG_BN),
                           { { src0_type, reordered } }) >= 0;
 }
 
@@ -3227,7 +3410,7 @@ bool ggml_sycl_grouped_dequant_gemm_dev(ggml_type src0_type, const void * src0_b
                 ggml_type_name(src0_type), (int) reordered, (long) M, (long) K, (long) n_tiles_max);
     }
 
-    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec, GGML_SYCL_FG_BN),
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec, GGML_SYCL_FG_BN),
                                      { { src0_type, reordered } });
     if (combo < 0) {
         return false;
@@ -3643,7 +3826,7 @@ bool ggml_sycl_mmid_tiled_moe(ggml_backend_sycl_context & ctx, const ggml_tensor
     }
     // one combination for the whole chain, moved for the ESIMD GEMMs only if they cover both weights
     const auto pick = [&](const ggml_tensor * op) {
-        return fg_esimd_remap(ctx.stream(), fg_pick_combo(ctx.stream(), GGML_TYPE_F32, ggml_sycl_src1_prec(op), GGML_SYCL_FG_BN),
+        return fg_esimd_remap(ctx.stream(), fg_pick_combo(ctx.stream(), op->src[0]->type, GGML_TYPE_F32, ggml_sycl_src1_prec(op), GGML_SYCL_FG_BN),
                               { { wu->type, ur }, { wd->type, dr } });
     };
     const int combo = pick(up);

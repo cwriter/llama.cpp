@@ -53,38 +53,48 @@ static constexpr int      GGML_SYCL_FG_BN      = 32;              // B columns o
 static constexpr int      GGML_SYCL_FG_MAX_N   = 64;              // widest N taken; each shape covers it in BN-wide tiles
 static constexpr int64_t  GGML_SYCL_SK_MAX_MNK = 256 * 256 * 256;
 
-// weight formats the fused A stage decodes; K must cover whole stored blocks
+// values per stored block of the weight formats the fused A stage decodes, 0 for the others
+constexpr int ggml_sycl_fused_dequant_gemm_qk(ggml_type src0_type) {
+    switch (src0_type) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            return 1;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+            return 32;
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_NVFP4:
+            return 64;
+        case GGML_TYPE_Q1_0:
+            return 128;
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+            return QK_K == 256 ? QK_K : 0; // the A stages walk 8 sub-blocks of 32
+        default:
+            return 0;
+    }
+}
+
+// weight formats the fused A stage decodes; K must cover whole stored blocks and whole 32-value k steps
 constexpr bool ggml_sycl_fused_dequant_gemm_type_ok(ggml_type src0_type, int64_t K) {
-    // iq4_nl and q8_0 store 32 values per block, which is exactly one A-stage k step; every
-    // other format here is a 256-value superblock the A stage walks in steps of 32, so K must
-    // cover whole superblocks.
-    if (src0_type == GGML_TYPE_IQ4_NL) {
-        return K % QK4_NL == 0;
-    }
-    if (src0_type == GGML_TYPE_Q8_0) {
-        return K % QK8_0 == 0;
-    }
-    if (src0_type == GGML_TYPE_Q5_0) {
-        return K % QK5_0 == 0;
-    }
-    if (src0_type == GGML_TYPE_Q2_0) {
-        return K % QK2_0 == 0;
-    }
-    const bool superblock =
-           src0_type == GGML_TYPE_Q2_K ||
-           src0_type == GGML_TYPE_Q3_K ||
-           src0_type == GGML_TYPE_IQ3_S ||
-           src0_type == GGML_TYPE_IQ4_XS ||
-           src0_type == GGML_TYPE_IQ3_XXS ||
-           src0_type == GGML_TYPE_IQ2_XXS ||
-           src0_type == GGML_TYPE_IQ2_XS ||
-           src0_type == GGML_TYPE_IQ2_S ||
-           src0_type == GGML_TYPE_IQ1_S ||
-           src0_type == GGML_TYPE_IQ1_M ||
-           src0_type == GGML_TYPE_Q4_K ||
-           src0_type == GGML_TYPE_Q5_K ||
-           src0_type == GGML_TYPE_Q6_K;
-    return superblock && QK_K == 256 && K % QK_K == 0;
+    const int qk = ggml_sycl_fused_dequant_gemm_qk(src0_type);
+    return qk > 0 && K % (qk > 32 ? qk : 32) == 0;
 }
 
 // Runtime type gate, kept out of the constexpr predicate above so it stays pure.
@@ -107,6 +117,14 @@ inline bool ggml_sycl_xmx_gather_type_enabled(ggml_type src0_type) {
         case GGML_TYPE_Q4_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q4_K    ) != 0;
         case GGML_TYPE_Q5_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q5_K    ) != 0;
         case GGML_TYPE_Q6_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q6_K    ) != 0;
+        case GGML_TYPE_Q4_0:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q4_0    ) != 0;
+        case GGML_TYPE_Q4_1:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q4_1    ) != 0;
+        case GGML_TYPE_Q5_1:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q5_1    ) != 0;
+        case GGML_TYPE_Q1_0:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q1_0    ) != 0;
+        case GGML_TYPE_MXFP4:   return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_MXFP4   ) != 0;
+        case GGML_TYPE_NVFP4:   return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_NVFP4   ) != 0;
+        case GGML_TYPE_F16:     return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_F16     ) != 0;
+        case GGML_TYPE_BF16:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_BF16    ) != 0;
         default:          return false;
     }
 }
@@ -120,13 +138,15 @@ inline bool ggml_sycl_xmx_gather_type_enabled(ggml_type src0_type) {
 // without an entry here the gather bit alone would buy nothing, because every launch would
 // decline on `reordered && !reorder_ok`. q8_0 is reordered only when GGML_SYCL_REORDER_Q8_0 is
 // set (off by default), so it must be listed too or it would lose coverage the moment it is.
+// mxfp4 is reordered unconditionally as well, like the k-quants above.
 constexpr bool ggml_sycl_fused_dequant_gemm_reorder_ok(ggml_type src0_type) {
     return src0_type == GGML_TYPE_IQ3_S || src0_type == GGML_TYPE_IQ4_NL ||
            src0_type == GGML_TYPE_Q8_0 || src0_type == GGML_TYPE_Q2_K ||
            src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_Q4_K ||
            src0_type == GGML_TYPE_Q5_K || src0_type == GGML_TYPE_Q6_K ||
            src0_type == GGML_TYPE_IQ3_XXS || src0_type == GGML_TYPE_IQ4_XS ||
-           src0_type == GGML_TYPE_Q5_0 || src0_type == GGML_TYPE_IQ2_S;
+           src0_type == GGML_TYPE_Q5_0 || src0_type == GGML_TYPE_IQ2_S ||
+           src0_type == GGML_TYPE_MXFP4;
 }
 
 constexpr bool ggml_sycl_fused_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t N, int64_t K,
