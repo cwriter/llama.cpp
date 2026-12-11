@@ -12201,6 +12201,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
                 }
 
+                // ggml_sycl_mul_mat_id() gathers and scatters src1 rows as f32 (the device schedule, the grouped
+                // GEMM and the per-expert loop all assume it); a BF16 or F16 src1 (#32533) is not implemented
+                if (op->op == GGML_OP_MUL_MAT_ID && b->type != GGML_TYPE_F32) {
+                    return false;
+                }
+
                 ggml_type src0_type = op->src[0]->type;
 
                 // TODO: The configuration below needs more work to be supported with oneDNN
