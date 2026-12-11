@@ -8363,6 +8363,16 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT with weights beyond the f16 range (|w| up to 1e5), which a BF16 weight can hold
+struct test_mul_mat_wide_range : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string vars() override { return test_mul_mat::vars() + ",wide_range=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "a"), -1e5f, 1e5f);
+    }
+};
+
 // MUL_MAT_ID with weights beyond the f16 range (|w| up to 1e5), which a BF16 weight can hold
 struct test_mul_mat_id_wide_range : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -17607,8 +17617,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_BF16, GGML_TYPE_BF16, 8, 4, false, 96, n, 512, 1.0f, 0, 0, false, true));
     }
     // BF16 weights beyond the f16 range keep it in the grouped paths
-    for (int n : {8, 64, 256}) {
+    // n = 1 and 2 are the mat-vec paths, which must not narrow the weights to f16 either
+    for (int n : {1, 2, 8, 64, 256}) {
         test_cases.emplace_back(new test_mul_mat_id_wide_range(GGML_TYPE_BF16, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
+    }
+    for (int n : {1, 2, 8}) {
+        test_cases.emplace_back(new test_mul_mat_wide_range(GGML_TYPE_BF16, GGML_TYPE_F32, 256, n, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_wide_range(GGML_TYPE_BF16, GGML_TYPE_F32, 250, n, 1000, {1, 1}, {1, 1}));
     }
     // more tokens than the CUDA MMF takes, the experts are done one by one
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 32, 600, 64, 1.0f, 0, 0, false, true));

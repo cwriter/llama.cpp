@@ -24,15 +24,6 @@ static void convert_f16(const void * vx, const int64_t ib, const int iqs, dfloat
     v.y() = x[ib + iqs + 1];
 }
 
-#ifdef GGML_SYCL_DMMV_HAS_BF16
-static void convert_bf16(const void * vx, const int64_t ib, const int iqs, dfloat2 & v){
-    const sycl::ext::oneapi::bfloat16 *x = (const sycl::ext::oneapi::bfloat16 *)vx;
-
-    // automatic bfloat16 -> float type cast if dfloat == float
-    v.x() = x[ib + iqs + 0];
-    v.y() = x[ib + iqs + 1];
-}
-#endif
 
 static void convert_f32(const void * vx, const int64_t ib, const int iqs, dfloat2 & v){
     const float * x = (const float *) vx;
@@ -245,24 +236,44 @@ static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
 }
 
 #ifdef GGML_SYCL_DMMV_HAS_BF16
-static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat *y,
+// bf16 weights times f32 activations, summed in f32. Not dequantize_mul_mat_vec: with GGML_SYCL_F16 its dfloat is
+// half, so it would round every weight (and the activation) to f16, and a bf16 weight can be far above 65504 -- it
+// would become inf and the row inf or NaN. A bf16 value is the top half of an f32, so the widening is exact.
+static void mul_mat_vec_bf16_f32(const uint16_t * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+                                 const int ncols, const int nrows, const sycl::nd_item<3> & item_ct1) {
+    const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+    if (row >= nrows) {
+        return;
+    }
+    const int        tid = item_ct1.get_local_id(2);
+    const uint16_t * xr  = x + (size_t) row * ncols;
+
+    // two adjacent values per lane per step, as the dfloat kernel reads them
+    float tmp = 0.0f;
+    for (int col = 2 * tid; col < ncols; col += 2 * WARP_SIZE) {
+        tmp += sycl::bit_cast<float>((uint32_t) xr[col] << 16) * y[col];
+        if (col + 1 < ncols) {
+            tmp += sycl::bit_cast<float>((uint32_t) xr[col + 1] << 16) * y[col + 1];
+        }
+    }
+    tmp = sycl::reduce_over_group(item_ct1.get_sub_group(), tmp, sycl::plus<float>());
+    if (tid == 0) {
+        dst[row] = tmp;
+    }
+}
+
+static void convert_mul_mat_vec_bf16_sycl(const void *vx, const float *y,
                                           float *dst, const int ncols,
                                           const int nrows,
                                           dpct::queue_ptr stream) {
-    // The qk=1 kernel iterates with stride 2*GGML_SYCL_DMMV_X, so ncols must be a
-    // multiple of that — not just GGML_SYCL_DMMV_X — to avoid out-of-bounds reads.
-    GGML_ASSERT(ncols % (2*GGML_SYCL_DMMV_X) == 0);
     const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
-    {
-        stream->parallel_for(
-            sycl::nd_range<3>(block_nums * block_dims, block_dims),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec<1, 1, convert_bf16>(vx, y, dst, ncols,
-                                                           nrows, item_ct1);
-            });
-    }
+    stream->parallel_for(
+        sycl::nd_range<3>(block_nums * block_dims, block_dims),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            mul_mat_vec_bf16_f32((const uint16_t *) vx, y, dst, ncols, nrows, item_ct1);
+        });
 }
 #endif
 
@@ -4302,8 +4313,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
         src0->type == GGML_TYPE_Q1_0 ||
         src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 ||
         src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_Q5_1 ||
-        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16 ||
-        src0->type == GGML_TYPE_BF16;
+        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16;
 
     if (src1_convert_f16) {
         scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
@@ -4448,7 +4458,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             break;
 #ifdef GGML_SYCL_DMMV_HAS_BF16
         case GGML_TYPE_BF16:
-            convert_mul_mat_vec_bf16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            convert_mul_mat_vec_bf16_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);  // f32 activations, see the kernel
             break;
 #endif
         default:
