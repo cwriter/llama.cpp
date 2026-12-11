@@ -715,14 +715,6 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 break;
             }
 
-            // SYCL advertises depthwise convolution, but its kernel requires F16 or F32 weights.
-            if (node.op == LLM_FUSED_OP_CONV_2D_DW && node.tensor->src[0]->type == GGML_TYPE_BF16 && device_fused) {
-                const auto reg = ggml_backend_dev_backend_reg(device_fused);
-                if (reg && std::strcmp(ggml_backend_reg_name(reg), "SYCL") == 0) {
-                    device_mismatch = true;
-                    break;
-                }
-            }
         }
 
         if (device_mismatch) {
