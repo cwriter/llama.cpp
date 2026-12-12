@@ -382,16 +382,23 @@ static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N
 
 // A stage: one lane owns one row and decodes FG_BK values of it per k step, with every scale
 // folded into the value so the mad below sees plain A elements. One overload per weight format.
+template <typename E, int N>
+static __dpct_inline__ void fg_decode_lut4(const uint8_t * __restrict__ qs, const float d, const int8_t * table,
+                                          typename E::pair * a) {
+    static_assert(N % 4 == 0);
+#pragma unroll
+    for (int j = 0; j < N / 2; j += 2) {
+        const uint8_t q0 = qs[j];
+        const uint8_t q1 = qs[j + 1];
+        a[j / 2]         = E::make(d * table[q0 & 15], d * table[q1 & 15]);
+        a[j / 2 + N / 4] = E::make(d * table[q0 >> 4], d * table[q1 >> 4]);
+    }
+}
+
 template <typename E>
 static __dpct_inline__ void fg_decode_qs(fg_block_traits<block_iq4_nl>, const uint8_t * __restrict__ q4,
                                         const float d, typename E::pair * a) {
-#pragma unroll
-    for (int j = 0; j < QK4_NL / 2; j += 2) {
-        const uint8_t q0 = q4[j];
-        const uint8_t q1 = q4[j + 1];
-        a[j / 2]     = E::make(d * kvalues_iq4nl[q0 & 0xf], d * kvalues_iq4nl[q1 & 0xf]);
-        a[j / 2 + 8] = E::make(d * kvalues_iq4nl[q0 >> 4], d * kvalues_iq4nl[q1 >> 4]);
-    }
+    fg_decode_lut4<E, QK4_NL>(q4, d, kvalues_iq4nl, a);
 }
 
 template <typename E>
@@ -857,7 +864,7 @@ static __dpct_inline__ void fg_stage_a(const block_q5_1 * __restrict__ xrow, con
 template <typename E>
 static __dpct_inline__ void fg_decode_mxfp4(const uint8_t * __restrict__ qs, const uint8_t e, typename E::pair * a) {
     const float d = 0.5f * ggml_sycl_e8m0_to_fp32(e);
-    fg_stage_values<E>([&](int k) { return d * kvalues_mxfp4[fg_nibble(qs, k)]; }, a);
+    fg_decode_lut4<E, QK_MXFP4>(qs, d, kvalues_mxfp4, a);
 }
 
 template <typename E>
@@ -882,13 +889,11 @@ template <typename E>
 static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
     const block_nvfp4 * blk = xrow + kb / (QK_NVFP4 / FG_BK);
     const int           s0  = (kb % (QK_NVFP4 / FG_BK)) * (FG_BK / QK_NVFP4_SUB);
-    const float         d0 = ggml_sycl_ue4m3_to_fp32(blk->d[s0]), d1 = ggml_sycl_ue4m3_to_fp32(blk->d[s0 + 1]);
-    fg_stage_values<E>(
-        [&](int k) {
-            const uint8_t q = blk->qs[(s0 + k / QK_NVFP4_SUB) * (QK_NVFP4_SUB / 2) + k % (QK_NVFP4_SUB / 2)];
-            return (k < QK_NVFP4_SUB ? d0 : d1) * kvalues_mxfp4[(k % QK_NVFP4_SUB) < QK_NVFP4_SUB / 2 ? q & 0xf : q >> 4];
-        },
-        a);
+#pragma unroll
+    for (int i = 0; i < FG_BK / QK_NVFP4_SUB; ++i) {
+        const float d = ggml_sycl_ue4m3_to_fp32(blk->d[s0 + i]);
+        fg_decode_lut4<E, QK_NVFP4_SUB>(blk->qs + (s0 + i) * (QK_NVFP4_SUB / 2), d, kvalues_mxfp4, a + i * (QK_NVFP4_SUB / 2));
+    }
 }
 
 // f16 / bf16 weights: nothing to decode, one k step is 32 consecutive values
