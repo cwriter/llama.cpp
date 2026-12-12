@@ -152,13 +152,10 @@ ESIMD_INLINE a_vals<T> grid_signed2(simd<uint32_t, GG_RC * 8> ge, simd<uint32_t,
 }
 } // namespace gg_esimd
 
-template <typename block_q_t, int MR = GG_MR> struct gg_esimd_a {
-    static constexpr bool supported = false;
-};
+template <typename block_q_t, int MR = GG_MR> struct gg_esimd_a;
 
 // [qs 32][d], one block a k step
 template <int MR> struct gg_esimd_a<block_q8_0, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK8_0;
     static constexpr bool whole     = true;  // decode_all() for the whole tile
     static constexpr int  slm_bytes = 0;
@@ -196,7 +193,6 @@ template <int MR> struct gg_esimd_a<block_q8_0, MR> {
 
 // [qs 16][d], one block a k step
 template <int MR> struct gg_esimd_a<block_iq4_nl, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK4_NL;
     static constexpr bool whole     = false;
     static constexpr int  slm_bytes = 256 * sizeof(uint32_t);
@@ -241,7 +237,6 @@ template <int MR> struct gg_esimd_a<block_iq4_nl, MR> {
 // [qs 16][qh 4][d 2], one block a k step. Byte j holds k = j (low nibble) and k = 16 + j (high nibble), bit k
 // of qh the fifth bit of k; the value is the 5-bit code minus 16, times d
 template <int MR> struct gg_esimd_a<block_q5_0, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK5_0;
     static constexpr bool whole     = false;
     static constexpr int  slm_bytes = 0;
@@ -293,7 +288,6 @@ template <int MR> struct gg_esimd_a<block_q5_0, MR> {
 // [d 2][qs 16] per 64 values, AoS only: k step kb is half kb % 2 of block kb / 2, two dwords of 16 2-bit codes, k
 // value (code - 1) * d. Codes -1..2 times a half d are exact in half, as the stage's f32 product rounded
 template <int MR> struct gg_esimd_a<block_q2_0, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK2_0;
     static constexpr bool whole     = false;
     static constexpr int  slm_bytes = 0;
@@ -303,8 +297,7 @@ template <int MR> struct gg_esimd_a<block_q2_0, MR> {
         gg_esimd::simd<sycl::half, MR>   d;
     };
     static constexpr gg_esimd::field QS = { 0, QK2_0 / 4, 2 }, D = { QK2_0 / 4, 2, 0 };
-    // no reorder layout yet
-    static bool ok(const int K, const bool aos) { return aos && K % qk == 0; }
+    static bool ok(const int K, const bool) { return K % qk == 0; }
     struct sb_t {};
     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t &, const Sl &, const int) {}
     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t &, const Sl & s, const int kb, const int) {
@@ -338,7 +331,6 @@ template <int MR> struct gg_esimd_a<block_q2_0, MR> {
 // is iq2s_grid[qs[4 j + l] | 2 bits of qh[j]], value k negated where bit k of the sign dword qs[32 + 4 j ..] is set,
 // values 0..15 times d * (0.5 + low scale nibble) / 4 and 16..31 with the high nibble, in f32 as the stage computes it
 template <int MR> struct gg_esimd_a<block_iq2_s, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
     // the 1024-entry, 8-byte grid in SLM, read by every lane (as iq3_s keeps its grid)
@@ -402,7 +394,6 @@ template <int MR> struct gg_esimd_a<block_iq2_s, MR> {
 
 // [qs 128][d 2][scales_h 2][scales_l 4] per 256 values; k step ib8 of a superblock is sub-block ib8
 template <int MR> struct gg_esimd_a<block_iq4_xs, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
     // int16 table and f32 products: d * (scale - 32) * value can need 24 significant bits, more
@@ -450,7 +441,6 @@ template <int MR> struct gg_esimd_a<block_iq4_xs, MR> {
 // grid entry k / 4, the entry index being qs[k / 4] with bit 8 from qh bit k / 4, negated where bit
 // k of the sub-block's sign dword is set; times d * (1 + 2 * 4-bit scale)
 template <int MR> struct gg_esimd_a<block_iq3_s, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
     // the 512-entry grid in SLM, read by every lane: the global gather of it cost 2.4x the kernel
@@ -521,7 +511,6 @@ template <int MR> struct gg_esimd_a<block_iq3_s, MR> {
 // [qs 128][scales 12][dm]: value l of sub-block j is nibble j & 1 of byte 32 (j / 2) + l, times
 // dall * scale_j, minus dmin * min_j (6-bit scale and min, get_scale_min_k4)
 template <int MR> struct gg_esimd_a<block_q4_K, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
     static constexpr int  slm_bytes = 0;
@@ -579,7 +568,6 @@ template <int MR> struct gg_esimd_a<block_q4_K, MR> {
 // [qs 128][qh 32][scales 12][dm]: q4_K plus bit j of qh byte l as 16
 template <int MR> struct gg_esimd_a<block_q5_K, MR> {
     using q4                        = gg_esimd_a<block_q4_K, MR>;
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
     static constexpr int  slm_bytes = 0;
@@ -608,7 +596,6 @@ template <int MR> struct gg_esimd_a<block_q5_K, MR> {
 // nibble r >> 1 of ql byte 64h + 32 (r & 1) + l with bits 2r, 2r+1 of qh byte 32h + l above it,
 // minus 32, times d * the int8 scale 2j + l / 16
 template <int MR> struct gg_esimd_a<block_q6_K, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
     static constexpr int  slm_bytes = 0;
@@ -660,7 +647,6 @@ template <int MR> struct gg_esimd_a<block_q6_K, MR> {
 // [qs 64][scales 16][dm]: value l of sub-block j is bits 2 (j % 4) of byte 32 (j / 4) + l, times
 // d * (scale & 15), minus dmin * (scale >> 4), scale byte 2j + l / 16
 template <int MR> struct gg_esimd_a<block_q2_K, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
     static constexpr int  slm_bytes = 0;
@@ -708,7 +694,6 @@ template <int MR> struct gg_esimd_a<block_q2_K, MR> {
 // [qs 64][hmask 32][scales 12][d]: q2_K's 2 bits, minus 4 where bit j of hmask byte l is clear,
 // times d * (6-bit scale - 32), scale s = 2j + l / 16 split over bytes s % 8 and 8 + s % 4
 template <int MR> struct gg_esimd_a<block_q3_K, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
     static constexpr int  slm_bytes = 0;
@@ -764,7 +749,6 @@ template <int MR> struct gg_esimd_a<block_q3_K, MR> {
 // are sign bytes of ksigns_iq2xs and whose top 4 bits scale d * (0.5 + s) * 0.5. ksigns_iq2xs[i] is
 // i with the parity of its 7 bits as bit 7, so the sign bytes are computed, not looked up.
 template <int MR> struct gg_esimd_a<block_iq3_xxs, MR> {
-    static constexpr bool supported = true;
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
     // the 256-entry grid, a read-only table in SLM
@@ -831,7 +815,7 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
     ggml_sycl_gg_rows         dst_rows;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        if constexpr (gg_built<A>()) {
+        if constexpr (fg_built<A::NW>()) {
             run(it);
         }
     }
@@ -993,7 +977,7 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
     int          KS; // K ranges; > 1 adds them atomically into a zeroed dst
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        if constexpr (gg_built<A>()) {
+        if constexpr (fg_built<A::NW>()) {
             run(it);
         }
     }
@@ -1088,7 +1072,7 @@ template <typename block_q_t, typename T, bool AOS> struct gate_up_esimd_kernel 
     bool                      merged;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        if constexpr (gg_built<gg_xe2>()) { // 2D block loads and a 16-wide dpas
+        if constexpr (fg_built<gg_xe2::NW>()) { // 2D block loads and a 16-wide dpas
             run(it);
         }
     }
@@ -1239,9 +1223,9 @@ template <typename block_q_t>
 bool ggml_sycl_gate_up_esimd_ok(const char * gate, const char * up, size_t expert_stride, const void * input,
                                 const void * output, int F, int K, int Npad, bool reordered) {
     using FT = gg_esimd_a<block_q_t>;
-    return F % GG_MR == 0 && FT::ok(K, !reordered) && gg_esimd_weights_ok(gate, expert_stride, reordered) &&
-           gg_esimd_weights_ok(up, expert_stride, reordered) && ((uintptr_t) input % 64) == 0 &&
-           ((uintptr_t) output % 64) == 0 && Npad % 16 == 0;
+    return (!reordered || fg_block_traits<block_q_t>::reorder) && F % GG_MR == 0 && FT::ok(K, !reordered) &&
+           gg_esimd_weights_ok(gate, expert_stride, reordered) && gg_esimd_weights_ok(up, expert_stride, reordered) &&
+           ((uintptr_t) input % 64) == 0 && ((uintptr_t) output % 64) == 0 && Npad % 16 == 0;
 }
 
 template <typename block_q_t, typename T>
@@ -1253,14 +1237,11 @@ bool ggml_sycl_gate_up_esimd(const char * gate, const char * up, size_t expert_s
     }
     const size_t groups = (size_t) n_tiles * (F / GG_MR);
     const sycl::nd_range<1> range(groups * 2, 2);
-    if (reordered) {
-        stream->parallel_for(range, gate_up_esimd_kernel<block_q_t, T, false>{ gate, up, expert_stride, tiles, input, output,
-                                                                              F, K, Npad, merged });
-    } else {
-        stream->parallel_for(range, gate_up_esimd_kernel<block_q_t, T, true>{ gate, up, expert_stride, tiles, input, output,
-                                                                             F, K, Npad, merged });
-    }
-    return true;
+    return fg_visit_layout<block_q_t>(reordered, [&](auto tag) {
+        constexpr bool aos = !decltype(tag)::reordered;
+        stream->parallel_for(range, gate_up_esimd_kernel<block_q_t, T, aos>{ gate, up, expert_stride, tiles, input, output,
+                                                                            F, K, Npad, merged });
+    });
 }
 
 // 0 off, 1 on (default), 2 on with the joint_matrix kernel's K-split order reproduced (bit-identical output)
@@ -1308,14 +1289,11 @@ static bool grouped_gemm_esimd_run(const char * src0_dd, size_t expert_stride, c
         Npad % 16 != 0) {
         return false;
     }
-    if (reordered) {
-        grouped_gemm_esimd_launch<block_q_t, T, false, A>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
-                                                          tight, dst_rows, n_tiles, stream);
-    } else {
-        grouped_gemm_esimd_launch<block_q_t, T, true, A>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
-                                                         tight, dst_rows, n_tiles, stream);
-    }
-    return true;
+    return fg_visit_layout<block_q_t>(reordered, [&](auto tag) {
+        constexpr bool aos = !decltype(tag)::reordered;
+        grouped_gemm_esimd_launch<block_q_t, T, aos, A>(src0_dd, expert_stride, tiles, packed, dst,
+                                                         M, Npad, K, tight, dst_rows, n_tiles, stream);
+    });
 }
 
 template <typename block_q_t, typename T, int NW>
@@ -1323,8 +1301,7 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
                                   const T * packed, float * dst, int M, int Npad, int K, bool tight,
                                   const ggml_sycl_gg_rows & dst_rows, bool reordered, int64_t n_tiles,
                                   dpct::queue_ptr stream) {
-    static_assert(gg_esimd_a<block_q_t>::supported == ggml_sycl_grouped_gemm_esimd_has<block_q_t>,
-                  "the header's format list and the formats implemented here must agree");
+    static_assert(gg_esimd_a<block_q_t>::qk == fg_block_traits<block_q_t>::qk, "ESIMD block size must match the A stage");
     static_assert(NW == 8 || NW == 16, "the dpas widths of Xe-HPG and of Xe2 / Xe-HPC");
     return grouped_gemm_esimd_run<block_q_t, T, gg_arch_of<NW>>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
                                                                 tight, dst_rows, reordered, n_tiles, stream);
@@ -1335,37 +1312,34 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
                                                                  const T *, float *, int, int, int, bool,           \
                                                                  const ggml_sycl_gg_rows &, bool, int64_t,          \
                                                                  dpct::queue_ptr);
-#define GG_ESIMD_INSTANCE(block_q_t)                                       \
-    GG_ESIMD_INSTANCE_T(block_q_t, sycl::half, 16)                                    \
-    GG_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, 16)                   \
-    GG_ESIMD_INSTANCE_T(block_q_t, sycl::half, 8)                                     \
-    GG_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, 8)
+
+#if GGML_SYCL_FG_BUILD_SG(8)
+#    define GG_ESIMD_INSTANCE_8(name, block_q_t, ...) \
+        GG_ESIMD_INSTANCE_T(block_q_t, sycl::half, 8) \
+        GG_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, 8)
+GGML_SYCL_FG_ESIMD_TYPES(GG_ESIMD_INSTANCE_8)
+#    undef GG_ESIMD_INSTANCE_8
+#endif
+
+#if GGML_SYCL_FG_BUILD_SG(16)
+#    define GG_ESIMD_INSTANCE_16(name, block_q_t, ...) \
+        GG_ESIMD_INSTANCE_T(block_q_t, sycl::half, 16) \
+        GG_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, 16)
+GGML_SYCL_FG_ESIMD_TYPES(GG_ESIMD_INSTANCE_16)
+#    undef GG_ESIMD_INSTANCE_16
+
 #define GG_ESIMD_GATE_UP_INSTANCE_T(block_q_t, T)                                                                \
     template bool ggml_sycl_gate_up_esimd<block_q_t, T>(const char *, const char *, size_t, const ggml_sycl_gg_tile *, \
                                                         const T *, T *, int, int, int, bool, bool, int64_t,           \
                                                         dpct::queue_ptr);
-#define GG_ESIMD_GATE_UP_INSTANCE(block_q_t)                                                                     \
+#define GG_ESIMD_GATE_UP_INSTANCE(name, block_q_t, ...)                                                          \
     GG_ESIMD_GATE_UP_INSTANCE_T(block_q_t, sycl::half)                                                           \
     GG_ESIMD_GATE_UP_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16)                                          \
     template bool ggml_sycl_gate_up_esimd_ok<block_q_t>(const char *, const char *, size_t, const void *, const void *, \
                                                         int, int, int, bool);
-GG_ESIMD_GATE_UP_INSTANCE(block_iq3_s)
-GG_ESIMD_GATE_UP_INSTANCE(block_q8_0)
-GG_ESIMD_GATE_UP_INSTANCE(block_q4_K)
-GG_ESIMD_GATE_UP_INSTANCE(block_iq2_s)
-GG_ESIMD_INSTANCE(block_q8_0)
-GG_ESIMD_INSTANCE(block_iq4_nl)
-GG_ESIMD_INSTANCE(block_iq4_xs)
-GG_ESIMD_INSTANCE(block_iq3_s)
-GG_ESIMD_INSTANCE(block_iq3_xxs)
-GG_ESIMD_INSTANCE(block_q3_K)
-GG_ESIMD_INSTANCE(block_q2_K)
-GG_ESIMD_INSTANCE(block_q6_K)
-GG_ESIMD_INSTANCE(block_q5_K)
-GG_ESIMD_INSTANCE(block_q4_K)
-GG_ESIMD_INSTANCE(block_q5_0)
-GG_ESIMD_INSTANCE(block_q2_0)
-GG_ESIMD_INSTANCE(block_iq2_s)
+GGML_SYCL_FG_GATE_UP_TYPES(GG_ESIMD_GATE_UP_INSTANCE)
+#undef GG_ESIMD_GATE_UP_INSTANCE
+#undef GG_ESIMD_GATE_UP_INSTANCE_T
 
 template <typename block_q_t, typename T, bool AOS, int MR, int NT>
 static void dense_gemm_esimd_launch(const char * weights, const T * packed, float * dst, int M, int N, int Npad, int K,
@@ -1399,39 +1373,24 @@ bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * 
     const int64_t    tiles  = (int64_t) (M / mr) * ntiles;
     int              ks     = ks_env >= 1 ? ks_env : (int) std::min<int64_t>(4, std::max<int64_t>(1, 640 / tiles));
     ks                      = std::max(1, std::min(ks, (K / gg_esimd_a<block_q_t, 32>::qk) / 8));
-    if (mr == 32) {
-        if (reordered) {
-            dense_gemm_esimd_launch<block_q_t, T, false, 32, NT>(weights, packed, dst, M, N, Npad, K, gm, ks, stream);
+    return fg_visit_layout<block_q_t>(reordered, [&](auto tag) {
+        constexpr bool aos = !decltype(tag)::reordered;
+        if (mr == 32) {
+            dense_gemm_esimd_launch<block_q_t, T, aos, 32, NT>(weights, packed, dst, M, N, Npad, K, gm, ks, stream);
         } else {
-            dense_gemm_esimd_launch<block_q_t, T, true, 32, NT>(weights, packed, dst, M, N, Npad, K, gm, ks, stream);
+            dense_gemm_esimd_launch<block_q_t, T, aos, 16, NT>(weights, packed, dst, M, N, Npad, K, gm, ks, stream);
         }
-    } else {
-        if (reordered) {
-            dense_gemm_esimd_launch<block_q_t, T, false, 16, NT>(weights, packed, dst, M, N, Npad, K, gm, ks, stream);
-        } else {
-            dense_gemm_esimd_launch<block_q_t, T, true, 16, NT>(weights, packed, dst, M, N, Npad, K, gm, ks, stream);
-        }
-    }
-    return true;
+    });
 }
 
 #define GG_DENSE_INSTANCE(block_q_t, T) \
     template bool ggml_sycl_dense_gemm_esimd<block_q_t, T>(const char *, const T *, float *, int, int, int, int, bool, dpct::queue_ptr);
-#define GG_DENSE_TYPES(block_q_t) \
+#define GG_DENSE_TYPES(name, block_q_t, ...) \
     GG_DENSE_INSTANCE(block_q_t, sycl::half) \
     GG_DENSE_INSTANCE(block_q_t, sycl::ext::oneapi::bfloat16)
-GG_DENSE_TYPES(block_q8_0)
-GG_DENSE_TYPES(block_iq4_nl)
-GG_DENSE_TYPES(block_iq4_xs)
-GG_DENSE_TYPES(block_iq3_s)
-GG_DENSE_TYPES(block_iq3_xxs)
-GG_DENSE_TYPES(block_q3_K)
-GG_DENSE_TYPES(block_q2_K)
-GG_DENSE_TYPES(block_q6_K)
-GG_DENSE_TYPES(block_q5_K)
-GG_DENSE_TYPES(block_q4_K)
-GG_DENSE_TYPES(block_q5_0)
-GG_DENSE_TYPES(block_q2_0)
-GG_DENSE_TYPES(block_iq2_s)
+GGML_SYCL_FG_ESIMD_TYPES(GG_DENSE_TYPES)
 #undef GG_DENSE_TYPES
 #undef GG_DENSE_INSTANCE
+#endif // GGML_SYCL_FG_BUILD_SG(16)
+
+#undef GG_ESIMD_INSTANCE_T

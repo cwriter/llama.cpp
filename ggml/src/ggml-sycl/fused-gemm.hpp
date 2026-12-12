@@ -18,8 +18,14 @@ struct ggml_sycl_gg_rows {
     size_t                   w_nb2 = 0;
 };
 
-// AOT: the sub-group size of the XMX combinations of the target, 0 for a target without XMX.
-// Undefined in a JIT build, which keeps every combination.
+// Keep the host dispatch and explicit kernel instantiations in sync for spir64_gen.
+#if defined(GGML_SYCL_XMX_AOT_SG) && !defined(GGML_SYCL_XMX_EMULATION)
+#    define GGML_SYCL_FG_BUILD_SG(sg) ((sg) == GGML_SYCL_XMX_AOT_SG)
+#else
+#    define GGML_SYCL_FG_BUILD_SG(sg) 1
+#endif
+
+// With -fsycl-targets=intel_gpu_* only the device pass knows the target of each kernel body.
 #if defined(__SYCL_DEVICE_ONLY__)
 #    if __SYCL_TARGET_INTEL_GPU_ACM_G10__ || __SYCL_TARGET_INTEL_GPU_ACM_G11__ || __SYCL_TARGET_INTEL_GPU_ACM_G12__ || \
         __SYCL_TARGET_INTEL_GPU_ARL_H__
@@ -53,42 +59,114 @@ static constexpr int      GGML_SYCL_FG_BN      = 32;              // B columns o
 static constexpr int      GGML_SYCL_FG_MAX_N   = 64;              // widest N taken; each shape covers it in BN-wide tiles
 static constexpr int64_t  GGML_SYCL_SK_MAX_MNK = 256 * 256 * 256;
 
-// values per stored block of the weight formats the fused A stage decodes, 0 for the others
-constexpr int ggml_sycl_fused_dequant_gemm_qk(ggml_type src0_type) {
-    switch (src0_type) {
-        case GGML_TYPE_F16:
-        case GGML_TYPE_BF16:
-            return 1;
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q8_0:
-        case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_MXFP4:
-            return 32;
-        case GGML_TYPE_Q2_0:
-        case GGML_TYPE_NVFP4:
-            return 64;
-        case GGML_TYPE_Q1_0:
-            return 128;
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-            return QK_K == 256 ? QK_K : 0; // the A stages walk 8 sub-blocks of 32
-        default:
-            return 0;
+using fg_bf16 = sycl::ext::oneapi::bfloat16;
+
+// Each list includes the formats above it. All formats support grouped GEMM.
+// The last column enables the plain dense joint_matrix kernel.
+#define GGML_SYCL_FG_GATE_UP_TYPES(X)            \
+    X(IQ3_S,   block_iq3_s,    QK_K,     true)   \
+    X(Q8_0,    block_q8_0,     QK8_0,    true)   \
+    X(Q4_K,    block_q4_K,     QK_K,     true)   \
+    X(IQ2_S,   block_iq2_s,    QK_K,     true)
+
+#define GGML_SYCL_FG_ESIMD_TYPES(X)              \
+    GGML_SYCL_FG_GATE_UP_TYPES(X)                \
+    X(IQ4_NL,  block_iq4_nl,   QK4_NL,   true)   \
+    X(IQ4_XS,  block_iq4_xs,   QK_K,     true)   \
+    X(IQ3_XXS, block_iq3_xxs,  QK_K,     true)   \
+    X(Q6_K,    block_q6_K,     QK_K,     true)   \
+    X(Q5_K,    block_q5_K,     QK_K,     true)   \
+    X(Q5_0,    block_q5_0,     QK5_0,    true)   \
+    X(Q3_K,    block_q3_K,     QK_K,     false)  \
+    X(Q2_K,    block_q2_K,     QK_K,     false)  \
+    X(Q2_0,    block_q2_0,     QK2_0,    true)
+
+#define GGML_SYCL_FG_TYPES(X)                    \
+    GGML_SYCL_FG_ESIMD_TYPES(X)                  \
+    X(IQ2_XXS, block_iq2_xxs,  QK_K,     true)   \
+    X(IQ2_XS,  block_iq2_xs,   QK_K,     true)   \
+    X(IQ1_S,   block_iq1_s,    QK_K,     true)   \
+    X(IQ1_M,   block_iq1_m,    QK_K,     true)   \
+    X(Q4_0,    block_q4_0,     QK4_0,    false)  \
+    X(Q4_1,    block_q4_1,     QK4_1,    false)  \
+    X(Q5_1,    block_q5_1,     QK5_1,    false)  \
+    X(Q1_0,    block_q1_0,     QK1_0,    false)  \
+    X(MXFP4,   block_mxfp4,    QK_MXFP4, false)  \
+    X(NVFP4,   block_nvfp4,    QK_NVFP4, false)  \
+    X(F16,     sycl::half,     1,        false)  \
+    X(BF16,    fg_bf16,        1,        false)
+
+// Stream sizes in reorder write order. A single stream is the canonical layout.
+template <int... Bytes> struct fg_streams {
+    static constexpr int nstreams = sizeof...(Bytes);
+    static constexpr int stream[] = { Bytes... };
+    static constexpr int total    = (Bytes + ...);
+};
+
+template <typename T> struct fg_soa_layout : fg_streams<sizeof(T)> {};
+template <> struct fg_soa_layout<block_iq4_nl> : fg_streams<QK4_NL / 2, sizeof(ggml_half)> {};
+template <> struct fg_soa_layout<block_iq3_s> : fg_streams<QK_K / 4, QK_K / 32, QK_K / 8, sizeof(ggml_half) + IQ3S_N_SCALE> {};
+template <> struct fg_soa_layout<block_iq3_xxs> : fg_streams<3 * QK_K / 8, sizeof(ggml_half)> {};
+template <> struct fg_soa_layout<block_iq4_xs> : fg_streams<QK_K / 2, sizeof(ggml_half), sizeof(uint16_t), 4> {};
+template <> struct fg_soa_layout<block_q8_0> : fg_streams<QK8_0, sizeof(ggml_half)> {};
+template <> struct fg_soa_layout<block_q5_0> : fg_streams<QK5_0 / 2, sizeof(uint32_t), sizeof(ggml_half)> {};
+template <> struct fg_soa_layout<block_mxfp4> : fg_streams<QK_MXFP4 / 2, 1> {};
+template <> struct fg_soa_layout<block_iq2_s> : fg_streams<QK_K / 4, QK_K / 32, QK_K / 32, sizeof(ggml_half)> {};
+template <> struct fg_soa_layout<block_q2_K> : fg_streams<QK_K / 4, QK_K / 16, sizeof(ggml_half2)> {};
+template <> struct fg_soa_layout<block_q3_K> : fg_streams<QK_K / 4, QK_K / 8, 12, sizeof(ggml_half)> {};
+template <> struct fg_soa_layout<block_q4_K> : fg_streams<QK_K / 2, K_SCALE_SIZE, sizeof(ggml_half2)> {};
+template <> struct fg_soa_layout<block_q5_K> : fg_streams<QK_K / 2, QK_K / 8, K_SCALE_SIZE, sizeof(ggml_half2)> {};
+template <> struct fg_soa_layout<block_q6_K> : fg_streams<QK_K / 2, QK_K / 4, QK_K / 16, sizeof(ggml_half)> {};
+
+template <typename T, int QK, bool Plain> struct fg_traits {
+    static constexpr int  qk      = QK;
+    static constexpr bool plain   = Plain;
+    static constexpr bool reorder = fg_soa_layout<T>::nstreams > 1;
+    static_assert(fg_soa_layout<T>::total == sizeof(T), "SoA streams must cover the block");
+};
+
+template <typename T> struct fg_block_traits;
+#define FG_TRAITS(name, block, size, dense) template <> struct fg_block_traits<block> : fg_traits<block, size, dense> {};
+GGML_SYCL_FG_TYPES(FG_TRAITS)
+#undef FG_TRAITS
+
+template <typename T, bool R> struct fg_tag : fg_block_traits<T> {
+    using type                      = T;
+    static constexpr bool reordered = R;
+};
+
+template <typename T, typename F> static bool fg_visit_layout(bool reordered, F && f) {
+    if (!reordered) {
+        f(fg_tag<T, false>{});
+        return true;
     }
+    if constexpr (fg_block_traits<T>::reorder) {
+        f(fg_tag<T, true>{});
+        return true;
+    }
+    return false;
+}
+
+struct fg_format {
+    int  qk;
+    int  gather;
+    bool plain;
+    bool reorder;
+};
+
+constexpr fg_format fg_get_format(ggml_type type) {
+    switch (type) {
+#define FG_FORMAT(name, block, size, dense) \
+        case GGML_TYPE_##name: return { size, GGML_SYCL_XMX_GATHER_##name, dense, fg_block_traits<block>::reorder };
+        GGML_SYCL_FG_TYPES(FG_FORMAT)
+#undef FG_FORMAT
+        default: return {};
+    }
+}
+
+constexpr int ggml_sycl_fused_dequant_gemm_qk(ggml_type src0_type) {
+    const int qk = fg_get_format(src0_type).qk;
+    return qk == QK_K && QK_K != 256 ? 0 : qk; // The K-quant stages walk 8 blocks of 32.
 }
 
 // weight formats the fused A stage decodes; K must cover whole stored blocks and whole 32-value k steps
@@ -99,54 +177,11 @@ constexpr bool ggml_sycl_fused_dequant_gemm_type_ok(ggml_type src0_type, int64_t
 
 // Runtime type gate, kept out of the constexpr predicate above so it stays pure.
 inline bool ggml_sycl_xmx_gather_type_enabled(ggml_type src0_type) {
-    switch (src0_type) {
-        case GGML_TYPE_IQ4_NL:  return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_IQ4_NL  ) != 0;
-        case GGML_TYPE_IQ3_S:   return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_IQ3_S   ) != 0;
-        case GGML_TYPE_IQ4_XS:  return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_IQ4_XS  ) != 0;
-        case GGML_TYPE_IQ3_XXS: return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_IQ3_XXS ) != 0;
-        case GGML_TYPE_IQ2_XXS: return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_IQ2_XXS ) != 0;
-        case GGML_TYPE_IQ2_XS:  return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_IQ2_XS  ) != 0;
-        case GGML_TYPE_IQ2_S:   return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_IQ2_S   ) != 0;
-        case GGML_TYPE_IQ1_S:   return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_IQ1_S   ) != 0;
-        case GGML_TYPE_IQ1_M:   return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_IQ1_M   ) != 0;
-        case GGML_TYPE_Q8_0:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q8_0    ) != 0;
-        case GGML_TYPE_Q5_0:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q5_0    ) != 0;
-        case GGML_TYPE_Q2_0:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q2_0    ) != 0;
-        case GGML_TYPE_Q2_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q2_K    ) != 0;
-        case GGML_TYPE_Q3_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q3_K    ) != 0;
-        case GGML_TYPE_Q4_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q4_K    ) != 0;
-        case GGML_TYPE_Q5_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q5_K    ) != 0;
-        case GGML_TYPE_Q6_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q6_K    ) != 0;
-        case GGML_TYPE_Q4_0:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q4_0    ) != 0;
-        case GGML_TYPE_Q4_1:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q4_1    ) != 0;
-        case GGML_TYPE_Q5_1:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q5_1    ) != 0;
-        case GGML_TYPE_Q1_0:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q1_0    ) != 0;
-        case GGML_TYPE_MXFP4:   return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_MXFP4   ) != 0;
-        case GGML_TYPE_NVFP4:   return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_NVFP4   ) != 0;
-        case GGML_TYPE_F16:     return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_F16     ) != 0;
-        case GGML_TYPE_BF16:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_BF16    ) != 0;
-        default:          return false;
-    }
+    return (g_ggml_sycl_xmx_gather_types & fg_get_format(src0_type).gather) != 0;
 }
 
-// weight formats whose A stage also reads the reorder (SoA) layout. A reordered weight of any
-// other type must not reach the fused kernels: the decode would be silently wrong.
-//
-// This list is load-bearing for coverage, not just for correctness. ggml_sycl_mul_mat_id()
-// reorders q4_K, q5_K and q6_K unconditionally (ggml_sycl_mul_mat_id_reorders_type()), so for
-// those three the weights are ALWAYS in the SoA layout by the time the grouped GEMM is asked:
-// without an entry here the gather bit alone would buy nothing, because every launch would
-// decline on `reordered && !reorder_ok`. q8_0 is reordered only when GGML_SYCL_REORDER_Q8_0 is
-// set (off by default), so it must be listed too or it would lose coverage the moment it is.
-// mxfp4 is reordered unconditionally as well, like the k-quants above.
 constexpr bool ggml_sycl_fused_dequant_gemm_reorder_ok(ggml_type src0_type) {
-    return src0_type == GGML_TYPE_IQ3_S || src0_type == GGML_TYPE_IQ4_NL ||
-           src0_type == GGML_TYPE_Q8_0 || src0_type == GGML_TYPE_Q2_K ||
-           src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_Q4_K ||
-           src0_type == GGML_TYPE_Q5_K || src0_type == GGML_TYPE_Q6_K ||
-           src0_type == GGML_TYPE_IQ3_XXS || src0_type == GGML_TYPE_IQ4_XS ||
-           src0_type == GGML_TYPE_Q5_0 || src0_type == GGML_TYPE_IQ2_S ||
-           src0_type == GGML_TYPE_MXFP4;
+    return fg_get_format(src0_type).reorder;
 }
 
 constexpr bool ggml_sycl_fused_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t N, int64_t K,

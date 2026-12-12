@@ -212,11 +212,6 @@ if (GGML_SYCL_F16)
     add_compile_definitions(GGML_SYCL_F16)
 endif()
 
-if (GGML_SYCL_XMX_EMULATION)
-    # xmx-compat.hpp: dpas and joint_matrix in software, so kernels run on devices without their XMX shape
-    add_compile_definitions(GGML_SYCL_XMX_EMULATION)
-endif()
-
 if (GGML_SYCL_SUPPORT_XMX)
     add_compile_definitions(GGML_SYCL_SUPPORT_XMX)
 endif()
@@ -258,11 +253,7 @@ if (GGML_SYCL_HOST_MEM_FALLBACK)
     target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_HOST_MEM_FALLBACK)
 endif()
 
-# -fsycl-device-code-split, empty for the compiler's default. That default groups a source file's
-# kernels into images by shared kernel features, and fused-gemm.cpp comes out as two images of 743 and
-# 832 kernels: under JIT the first use of any of them compiles the whole image on the submitting thread
-# (1035 s for the larger one on a B60 host). per_kernel compiles only the kernels a run uses, at the
-# cost of a much longer link.
+# JIT compiles a whole image on first use. per_kernel isolates large kernel families at the cost of a longer link.
 if (GGML_SYCL_DEVICE_CODE_SPLIT)
     message(STATUS "GGML_SYCL_DEVICE_CODE_SPLIT=${GGML_SYCL_DEVICE_CODE_SPLIT}")
     target_link_options(ggml-sycl PRIVATE -fsycl-device-code-split=${GGML_SYCL_DEVICE_CODE_SPLIT})

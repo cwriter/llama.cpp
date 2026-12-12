@@ -111,7 +111,6 @@ template <typename TA, typename TB, int TM_, int TN_, int TK_, int SG_> struct f
 };
 
 using fg_half = sycl::half;
-using fg_bf16 = sycl::ext::oneapi::bfloat16;
 using fg_tf32 = mx::precision::tf32;
 
 // The combination the GGML_SYCL_MMID_SCHED tile and A-stage variants were tuned on (B60), and its bf16 twin
@@ -137,19 +136,12 @@ template <typename S> static constexpr bool fg_esimd_combo() {
 template <typename F> static void fg_visit_combo(int idx, F && f);
 static constexpr int FG_N_COMBOS = 8;
 
-// A spir64_gen AOT build (GGML_SYCL_XMX_AOT_SG) drops the combinations of the other sub-group size
-// entirely: ocloc rejects even an empty kernel that asks for a sub-group size it lacks. An XMX-emulation
-// build asks for hardware sub-groups of 16 (ggml_sycl_xmx::hw_sub_group_size) and keeps them all.
-template <int SG> static constexpr bool fg_listed() {
-#if defined(GGML_SYCL_XMX_AOT_SG) && !defined(GGML_SYCL_XMX_EMULATION)
-    return SG == GGML_SYCL_XMX_AOT_SG;
-#else
-    return true;
-#endif
+template <typename S> static constexpr bool fg_dense_esimd_supported() {
+    return fg_esimd_combo<S>() && S::SG == 16;
 }
 
 template <typename S, typename F> static void fg_call_combo(F && f) {
-    if constexpr (fg_listed<S::SG>()) {
+    if constexpr (GGML_SYCL_FG_BUILD_SG(S::SG)) {
         f(S{});
     }
 }
@@ -167,12 +159,6 @@ template <typename F> static void fg_visit_combo(int idx, F && f) {
         default: GGML_ABORT("bad XMX combination %d", idx);
     }
 }
-
-// AOT with -fsycl-targets=intel_gpu_*: compile each tile body only for targets with its sub-group
-// size, since IGC fails on the other ones. A JIT build keeps them all, but each combination lands in
-// its own device image (joint_matrix is an optional kernel feature) and only a combination the
-// device reports is launched, so the runtime never asks IGC for the others.
-// (FG_AOT_SG is defined in fused-gemm.hpp, which the ESIMD kernels share)
 
 static size_t grouped_gemm_packed_capacity(size_t size) {
     size_t capacity = 1;
@@ -830,7 +816,7 @@ static __dpct_inline__ void fg_stage_a(const block_q6_K * __restrict__ xrow, con
     fg_decode_q6_k<E>(blk->ql + 64 * h, blk->qh + 32 * h, blk->scales + 8 * h + 2 * r, (float) blk->d, r, a);
 }
 
-// The MoE-only formats below (fg_plain_ok) are one value lambda each: a[i] = (v(2 i), v(2 i + 1)) for k in
+// The MoE-only formats below are one value lambda each: a[i] = (v(2 i), v(2 i + 1)) for k in
 // [0, 32) of the k step.
 template <typename E, typename V> static __dpct_inline__ void fg_stage_values(V && v, typename E::pair * a) {
 #pragma unroll
@@ -943,19 +929,10 @@ template <int N> static __dpct_inline__ void fg_load_bytes(uint8_t * dst, const 
 // registers. The rule for what load_lite() takes is therefore the stream's width: at most 4 dwords
 // a block is cached, anything wider keeps streaming and decode_lite() re-reads it exactly as
 // stage() does. In practice that is the metadata of every format, plus the one-byte-per-k-step qh
-// of iq3_s. `lite` is false where one stored block is one k step: there is no re-read to remove.
-template <typename block_q_t> struct fg_reorder_a {
-    static constexpr bool supported = false;
-    static constexpr bool lite      = false;
-};
+// of iq3_s. A single-step block has no re-read to remove.
+template <typename block_q_t> struct fg_reorder_a;
 
 template <> struct fg_reorder_a<block_iq4_nl> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = false;  // one block is one k step
-
-    static_assert(QK4_NL / 2 + sizeof(ggml_half) == sizeof(block_iq4_nl),
-                  "the iq4_nl reorder layout must be a byte permutation of the canonical block");
-
     // One k step is one whole block here (FG_BK == QK4_NL). The streams are [qs][d], each
     // contiguous over the nblocks of the slice. Decode is the canonical overload verbatim.
     template <typename E>
@@ -1002,12 +979,6 @@ template <> struct fg_reorder_a<block_iq4_nl> {
 };
 
 template <> struct fg_reorder_a<block_q5_0> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = false;  // one block is one k step
-
-    static_assert(QK5_0 / 2 + sizeof(uint32_t) + sizeof(ggml_half) == sizeof(block_q5_0),
-                  "the q5_0 reorder layout must be a byte permutation of the canonical block");
-
     // streams [qs 16][qh 4][d 2], each contiguous over the nblocks of the slice
     struct regs {
         uint8_t  qs[QK5_0 / 2];
@@ -1037,12 +1008,6 @@ template <> struct fg_reorder_a<block_q5_0> {
 };
 
 template <> struct fg_reorder_a<block_iq2_s> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = true;
-
-    static_assert(QK_K / 4 + QK_K / 32 + QK_K / 32 + sizeof(ggml_half) == sizeof(block_iq2_s),
-                  "the iq2_s reorder layout must be a byte permutation of the canonical block");
-
     // streams [qs 64][qh 8][scales 8][d 2]; qs holds the grid bytes of the 8 sub-blocks, then their signs
     static constexpr int QH = QK_K / 4, SC = QK_K / 4 + QK_K / 32, D = QK_K / 4 + QK_K / 16;
 
@@ -1093,12 +1058,6 @@ template <> struct fg_reorder_a<block_iq2_s> {
 };
 
 template <> struct fg_reorder_a<block_iq3_s> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = true;
-
-    static_assert(QK_K / 4 + QK_K / 32 + QK_K / 8 + sizeof(ggml_half) + IQ3S_N_SCALE == sizeof(block_iq3_s),
-                  "the iq3_s reorder layout must be a byte permutation of the canonical block");
-
     // ib is the block index inside the slice, nblocks the slice block count. The streams are
     // [qs][qh][signs][{d, scales}], each contiguous over the nblocks.
     template <typename E>
@@ -1179,12 +1138,6 @@ template <> struct fg_reorder_a<block_iq3_s> {
 };
 
 template <> struct fg_reorder_a<block_iq3_xxs> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = true;
-
-    static_assert(3 * QK_K / 8 + sizeof(ggml_half) == sizeof(block_iq3_xxs),
-                  "the iq3_xxs reorder layout must cover the canonical block");
-
     struct regs_lite {
         float d;
     };
@@ -1234,12 +1187,6 @@ template <> struct fg_reorder_a<block_iq3_xxs> {
 };
 
 template <> struct fg_reorder_a<block_iq4_xs> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = true;
-
-    static_assert(QK_K / 2 + 2 * sizeof(ggml_half) + 4 == sizeof(block_iq4_xs),
-                  "the iq4_xs reorder layout must cover the canonical block");
-
     struct regs_lite {
         float d;
         uint16_t scales_h;
@@ -1294,12 +1241,6 @@ template <> struct fg_reorder_a<block_iq4_xs> {
 };
 
 template <> struct fg_reorder_a<block_q8_0> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = false;  // one block is one k step
-
-    static_assert(QK8_0 + sizeof(ggml_half) == sizeof(block_q8_0),
-                  "the q8_0 reorder layout must be a byte permutation of the canonical block");
-
     // Same producer as iq4_nl: reorder_qw_soa2_moe<block_q8_0, QK8_0>() (and reorder_qw_q8_0()
     // for the plain MUL_MAT case) writes [qs][d], each contiguous over the nblocks of the slice.
     // Only the qs stride differs: 32 signed bytes per block instead of 16 packed nibbles.
@@ -1339,12 +1280,6 @@ template <> struct fg_reorder_a<block_q8_0> {
 };
 
 template <> struct fg_reorder_a<block_mxfp4> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = false;  // one block is one k step
-
-    static_assert(QK_MXFP4 / 2 + 1 == sizeof(block_mxfp4),
-                  "the mxfp4 reorder layout must be a byte permutation of the canonical block");
-
     // reorder_qw_mxfp4_moe() writes each expert slice as [qs][e]: 16 nibble bytes per block, then
     // one E8M0 byte per block, each contiguous over the nblocks of the slice
     template <typename E>
@@ -1373,12 +1308,7 @@ template <> struct fg_reorder_a<block_mxfp4> {
 };
 
 template <> struct fg_reorder_a<block_q2_K> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = false;
     using regs = block_q2_K;
-
-    static_assert(QK_K / 4 + QK_K / 16 + sizeof(ggml_half2) == sizeof(block_q2_K),
-                  "the q2_K reorder layout must cover the canonical block");
 
     // [qs][scales][dm]
     template <typename E>
@@ -1407,12 +1337,7 @@ template <> struct fg_reorder_a<block_q2_K> {
 };
 
 template <> struct fg_reorder_a<block_q3_K> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = false;
     using regs = block_q3_K;
-
-    static_assert(QK_K / 4 + QK_K / 8 + 12 + sizeof(ggml_half) == sizeof(block_q3_K),
-                  "the q3_K reorder layout must cover the canonical block");
 
     // [qs][hmask][scales][d]
     template <typename E>
@@ -1444,12 +1369,6 @@ template <> struct fg_reorder_a<block_q3_K> {
 };
 
 template <> struct fg_reorder_a<block_q4_K> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = true;
-
-    static_assert(QK_K / 2 + K_SCALE_SIZE + sizeof(ggml_half2) == sizeof(block_q4_K),
-                  "the q4_K reorder layout must be a byte permutation of the canonical block");
-
     // Streams are [qs][scales][dm], each contiguous over the nblocks of the slice; see
     // reorder_qw_q4_k_moe() / reorder_qw_q4_k() and block_q_t<GGML_TYPE_Q4_K>::get_d_offset().
     template <typename E>
@@ -1513,12 +1432,6 @@ template <> struct fg_reorder_a<block_q4_K> {
 };
 
 template <> struct fg_reorder_a<block_q5_K> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = true;
-
-    static_assert(QK_K / 2 + QK_K / 8 + K_SCALE_SIZE + sizeof(ggml_half2) == sizeof(block_q5_K),
-                  "the q5_K reorder layout must be a byte permutation of the canonical block");
-
     // Streams are [qs][qh][scales][dm]; see reorder_qw_q5_k_moe() / reorder_qw_q5_k() and
     // block_q_t<GGML_TYPE_Q5_K>::get_block_offset()/get_d_offset().
     template <typename E>
@@ -1593,12 +1506,6 @@ template <> struct fg_reorder_a<block_q5_K> {
 };
 
 template <> struct fg_reorder_a<block_q6_K> {
-    static constexpr bool supported = true;
-    static constexpr bool lite      = true;
-
-    static_assert(QK_K / 2 + QK_K / 4 + QK_K / 16 + sizeof(ggml_half) == sizeof(block_q6_K),
-                  "the q6_K reorder layout must be a byte permutation of the canonical block");
-
     // Streams are [ql][qh][scales][d]; see reorder_qw_q6_k_moe() / reorder_qw_q6_k() and
     // block_q_t<GGML_TYPE_Q6_K>::get_block_offset()/get_d_offset(). The scales are stored
     // through a uint8_t pointer but are signed, so they are read back as int8_t.
@@ -1671,33 +1578,8 @@ template <> struct fg_reorder_a<block_q6_K> {
     }
 };
 
-// values per stored block, so a row of K values is K/qk blocks
-template <typename block_q_t> struct fg_block_traits;
-template <> struct fg_block_traits<block_iq4_nl> { static constexpr int qk = QK4_NL; };
-template <> struct fg_block_traits<block_iq3_s>  { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq4_xs>   { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq3_xxs>  { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq2_xxs>  { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq2_xs>   { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq2_s>    { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq1_s>    { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq1_m>    { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_q8_0>     { static constexpr int qk = QK8_0; };
-template <> struct fg_block_traits<block_q5_0>     { static constexpr int qk = QK5_0; };
-template <> struct fg_block_traits<block_q2_0>     { static constexpr int qk = QK2_0; };
-template <> struct fg_block_traits<block_q2_K>     { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_q3_K>     { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_q4_K>     { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_q5_K>     { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_q6_K>     { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_q4_0>     { static constexpr int qk = QK4_0; };
-template <> struct fg_block_traits<block_q4_1>     { static constexpr int qk = QK4_1; };
-template <> struct fg_block_traits<block_q5_1>     { static constexpr int qk = QK5_1; };
-template <> struct fg_block_traits<block_q1_0>     { static constexpr int qk = QK1_0; };
-template <> struct fg_block_traits<block_mxfp4>    { static constexpr int qk = QK_MXFP4; };
-template <> struct fg_block_traits<block_nvfp4>    { static constexpr int qk = QK_NVFP4; };
-template <> struct fg_block_traits<sycl::half>     { static constexpr int qk = 1; };
-template <> struct fg_block_traits<sycl::ext::oneapi::bfloat16> { static constexpr int qk = 1; };
+template <typename T, typename = void> constexpr bool fg_has_regs_lite = false;
+template <typename T> constexpr bool fg_has_regs_lite<T, std::void_t<typename fg_reorder_a<T>::regs_lite>> = true;
 
 // The A-stage arms that work on whole stored blocks (the SLM staged image, the register-held block)
 // need a block to cover at least one k step. f16 and bf16 store single values, so they keep the
@@ -1757,102 +1639,6 @@ template <typename block_q_t> struct fg_regs_policy<block_q_t, true> {
 // its address space change, so all 13 fg_stage_a() overloads and all fg_reorder_a<>
 // specializations stay exactly as they are.
 // ---------------------------------------------------------------------------------------------
-
-// Bytes per stored block of each stream of the reorder (SoA) layout, in the order the reorder
-// writes them: the prefix sums of this list are exactly the stream bases the fg_reorder_a<>
-// specializations above compute, so the two must be kept in step. The primary template describes
-// the canonical (AoS) block, which is one stream of the whole block.
-template <typename block_q_t> struct fg_soa_layout {
-    static constexpr int nstreams  = 1;
-    static constexpr int stream[1] = { (int) sizeof(block_q_t) };
-};
-
-template <> struct fg_soa_layout<block_iq4_nl> {
-    static constexpr int nstreams  = 2;
-    static constexpr int stream[2] = { QK4_NL / 2, (int) sizeof(ggml_half) };
-};
-
-template <> struct fg_soa_layout<block_iq3_s> {
-    static constexpr int nstreams  = 4;
-    static constexpr int stream[4] = { QK_K / 4, QK_K / 32, QK_K / 8, (int) sizeof(ggml_half) + IQ3S_N_SCALE };
-};
-
-template <> struct fg_soa_layout<block_iq3_xxs> {
-    static constexpr int nstreams  = 2;
-    static constexpr int stream[2] = { 3 * QK_K / 8, (int) sizeof(ggml_half) };
-};
-
-template <> struct fg_soa_layout<block_iq4_xs> {
-    static constexpr int nstreams  = 4;
-    static constexpr int stream[4] = { QK_K / 2, (int) sizeof(ggml_half), (int) sizeof(uint16_t), 4 };
-};
-
-template <> struct fg_soa_layout<block_q8_0> {
-    static constexpr int nstreams  = 2;
-    static constexpr int stream[2] = { QK8_0, (int) sizeof(ggml_half) };
-};
-
-template <> struct fg_soa_layout<block_q5_0> {
-    static constexpr int nstreams  = 3;
-    static constexpr int stream[3] = { QK5_0 / 2, (int) sizeof(uint32_t), (int) sizeof(ggml_half) };
-};
-
-template <> struct fg_soa_layout<block_mxfp4> {
-    static constexpr int nstreams  = 2;
-    static constexpr int stream[2] = { QK_MXFP4 / 2, 1 };
-};
-
-template <> struct fg_soa_layout<block_iq2_s> {
-    static constexpr int nstreams  = 4;
-    static constexpr int stream[4] = { QK_K / 4, QK_K / 32, QK_K / 32, (int) sizeof(ggml_half) };
-};
-
-template <> struct fg_soa_layout<block_q2_K> {
-    static constexpr int nstreams  = 3;
-    static constexpr int stream[3] = { QK_K / 4, QK_K / 16, (int) sizeof(ggml_half2) };
-};
-
-template <> struct fg_soa_layout<block_q3_K> {
-    static constexpr int nstreams  = 4;
-    static constexpr int stream[4] = { QK_K / 4, QK_K / 8, 12, (int) sizeof(ggml_half) };
-};
-
-template <> struct fg_soa_layout<block_q4_K> {
-    static constexpr int nstreams  = 3;
-    static constexpr int stream[3] = { QK_K / 2, K_SCALE_SIZE, (int) sizeof(ggml_half2) };
-};
-
-template <> struct fg_soa_layout<block_q5_K> {
-    static constexpr int nstreams  = 4;
-    static constexpr int stream[4] = { QK_K / 2, QK_K / 8, K_SCALE_SIZE, (int) sizeof(ggml_half2) };
-};
-
-template <> struct fg_soa_layout<block_q6_K> {
-    static constexpr int nstreams  = 4;
-    static constexpr int stream[4] = { QK_K / 2, QK_K / 4, QK_K / 16, (int) sizeof(ggml_half) };
-};
-
-// The SoA layout is a byte permutation of the block, so the streams must account for every byte
-// of it -- that is also what makes one staged row cost sizeof(block_q_t) in either layout.
-template <typename block_q_t> static constexpr int fg_soa_total() {
-    int total = 0;
-    for (int f = 0; f < fg_soa_layout<block_q_t>::nstreams; ++f) {
-        total += fg_soa_layout<block_q_t>::stream[f];
-    }
-    return total;
-}
-
-static_assert(fg_soa_total<block_iq4_nl>() == (int) sizeof(block_iq4_nl), "iq4_nl SoA streams must cover the block");
-static_assert(fg_soa_total<block_iq3_s>()  == (int) sizeof(block_iq3_s),  "iq3_s SoA streams must cover the block");
-static_assert(fg_soa_total<block_iq3_xxs>() == (int) sizeof(block_iq3_xxs), "iq3_xxs SoA streams must cover the block");
-static_assert(fg_soa_total<block_iq4_xs>()  == (int) sizeof(block_iq4_xs),  "iq4_xs SoA streams must cover the block");
-static_assert(fg_soa_total<block_q8_0>()   == (int) sizeof(block_q8_0),   "q8_0 SoA streams must cover the block");
-static_assert(fg_soa_total<block_q5_0>()   == (int) sizeof(block_q5_0),   "q5_0 SoA streams must cover the block");
-static_assert(fg_soa_total<block_mxfp4>()  == (int) sizeof(block_mxfp4),  "mxfp4 SoA streams must cover the block");
-static_assert(fg_soa_total<block_iq2_s>()  == (int) sizeof(block_iq2_s),  "iq2_s SoA streams must cover the block");
-static_assert(fg_soa_total<block_q4_K>()   == (int) sizeof(block_q4_K),   "q4_K SoA streams must cover the block");
-static_assert(fg_soa_total<block_q5_K>()   == (int) sizeof(block_q5_K),   "q5_K SoA streams must cover the block");
-static_assert(fg_soa_total<block_q6_K>()   == (int) sizeof(block_q6_K),   "q6_K SoA streams must cover the block");
 
 // SLM one sub-group's staged image takes, padded to a dword so the next sub-group's image starts
 // dword aligned as well.
@@ -2072,7 +1858,7 @@ static void fused_dequant_gemm_tile(
     sycl::local_accessor<typename S::tsa, 1> tile_a,
     sycl::local_accessor<float, 1> tile_c,
     const sycl::nd_item<2> & item) {
-    static_assert(!reordered || fg_reorder_a<block_q_t>::supported,
+    static_assert(!reordered || fg_block_traits<block_q_t>::reorder,
                   "no reorder A stage for this weight format; the canonical decode would read garbage");
     static_assert(SG_ROWS % S::SG == 0 && SG_ROWS % S::SG_ROWS == 0,
                   "rows must split over the lanes, and over the S::SG_ROWS the K-split buffer holds");
@@ -2088,7 +1874,7 @@ static void fused_dequant_gemm_tile(
                   "the register A stage is built on the reorder (SoA) load/decode split only");
     static_assert(!(REGS_LITE && (STAGE_A || PIPELINE_A || REGS_A)),
                   "the partial register A stage walks stored blocks itself; it is offered on its own");
-    static_assert(!REGS_LITE || (reordered && fg_reorder_a<block_q_t>::lite),
+    static_assert(!REGS_LITE || (reordered && fg_has_regs_lite<block_q_t>),
                   "the partial register A stage needs the reorder (SoA) load_lite/decode_lite split");
     static_assert(!(BLK_A && (REGS_A || REGS_LITE)),
                   "the register A stages already hold a block; the tiled A image is not offered with them");
@@ -2654,55 +2440,30 @@ static bool grouped_gemm_pack_b_wide_ok(const char * base, size_t nb1, size_t nb
     return K % FG_PACK_K == 0 && ((uintptr_t) base | nb1 | nb2) % (8 * sizeof(float)) == 0;
 }
 
-template <typename T, bool R> struct fg_tag {
-    using type                      = T;
-    static constexpr bool reordered = R;
-};
+#define FG_VISIT(name, block, ...) case GGML_TYPE_##name: return fg_visit_layout<block>(reordered, f);
 
-// calls f(fg_tag<block_q_t, reordered>{}) for the weight format and layout; false if it has no A stage
-template <typename T, typename F> static bool fg_visit_layout(bool reordered, F && f) {
-    if (!reordered) {
-        f(fg_tag<T, false>{});
-        return true;
-    }
-    if constexpr (fg_reorder_a<T>::supported) {
-        f(fg_tag<T, true>{});
-        return true;
-    }
-    return false;
-}
-
-// One place that maps a weight type to its block struct, so a new format is added once instead
-// of once per launch site.
 template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, F && f) {
     switch (type) {
-        case GGML_TYPE_IQ4_NL:  return fg_visit_layout<block_iq4_nl>(reordered, f);
-        case GGML_TYPE_IQ3_S:   return fg_visit_layout<block_iq3_s>(reordered, f);
-        case GGML_TYPE_IQ4_XS:  return fg_visit_layout<block_iq4_xs>(reordered, f);
-        case GGML_TYPE_IQ3_XXS: return fg_visit_layout<block_iq3_xxs>(reordered, f);
-        case GGML_TYPE_IQ2_XXS: return fg_visit_layout<block_iq2_xxs>(reordered, f);
-        case GGML_TYPE_IQ2_XS:  return fg_visit_layout<block_iq2_xs>(reordered, f);
-        case GGML_TYPE_IQ2_S:   return fg_visit_layout<block_iq2_s>(reordered, f);
-        case GGML_TYPE_IQ1_S:   return fg_visit_layout<block_iq1_s>(reordered, f);
-        case GGML_TYPE_IQ1_M:   return fg_visit_layout<block_iq1_m>(reordered, f);
-        case GGML_TYPE_Q8_0:    return fg_visit_layout<block_q8_0>(reordered, f);
-        case GGML_TYPE_Q5_0:    return fg_visit_layout<block_q5_0>(reordered, f);
-        case GGML_TYPE_Q2_0:    return fg_visit_layout<block_q2_0>(reordered, f);
-        case GGML_TYPE_Q2_K:    return fg_visit_layout<block_q2_K>(reordered, f);
-        case GGML_TYPE_Q3_K:    return fg_visit_layout<block_q3_K>(reordered, f);
-        case GGML_TYPE_Q4_K:    return fg_visit_layout<block_q4_K>(reordered, f);
-        case GGML_TYPE_Q5_K:    return fg_visit_layout<block_q5_K>(reordered, f);
-        case GGML_TYPE_Q6_K:    return fg_visit_layout<block_q6_K>(reordered, f);
-        case GGML_TYPE_Q4_0:    return fg_visit_layout<block_q4_0>(reordered, f);
-        case GGML_TYPE_Q4_1:    return fg_visit_layout<block_q4_1>(reordered, f);
-        case GGML_TYPE_Q5_1:    return fg_visit_layout<block_q5_1>(reordered, f);
-        case GGML_TYPE_Q1_0:    return fg_visit_layout<block_q1_0>(reordered, f);
-        case GGML_TYPE_MXFP4:   return fg_visit_layout<block_mxfp4>(reordered, f);
-        case GGML_TYPE_NVFP4:   return fg_visit_layout<block_nvfp4>(reordered, f);
-        case GGML_TYPE_F16:     return fg_visit_layout<sycl::half>(reordered, f);
-        case GGML_TYPE_BF16:    return fg_visit_layout<sycl::ext::oneapi::bfloat16>(reordered, f);
-        default:                return false;
+        GGML_SYCL_FG_TYPES(FG_VISIT)
+        default: return false;
     }
+}
+
+template <typename F> static bool fg_visit_gate_up_type(ggml_type type, bool reordered, F && f) {
+    switch (type) {
+        GGML_SYCL_FG_GATE_UP_TYPES(FG_VISIT)
+        default: return false;
+    }
+}
+
+#undef FG_VISIT
+
+static bool fg_esimd_covers(ggml_type type, bool reordered) {
+    bool covered = false;
+    fg_visit_type(type, reordered, [&](auto tag) {
+        covered = ggml_sycl_grouped_gemm_esimd_has<typename decltype(tag)::type>;
+    });
+    return covered;
 }
 
 // The ESIMD grouped GEMM loads A straight into its dpas operands, so the joint_matrix tile shape
@@ -2717,12 +2478,7 @@ static int fg_esimd_remap(dpct::queue_ptr stream, int combo, std::initializer_li
         return combo;
     }
     for (const auto & [type, reordered] : weights) {
-        bool covered = false;
-        fg_visit_type(type, reordered, [&](auto tag) {
-            using T = decltype(tag);
-            covered = ggml_sycl_grouped_gemm_esimd_has<typename T::type>;
-        });
-        if (!covered) {
+        if (!fg_esimd_covers(type, reordered)) {
             return combo;
         }
     }
@@ -2760,10 +2516,7 @@ static int fg_mtile_rows() {
     return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_MTILE32) ? FG_WIDE_ROWS : fg_tuned_combo::SG_ROWS;
 }
 
-// 256 GRF for the 32-row M tile only. That tile holds 8 accumulator tiles instead of 4, which is
-// where a spill would come from; the narrow one keeps the default and its thread count. The 64-row
-// tile does not consult this: 16 accumulator tiles are already ~128 registers before sub_a and
-// sub_b, so it is always built with 256 GRF and this flag could only ask it for a certain spill.
+// The 16-row tile uses this bit only for register staging. The 64-row tile always uses 256 GRF.
 static bool fg_grf256() {
     return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_GRF256) != 0;
 }
@@ -2844,7 +2597,7 @@ static bool fg_split_c() {
 // combination reads them; any other combination runs the plain tile.
 struct fg_arms {
     int  mrows;        // fg_tuned_combo::SG_ROWS, FG_WIDE_ROWS or FG_HUGE_ROWS
-    bool grf256;       // 32-row tile only; the 64-row one is always 256 GRF
+    bool grf256;
     bool slm_a;        // stage the quantized A bytes through SLM; never on the 64-row tile
     bool pipeline_a;   // second tile_a image; never with slm_a, never on the 64-row tile
     bool regs_a;       // hold a stored block in registers; SoA only, never on the 64-row tile
@@ -2952,27 +2705,23 @@ template <typename S> struct grouped_gemm_launcher {
         launch<block_q_t, reordered, FG_HUGE_ROWS, true, false, false, false, false, BLK_A, false>();
     }
 
-    // the A-stage bits are mutually exclusive, so one tile width is eight kernels, not thirty-two;
-    // iq3_s doubles that, because the staged lookup table is offered next to each of them
+    // Keep both GRF sizes: forcing 256 prevented spills but reduced occupancy and ran 10.5% slower.
+    template <typename block_q_t, int SG_ROWS, bool GRF256> void launch_regs() const {
+        if (arms.regs_a) {
+            launch<block_q_t, true, SG_ROWS, GRF256, false, false, true, false, false, false>();
+        } else if constexpr (fg_has_regs_lite<block_q_t>) {
+            launch<block_q_t, true, SG_ROWS, GRF256, false, false, false, true, false, false>();
+        } else {
+            // A format without a partial register stage keeps the plain tile and the selected GRF size.
+            launch<block_q_t, true, SG_ROWS, GRF256, false, false, false, false, false, false>();
+        }
+    }
+
     template <typename block_q_t, bool reordered, int SG_ROWS, bool GRF256> void launch_a() const {
         if constexpr (reordered) {
-            // A stored block held across its k steps was expected not to fit in 128 registers
-            // next to the accumulators, so this used to force 256. Measured: it does not spill at
-            // 256 (spill counter 0) but the forced 256 halves threads per vector engine, and that
-            // cost more than the variant saved (-71% L3 traffic, -5.5% ALU1 instructions, still
-            // 10.5% slower). So the register count is now bit 128's choice like everywhere else,
-            // and whether it actually spills at 128 is a measurement, not an assumption.
-            if (arms.regs_a) {
-                launch<block_q_t, reordered, SG_ROWS, GRF256, false, false, true, false, false, false>();
+            if (arms.regs_a || arms.regs_lite_a) {
+                launch_regs<block_q_t, SG_ROWS, GRF256>();
                 return;
-            }
-            // A format whose stored block is one k step has no re-read to remove, so it keeps the
-            // plain kernel and the bit is a no-op for it.
-            if constexpr (fg_reorder_a<block_q_t>::lite) {
-                if (arms.regs_lite_a) {
-                    launch<block_q_t, reordered, SG_ROWS, GRF256, false, false, false, true, false, false>();
-                    return;
-                }
             }
         }
         if (arms.blk_a) {
@@ -3003,13 +2752,13 @@ template <typename S> struct grouped_gemm_launcher {
                 launch_huge<block_q_t, reordered, false>();
             }
         } else if (arms.mrows == S::SG_ROWS) {
-            // bit 128 reaches the narrow tile only through the two regs arms; without either the
-            // narrow kernel has no use for 256 registers and keeps the default build.
-            if ((arms.regs_a || arms.regs_lite_a) && arms.grf256) {
-                launch_a<block_q_t, reordered, S::SG_ROWS, true>();
-            } else {
-                launch_a<block_q_t, reordered, S::SG_ROWS, false>();
+            if constexpr (reordered) {
+                if (arms.grf256 && (arms.regs_a || arms.regs_lite_a)) {
+                    launch_regs<block_q_t, S::SG_ROWS, true>();
+                    return;
+                }
             }
+            launch_a<block_q_t, reordered, S::SG_ROWS, false>();
         } else if (arms.grf256) {
             launch_a<block_q_t, reordered, FG_WIDE_ROWS, true>();
         } else {
@@ -3017,15 +2766,6 @@ template <typename S> struct grouped_gemm_launcher {
         }
     }
 };
-
-// The formats the grouped MoE GEMM gained with the other XMX gather types (q4_0, q4_1, q5_1, q1_0, mxfp4,
-// nvfp4, f16, bf16) take only the grouped path, as upstream: the plain kernel decodes A again for every
-// BN columns of a dense batch, which for them is not measured against the library GEMM.
-template <typename T> static constexpr bool fg_plain_ok() {
-    return !std::is_same_v<T, block_q4_0> && !std::is_same_v<T, block_q4_1> && !std::is_same_v<T, block_q5_1> &&
-           !std::is_same_v<T, block_q1_0> && !std::is_same_v<T, block_mxfp4> && !std::is_same_v<T, block_nvfp4> &&
-           !std::is_same_v<T, sycl::half> && !std::is_same_v<T, sycl::ext::oneapi::bfloat16>;
-}
 
 template <typename S>
 static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
@@ -3050,13 +2790,13 @@ static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * sr
     fg_visit_type(src0_type, reordered, [&](auto tag) {
         using T = decltype(tag);
         if (esimd) {
-            if constexpr (fg_esimd_combo<S>() && S::SG == 16 && ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
+            if constexpr (fg_dense_esimd_supported<S>() && ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
                 launched = ggml_sycl_dense_gemm_esimd<typename T::type, typename S::tsb>(
                     (const char *) src0, packed, dst, (int) M, (int) N, Npad, (int) K, reordered, stream);
             }
             return;
         }
-        if constexpr (fg_plain_ok<typename T::type>()) {
+        if constexpr (T::plain) {
             fused_dequant_gemm_launch<S, typename T::type, T::reordered>(src0, packed, dst, (int) M, (int) N, Npad,
                                                                          (int) K, (int) ldd, groups_n, groups_m, stream);
             launched = true;
@@ -3075,12 +2815,7 @@ bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, 
         ((N + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN) * GGML_SYCL_FG_BN > INT32_MAX / K) {
         return false;
     }
-    bool covered = false;
-    fg_visit_type(src0_type, reordered, [&](auto tag) {
-        using T = decltype(tag);
-        covered = ggml_sycl_grouped_gemm_esimd_has<typename T::type>;
-    });
-    if (!covered) {
+    if (!fg_esimd_covers(src0_type, reordered)) {
         return false;
     }
     const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), { {src0_type, reordered} });
@@ -3089,7 +2824,7 @@ bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, 
     }
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
-        if constexpr (fg_esimd_combo<decltype(s)>()) {
+        if constexpr (fg_dense_esimd_supported<decltype(s)>()) {
             launched = fg_fused_run<decltype(s)>(src0_type, src0, src1, GGML_TYPE_F32, dst, M, N, K, M,
                                                  reordered, pool, stream, true);
         }
@@ -3100,15 +2835,10 @@ bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, 
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    if (src0_type == GGML_TYPE_Q2_K || src0_type == GGML_TYPE_Q3_K) {
-        return false;
-    }
     // every BN columns dequantize A again, so wide N is left to the library GEMM. q8_0 and the
     // k-quants take this path too: Qwen3-30B-A3B Q4_K_M on B60 measured pp16 +5%, pp32 +5.5%, pp64 flat
-    bool plain = false;
-    if (!ggml_sycl_xmx_gather_type_enabled(src0_type) ||
-        !fg_visit_type(src0_type, reordered, [&](auto tag) { plain = fg_plain_ok<typename decltype(tag)::type>(); }) ||
-        !plain) {
+    const auto format = fg_get_format(src0_type);
+    if (!ggml_sycl_xmx_gather_type_enabled(src0_type) || !format.plain || (reordered && !format.reorder)) {
         return false;
     }
     if (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) {
@@ -3621,7 +3351,7 @@ template <typename S, typename T, bool REORDERED, bool GRF256, bool REUSE_C = fa
 static void fg_gate_up_pack_launch(const ggml_tensor * wu, const ggml_tensor * wg, const ggml_sycl_gg_tile * tiles,
                                     const typename S::tsb * input, typename S::tsb * output,
                                     int F, int K, int Npad, int count, dpct::queue_ptr stream) {
-    if constexpr (fg_listed<S::SG>()) {
+    if constexpr (GGML_SYCL_FG_BUILD_SG(S::SG)) {
         stream->submit([&](sycl::handler & cgh) {
             sycl::local_accessor<typename S::tsa, 1> a(2 * fg_a_image<S::SG_ROWS>(), cgh);
             sycl::local_accessor<float, 1> c((REUSE_C ? 1 : 2) * fg_tile_c_floats<S, true>() + fg_grid_traits<T>::dwords, cgh);
@@ -3640,15 +3370,11 @@ static bool fg_gate_up_pack(const ggml_tensor * wu, const ggml_tensor * wg, bool
     static const bool reuse_c = ggml_sycl_get_env("GGML_SYCL_MMID_GATE_UP_REDUCE_REUSE", 1) != 0;
     auto launch = [&](auto tag) {
         using T = decltype(tag);
-        if constexpr (std::is_same_v<typename T::type, block_iq3_s> || std::is_same_v<typename T::type, block_q8_0> ||
-                      std::is_same_v<typename T::type, block_q4_K> || std::is_same_v<typename T::type, block_iq2_s>) {
-            // the register-operand ESIMD kernel, either weight layout: no SLM A image (GGML_SYCL_MMID_ESIMD)
-            if (ggml_sycl_grouped_gemm_esimd_enabled() &&
-                ggml_sycl_gate_up_esimd<typename T::type>((const char *) (wg ? wg : wu)->data, (const char *) wu->data,
-                                                          wu->nb[2], tiles, input, output, F, K, Npad, wg == nullptr,
-                                                          T::reordered, count, stream)) {
-                return;
-            }
+        if (ggml_sycl_grouped_gemm_esimd_enabled() &&
+            ggml_sycl_gate_up_esimd<typename T::type>((const char *) (wg ? wg : wu)->data, (const char *) wu->data,
+                                                      wu->nb[2], tiles, input, output, F, K, Npad, wg == nullptr,
+                                                      T::reordered, count, stream)) {
+            return;
         }
         if (grf256 && reuse_c) {
             fg_gate_up_pack_launch<S, typename T::type, T::reordered, true, true>(wu, wg, tiles, input, output, F, K, Npad, count, stream);
@@ -3658,13 +3384,7 @@ static bool fg_gate_up_pack(const ggml_tensor * wu, const ggml_tensor * wg, bool
             fg_gate_up_pack_launch<S, typename T::type, T::reordered, false>(wu, wg, tiles, input, output, F, K, Npad, count, stream);
         }
     };
-    switch (wu->type) {
-        case GGML_TYPE_IQ3_S: return fg_visit_layout<block_iq3_s>(reordered, launch);
-        case GGML_TYPE_Q8_0:  return fg_visit_layout<block_q8_0>(reordered, launch);
-        case GGML_TYPE_Q4_K:  return fg_visit_layout<block_q4_K>(reordered, launch);
-        case GGML_TYPE_IQ2_S: return fg_visit_layout<block_iq2_s>(reordered, launch);
-        default:             return false;
-    }
+    return fg_visit_gate_up_type(wu->type, reordered, launch);
 }
 
 template <typename S>
@@ -3715,8 +3435,7 @@ static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor 
     const int dm = fg_is_tuned<S>() ? da.mrows : S::SG_ROWS;
     static const int gate_up_mode = ggml_sycl_get_env("GGML_SYCL_MMID_GATE_UP_PACK", 2);
     const bool paired = fg_is_tuned<S>() && (gate_up_mode == 1 || gate_up_mode == 2) &&
-        (wu->type == GGML_TYPE_IQ3_S || wu->type == GGML_TYPE_Q8_0 || wu->type == GGML_TYPE_Q4_K ||
-         wu->type == GGML_TYPE_IQ2_S) &&
+        fg_visit_gate_up_type(wu->type, up_reordered, [](auto) {}) &&
         (!gate || (wg->type == wu->type && gr == up_reordered));
     static std::atomic<int> trace_left{ getenv("GGML_SYCL_MMID_MOE_TRACE") ? 6 : 0 };
     if (paired && trace_left.fetch_sub(1) > 0) {

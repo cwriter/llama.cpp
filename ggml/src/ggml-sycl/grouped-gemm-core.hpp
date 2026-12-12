@@ -33,16 +33,6 @@ template <typename HW_, int MR_> struct gg_arch {
 using gg_xe2   = gg_arch<ggml_sycl_xmx::xe2, GG_MR>;
 using gg_xehpg = gg_arch<ggml_sycl_xmx::xehpg, 16>;
 
-// An AOT build compiles each kernel only for the targets of its dpas width (FG_AOT_SG, fused-gemm.hpp),
-// unless XMX is emulated (xmx-compat.hpp), where any width runs anywhere
-template <typename A> static constexpr bool gg_built() {
-#if defined(FG_AOT_SG)
-    return A::NW == FG_AOT_SG || ggml_sycl_xmx::emulated;
-#else
-    return true;
-#endif
-}
-
 namespace gg_esimd {
 using namespace sycl::ext::intel::esimd;
 namespace xmx = ggml_sycl_xmx::esimd;
