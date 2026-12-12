@@ -83,6 +83,9 @@ template <> struct fg_elem<mx::precision::tf32> {
     static pair make(float x, float y) { return pair(cvt(x), cvt(y)); }
 };
 
+// K rows of B packed in one 32-bit word.
+template <typename T> static constexpr int fg_vnni = 4 / sizeof(T);
+
 // One joint_matrix combination (A type, B type, TM x TN x TK, sub-group size; C and D are f32) and
 // the tiling built on it. A sub-group owns SG_ROWS rows of A (at least 16) and BN (at least 32)
 // columns of B. A and B may differ: the device lists the pairs it supports.
@@ -97,7 +100,7 @@ template <typename TA, typename TB, int TM_, int TN_, int TK_, int SG_> struct f
     static constexpr int TN = TN_;
     static constexpr int TK = TK_;
     static constexpr int SG = SG_;
-    static constexpr int VNNI    = 4 / sizeof(tsb);  // K rows of B packed in one 32-bit word
+    static constexpr int VNNI    = fg_vnni<tsb>;
     static constexpr int SG_ROWS = TM > 16 ? TM : 16;
     static constexpr int BN      = TN > 32 ? TN : 32;
     static constexpr int NT      = BN / TN;
@@ -292,7 +295,7 @@ static bool fg_mode_meets(int mode, int32_t src1_prec) {
 
 // whether XMX operands of type mode hold every value of a src0 of type src0_type: f16 lacks the range
 // of BF16 weights, which would overflow to inf above 65504.
-static bool fg_mode_holds_src0(int mode, ggml_type src0_type) {
+static constexpr bool fg_mode_holds_src0(int mode, ggml_type src0_type) {
     return !(src0_type == GGML_TYPE_BF16 && mode == GGML_SYCL_DYNAMIC_PRECISION_F16);
 }
 
@@ -355,7 +358,7 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type 
 template <typename E, typename T_src>
 static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N, int Npad, int K,
                               dpct::queue_ptr stream) {
-    constexpr int V   = 4 / sizeof(typename E::store);
+    constexpr int V   = fg_vnni<typename E::store>;
     const int     kqs = K / V;
     stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
         const int idx = id[0];
@@ -2330,13 +2333,12 @@ static constexpr int FG_PACK_K = 16;
 // per 64 B instead of once per 8 B. The wide one needs every row 32 B aligned. Same packed values.
 // Slotted layout: the columns of an empty tile are not written by the wide pack. The GEMM returns
 // before it reads them, and only the device schedule has empty tiles (its launch bound).
-template <typename S, bool SWIGLU = false>
-static void grouped_gemm_pack_b(const ggml_sycl_gg_rows & y, typename S::tsb * packed, const ggml_sycl_gg_tile * tiles,
-                                int Npad, int K, int total_rows, bool tight, bool wide, dpct::queue_ptr stream) {
-    using E                  = typename S::EB;
-    using tsb                = typename S::tsb;
-    constexpr int            V    = S::VNNI;
-    constexpr int            BN   = S::BN;
+template <typename E, int BN, bool SWIGLU = false>
+static void grouped_gemm_pack_b(const ggml_sycl_gg_rows & y, typename E::store * packed, const ggml_sycl_gg_tile * tiles,
+                                int Npad, int K, int total_rows, bool tight, dpct::queue_ptr stream) {
+    using tsb = typename E::store;
+
+    constexpr int            V    = fg_vnni<tsb>;
     const char *             base = y.base;
     const mmid_row_mapping * map  = y.map;
     const int64_t            ne1  = y.ne1;
@@ -2359,6 +2361,9 @@ static void grouped_gemm_pack_b(const ggml_sycl_gg_rows & y, typename S::tsb * p
         }
         return (const float *) (base + (size_t) row * nb1);
     };
+    // Each row must start on a 32-byte boundary for the two vector loads.
+    const bool wide = !(g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_PACKB_NARROW) &&
+                      K % FG_PACK_K == 0 && ((uintptr_t) base | nb1 | nb2) % (8 * sizeof(float)) == 0;
     if (wide) {
         const int kgroups = K / FG_PACK_K;
         const int wg_k    = kgroups % 4 == 0 ? 4 : (kgroups % 2 == 0 ? 2 : 1);
@@ -2432,14 +2437,6 @@ static void grouped_gemm_pack_b(const ggml_sycl_gg_rows & y, typename S::tsb * p
     });
 }
 
-// The wide pack reads a row as two 32 B vectors, so every row must start 32 B aligned.
-static bool grouped_gemm_pack_b_wide_ok(const char * base, size_t nb1, size_t nb2, int K) {
-    if (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_PACKB_NARROW) {
-        return false;
-    }
-    return K % FG_PACK_K == 0 && ((uintptr_t) base | nb1 | nb2) % (8 * sizeof(float)) == 0;
-}
-
 #define FG_VISIT(name, block, ...) case GGML_TYPE_##name: return fg_visit_layout<block>(reordered, f);
 
 template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, F && f) {
@@ -2508,91 +2505,6 @@ static int fg_esimd_remap(dpct::queue_ptr stream, int combo, std::initializer_li
 static constexpr int FG_WIDE_ROWS = 2 * fg_tuned_combo::SG_ROWS;
 static constexpr int FG_HUGE_ROWS = 2 * FG_WIDE_ROWS;
 
-static int fg_mtile_rows() {
-    // 64 wins over 32 when both bits are set: it is the strictly wider tile.
-    if (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_MTILE64) {
-        return FG_HUGE_ROWS;
-    }
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_MTILE32) ? FG_WIDE_ROWS : fg_tuned_combo::SG_ROWS;
-}
-
-// The 16-row tile uses this bit only for register staging. The 64-row tile always uses 256 GRF.
-static bool fg_grf256() {
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_GRF256) != 0;
-}
-
-// Stage the raw quantized A bytes of a stored block through SLM. Not offered on the 64-row tile:
-// that tile already asks for 24 KiB, and one staged iq3_s superblock per row per sub-group would
-// add 27.5 KiB on top, which is a worse trade than the gather it removes. The plain (non-grouped)
-// fused GEMM never takes it either -- it has at most two column groups, so it is not the kernel
-// the A gather dominates.
-static bool fg_slm_a(const int mrows) {
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_SLM_A) != 0 && mrows != FG_HUGE_ROWS;
-}
-
-// Software pipeline the A stage: stage k step n+1 into the second image of tile_a while the MADs
-// of step n read the first. It doubles tile_a, so it is not offered on the 64-row tile, which asks
-// for 24 KiB already. Never combined with the SLM staging above: that one costs a barrier per
-// stored block, which is what this change is removing.
-static bool fg_pipeline_a(const int mrows, const bool slm_a, const bool regs_a, const bool regs_lite_a) {
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_PIPELINE_A) != 0 && !slm_a && !regs_a && !regs_lite_a &&
-           mrows != FG_HUGE_ROWS;
-}
-
-// Hold one stored weight block in registers over all of its k steps, instead of re-reading its
-// fields at every k step. This is the same temporal reuse bit 512 buys through SLM, without the
-// round trip and without its barrier per block, so the two are never combined. Not offered on the
-// 64-row tile: a lane owns four rows there, so four blocks would be live at once. The reorder
-// (SoA) layout only -- the canonical A stages have no load/decode split -- which the launcher
-// below decides at compile time.
-static bool fg_regs_a(const int mrows, const bool slm_a, const bool reordered) {
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_REGS_A) != 0 && reordered && !slm_a &&
-           mrows != FG_HUGE_ROWS;
-}
-
-// Hold only the cheap, high-reuse streams of a stored block in registers and keep re-reading the
-// wide ones per k step. Every stream is re-read once per k step whatever its width, so the few
-// bytes of metadata (and the iq3_s qh) remove half of a block's global reads for about 4 registers
-// a row, where the whole block costs 28 and does not fit in 128 next to the accumulators. Same
-// exclusions as bit 2048: SoA only, never with bit 512, and not on the 64-row tile. Bit 2048 wins
-// when both are set, because it is the strictly wider variant of the same idea.
-static bool fg_regs_lite_a(const int mrows, const bool slm_a, const bool regs_a, const bool reordered) {
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_REGS_LITE_A) != 0 && reordered && !slm_a && !regs_a &&
-           mrows != FG_HUGE_ROWS;
-}
-
-// Lay the staged A image out as whole 8x16 matrix tiles instead of row major. The matrix load of
-// an A tile reads TK of every FG_BK halves today, which is not one run, so it costs one scalar
-// message a row: 32 of the k loop's messages, more than half of them. A tiled image makes each of
-// those loads one 256-byte message. Same SLM, same barriers, same decode; only the addresses the
-// decode writes and the matrix load reads change. Offered on every tile width, but not with the
-// two register A stages: those hold a stored block themselves and already spill at 128 registers,
-// and this adds a row of decoded halves on top.
-static bool fg_blk_a(const bool regs_a, const bool regs_lite_a) {
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_BLK_A) != 0 && !regs_a && !regs_lite_a;
-}
-
-// Hold the format's lookup table in SLM. Only iq3_s reads one in this kernel, and only its 8
-// entries per k step per lane are a gather wide enough to pay for 2 KiB of SLM; the launcher below
-// drops the request for every other format at compile time. Not offered with the two register A
-// stages, whose decode path still reads the global table.
-static bool fg_grid_slm(const bool regs_a, const bool regs_lite_a) {
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_GRID_SLM) != 0 && !regs_a && !regs_lite_a;
-}
-
-// Reduce the K-split partials one accumulator tile (TM = 8 rows) at a time instead of
-// the 16 rows of S::SG_ROWS, which halves tile_c: 8 KiB to 4, and a 16-row work-group from 12 KiB to 8. With
-// SLM the binding constraint on residency that is 10 resident work-groups to 16, 40 of an
-// Xe-core's 64 thread slots to all 64. The cost is that the epilogue runs twice the passes, so two
-// more group barriers per work-group, and that a dst store run is 8 rows (32 B) instead of 16
-// (64 B). No exclusions: the pass loop is orthogonal to every A-stage arm, it is the loop the wide
-// M tiles already run, and the summation order per output element is unchanged.
-static bool fg_split_c() {
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_SPLIT_C) != 0;
-}
-
-
-
 // The GGML_SYCL_MMID_SCHED tile and A-stage variants of one grouped launch. Only the tuned
 // combination reads them; any other combination runs the plain tile.
 struct fg_arms {
@@ -2607,21 +2519,33 @@ struct fg_arms {
     bool split_c;      // half-height tile_c, reduced in twice the passes; no exclusions
     bool diag_no_a;    // DIAGNOSTIC: skip the A decode. Wrong output by construction.
     bool diag_no_mad;  // DIAGNOSTIC: skip the XMX MADs. Wrong output by construction.
+
+    bool uses_regs() const { return regs_a || regs_lite_a; }
 };
 
-static fg_arms fg_pick_arms(const bool reordered) {
+static fg_arms fg_pick_arms(bool reordered) {
+    const int flags = g_ggml_sycl_mmid_sched;
     fg_arms r{};
-    r.mrows       = fg_mtile_rows();
-    r.grf256      = fg_grf256();
-    r.slm_a       = fg_slm_a(r.mrows);
-    r.regs_a      = fg_regs_a(r.mrows, r.slm_a, reordered);
-    r.regs_lite_a = fg_regs_lite_a(r.mrows, r.slm_a, r.regs_a, reordered);
-    r.pipeline_a  = fg_pipeline_a(r.mrows, r.slm_a, r.regs_a, r.regs_lite_a);
-    r.blk_a       = fg_blk_a(r.regs_a, r.regs_lite_a);
-    r.grid_slm    = fg_grid_slm(r.regs_a, r.regs_lite_a);
-    r.split_c     = fg_split_c();
-    r.diag_no_a   = (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DIAG_NO_A) != 0;
-    r.diag_no_mad = (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DIAG_NO_MAD) != 0;
+    r.mrows = (flags & GGML_SYCL_MMID_SCHED_MTILE32) ? FG_WIDE_ROWS : fg_tuned_combo::SG_ROWS;
+
+    // The 64-row tile skips extra A staging. Otherwise the first applicable mode wins.
+    if (flags & GGML_SYCL_MMID_SCHED_MTILE64) {
+        r.mrows = FG_HUGE_ROWS;
+    } else if (flags & GGML_SYCL_MMID_SCHED_SLM_A) {
+        r.slm_a = true;
+    } else if (reordered && (flags & GGML_SYCL_MMID_SCHED_REGS_A)) {
+        r.regs_a = true;
+    } else if (reordered && (flags & GGML_SYCL_MMID_SCHED_REGS_LITE_A)) {
+        r.regs_lite_a = true;
+    } else {
+        r.pipeline_a = (flags & GGML_SYCL_MMID_SCHED_PIPELINE_A) != 0;
+    }
+    r.grf256      = (flags & GGML_SYCL_MMID_SCHED_GRF256) != 0;
+    r.blk_a       = !r.uses_regs() && (flags & GGML_SYCL_MMID_SCHED_BLK_A);
+    r.grid_slm    = !r.uses_regs() && (flags & GGML_SYCL_MMID_SCHED_GRID_SLM);
+    r.split_c     = (flags & GGML_SYCL_MMID_SCHED_SPLIT_C) != 0;
+    r.diag_no_a   = (flags & GGML_SYCL_MMID_SCHED_DIAG_NO_A) != 0;
+    r.diag_no_mad = (flags & GGML_SYCL_MMID_SCHED_DIAG_NO_MAD) != 0;
     return r;
 }
 
@@ -2668,17 +2592,19 @@ template <typename S> struct grouped_gemm_launcher {
     // along as a second parameter instead of adding an arm of its own.
     template <typename block_q_t, bool reordered, int SG_ROWS, bool GRF256, bool BLK_A, bool GRID_SLM>
     void launch_a_blk() const {
-        if constexpr (fg_block_arms_ok<block_q_t>()) {
-            if (arms.slm_a) {
-                launch<block_q_t, reordered, SG_ROWS, GRF256, true, false, false, false, BLK_A, GRID_SLM>();
+        if constexpr (SG_ROWS != FG_HUGE_ROWS) {
+            if constexpr (fg_block_arms_ok<block_q_t>()) {
+                if (arms.slm_a) {
+                    launch<block_q_t, reordered, SG_ROWS, GRF256, true, false, false, false, BLK_A, GRID_SLM>();
+                    return;
+                }
+            }
+            if (arms.pipeline_a) {
+                launch<block_q_t, reordered, SG_ROWS, GRF256, false, true, false, false, BLK_A, GRID_SLM>();
                 return;
             }
         }
-        if (arms.pipeline_a) {
-            launch<block_q_t, reordered, SG_ROWS, GRF256, false, true, false, false, BLK_A, GRID_SLM>();
-        } else {
-            launch<block_q_t, reordered, SG_ROWS, GRF256, false, false, false, false, BLK_A, GRID_SLM>();
-        }
+        launch<block_q_t, reordered, SG_ROWS, GRF256, false, false, false, false, BLK_A, GRID_SLM>();
     }
 
     // Whether the format's lookup table is staged. A format without one never instantiates the
@@ -2694,17 +2620,6 @@ template <typename S> struct grouped_gemm_launcher {
         launch_a_blk<block_q_t, reordered, SG_ROWS, GRF256, BLK_A, false>();
     }
 
-    // BLK_A and the staged lookup table are the only choices left on the 64-row tile
-    template <typename block_q_t, bool reordered, bool BLK_A> void launch_huge() const {
-        if constexpr (fg_grid_traits<block_q_t>::dwords > 0) {
-            if (arms.grid_slm) {
-                launch<block_q_t, reordered, FG_HUGE_ROWS, true, false, false, false, false, BLK_A, true>();
-                return;
-            }
-        }
-        launch<block_q_t, reordered, FG_HUGE_ROWS, true, false, false, false, false, BLK_A, false>();
-    }
-
     // Keep both GRF sizes: forcing 256 prevented spills but reduced occupancy and ran 10.5% slower.
     template <typename block_q_t, int SG_ROWS, bool GRF256> void launch_regs() const {
         if (arms.regs_a) {
@@ -2718,8 +2633,8 @@ template <typename S> struct grouped_gemm_launcher {
     }
 
     template <typename block_q_t, bool reordered, int SG_ROWS, bool GRF256> void launch_a() const {
-        if constexpr (reordered) {
-            if (arms.regs_a || arms.regs_lite_a) {
+        if constexpr (reordered && SG_ROWS != FG_HUGE_ROWS) {
+            if (arms.uses_regs()) {
                 launch_regs<block_q_t, SG_ROWS, GRF256>();
                 return;
             }
@@ -2731,7 +2646,19 @@ template <typename S> struct grouped_gemm_launcher {
         }
     }
 
-    template <typename block_q_t, bool reordered> void run() const {
+    bool run(ggml_type type, bool reordered) const {
+        bool launched = false;
+        fg_visit_type(type, reordered, [&](auto tag) {
+            using T = decltype(tag);
+            if constexpr (fg_mode_holds_src0(S::EA::mode, T::src)) {
+                run_tile<typename T::type, T::reordered>();
+                launched = true;
+            }
+        });
+        return launched;
+    }
+
+    template <typename block_q_t, bool reordered> void run_tile() const {
         if constexpr (fg_esimd_combo<S>() && ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
             // the register-operand ESIMD kernel, either weight layout: no SLM A image (GGML_SYCL_MMID_ESIMD)
             if (ggml_sycl_grouped_gemm_esimd_enabled() && !arms.diag_no_a && !arms.diag_no_mad &&
@@ -2744,16 +2671,11 @@ template <typename S> struct grouped_gemm_launcher {
         if constexpr (!fg_is_tuned<S>()) {
             launch_c<block_q_t, reordered, S::SG_ROWS, false, false, false, false, false, false, false, false>();
         } else if (arms.mrows == FG_HUGE_ROWS) {
-            // 16 accumulator tiles: 256 GRF is not a tuning choice here, it is what makes the
-            // kernel fit, so the A image layout is the only choice left on the 64-row tile.
-            if (arms.blk_a) {
-                launch_huge<block_q_t, reordered, true>();
-            } else {
-                launch_huge<block_q_t, reordered, false>();
-            }
+            // The 64-row tile needs 256 GRF for its 16 accumulator tiles.
+            launch_a<block_q_t, reordered, FG_HUGE_ROWS, true>();
         } else if (arms.mrows == S::SG_ROWS) {
             if constexpr (reordered) {
-                if (arms.grf256 && (arms.regs_a || arms.regs_lite_a)) {
+                if (arms.grf256 && arms.uses_regs()) {
                     launch_regs<block_q_t, S::SG_ROWS, true>();
                     return;
                 }
@@ -2901,16 +2823,12 @@ static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src
 
     ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, grouped_gemm_packed_capacity((size_t) K * Npad));
     const ggml_sycl_gg_rows rows = { (char *) src1, nullptr, 0, (size_t) K * sizeof(float), 0 };
-    grouped_gemm_pack_b<S>(rows, packed_b.get(), tiles_dev.get(), Npad, (int) K, (int) total_rows, tight,
-                           grouped_gemm_pack_b_wide_ok(rows.base, rows.nb1, 0, (int) K), stream);
+    grouped_gemm_pack_b<typename S::EB, S::BN>(rows, packed_b.get(), tiles_dev.get(), Npad, (int) K, (int) total_rows, tight, stream);
 
     const grouped_gemm_launcher<S> launcher{ (const char *) src0_base, expert_stride, tiles_dev.get(), packed_b.get(),
                                              dst, (int) M, Npad, (int) K, tight, ggml_sycl_gg_rows{}, arms, n_tiles,
                                              groups_m, stream };
-    return fg_visit_type(src0_type, reordered, [&](auto tag) {
-        using T = decltype(tag);
-        launcher.template run<typename T::type, T::reordered>();
-    });
+    return launcher.run(src0_type, reordered);
 }
 
 bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, const void * src0_base, size_t expert_stride,
@@ -3113,16 +3031,12 @@ static bool fg_grouped_dev_run(ggml_type src0_type, const void * src0_base, size
     const size_t packed_b_size = (g_ggml_sycl_mem_save & GGML_SYCL_MEM_SAVE_PACKB_EXACT) ?
                                      (size_t) K * Npad : grouped_gemm_packed_capacity((size_t) K * Npad);
     ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, packed_b_size);
-    grouped_gemm_pack_b<S>(src1, packed_b.get(), tiles_dev, Npad, (int) K, (int) total_rows, tight,
-                           grouped_gemm_pack_b_wide_ok(src1.base, src1.nb1, src1.nb2, (int) K), stream);
+    grouped_gemm_pack_b<typename S::EB, S::BN>(src1, packed_b.get(), tiles_dev, Npad, (int) K, (int) total_rows, tight, stream);
 
     const grouped_gemm_launcher<S> launcher{ (const char *) src0_base, expert_stride, tiles_dev, packed_b.get(),
                                              nullptr, (int) M, Npad, (int) K, tight, dst, arms, n_tiles_max,
                                              groups_m, stream };
-    return fg_visit_type(src0_type, reordered, [&](auto tag) {
-        using T = decltype(tag);
-        launcher.template run<typename T::type, T::reordered>();
-    });
+    return launcher.run(src0_type, reordered);
 }
 
 bool ggml_sycl_grouped_dequant_gemm_dev(ggml_type src0_type, const void * src0_base, size_t expert_stride,
@@ -3387,6 +3301,34 @@ static bool fg_gate_up_pack(const ggml_tensor * wu, const ggml_tensor * wg, bool
     return fg_visit_gate_up_type(wu->type, reordered, launch);
 }
 
+template <int BN>
+static void fg_moe_map_tiles(const ggml_sycl_gg_tile * tiles, const mmid_row_mapping * full_map,
+                             ggml_sycl_gg_tile * batch_tiles, mmid_row_mapping * dense, mmid_row_mapping * map,
+                             int count, dpct::queue_ptr stream) {
+    stream->parallel_for(sycl::range<1>((size_t) count * BN), [=](sycl::id<1> id) {
+        const int row = id[0], t = row / BN, col = row % BN;
+        const auto src = tiles[t];
+        if (col == 0) {
+            batch_tiles[t] = { src.expert, t * BN, t * BN + src.n1 - src.n0 };
+        }
+        dense[row] = { 0, row };
+        map[row] = col < src.n1 - src.n0 ? full_map[src.n0 + col] : mmid_row_mapping{0, 0};
+    });
+}
+
+template <int BN>
+static void fg_moe_swiglu(float * act, const ggml_sycl_gg_tile * tiles, int count, int F, dpct::queue_ptr stream) {
+    stream->parallel_for(sycl::range<1>((size_t) count * BN * F), [=](sycl::id<1> id) {
+        const size_t row = id[0] / F, f = id[0] % F;
+        const auto tile = tiles[row / BN];
+        if (row < (size_t) tile.n1) {
+            float * a = act + row * 2 * F;
+            const float gate = a[f];
+            a[f] = (gate / (1.0f + sycl::exp(-gate))) * a[F + f];
+        }
+    });
+}
+
 template <typename S>
 static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * down,
                               int tile_batch, bool up_reordered, bool down_reordered,
@@ -3403,6 +3345,7 @@ static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor 
     const int64_t routes = ids->ne[0] * ids->ne[1];
     const int64_t n_tiles = ggml_sycl_grouped_gemm_max_tiles(routes, wu->ne[2]);
     const int batch = std::min<int64_t>(tile_batch, n_tiles);
+    static_assert(S::BN == GGML_SYCL_FG_BN, "the MoE schedule uses fixed-width tiles");
     const int rows = batch * S::BN;
     auto stream = ctx.stream();
     auto & pool = ctx.pool();
@@ -3449,17 +3392,8 @@ static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor 
     }
     for (int64_t first = 0; first < n_tiles; first += batch) {
         const int count = std::min<int64_t>(batch, n_tiles - first);
-        stream->parallel_for(sycl::range<1>((size_t) count * S::BN), [=](sycl::id<1> id) {
-            const int row = id[0], t = row / S::BN, col = row % S::BN;
-            const auto src = full_tiles[first + t];
-            if (col == 0) {
-                tt[t] = { src.expert, t * S::BN, t * S::BN + src.n1 - src.n0 };
-            }
-            dense[row] = { 0, row };
-            map[row] = col < src.n1 - src.n0 ? full_map[src.n0 + col] : mmid_row_mapping{0, 0};
-        });
-        grouped_gemm_pack_b<S>(input, packed.get(), tt, rows, K, rows, false,
-                               grouped_gemm_pack_b_wide_ok(input.base, input.nb1, input.nb2, K), stream);
+        fg_moe_map_tiles<S::BN>(full_tiles + first, full_map, tt, dense, map, count, stream);
+        grouped_gemm_pack_b<typename S::EB, S::BN>(input, packed.get(), tt, rows, K, rows, false, stream);
         if (paired) {
             if constexpr (fg_is_tuned<S>()) {
                 GGML_ASSERT(fg_gate_up_pack<S>(wu, wg, up_reordered, gate_up_mode == 2, tt, packed.get(),
@@ -3470,42 +3404,23 @@ static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor 
             const ggml_sycl_gg_rows up_rows = { (char *) (act + F), dense, 1, 0, (size_t) 2 * F * sizeof(float) };
             const grouped_gemm_launcher<S> up_launch{ (const char *) wu->data, wu->nb[2], tt, packed.get(), act,
                     up_m, rows, K, false, gate ? up_rows : ggml_sycl_gg_rows{}, ua, count, (up_m + um - 1) / um, stream };
-            GGML_ASSERT(fg_visit_type(wu->type, up_reordered, [&](auto tag) {
-                using T = decltype(tag);
-                up_launch.template run<typename T::type, T::reordered>();
-            }));
+            GGML_ASSERT(up_launch.run(wu->type, up_reordered));
             if (gate) {
                 const ggml_sycl_gg_rows gate_rows = { (char *) act, dense, 1, 0, (size_t) 2 * F * sizeof(float) };
                 const grouped_gemm_launcher<S> gate_launch{ (const char *) wg->data, wg->nb[2], tt, packed.get(), nullptr,
                         F, rows, K, false, gate_rows, ga, count, (F + gm - 1) / gm, stream };
-                GGML_ASSERT(fg_visit_type(wg->type, gr, [&](auto tag) {
-                    using T = decltype(tag);
-                    gate_launch.template run<typename T::type, T::reordered>();
-                }));
+                GGML_ASSERT(gate_launch.run(wg->type, gr));
             }
             if (fuse_swiglu_pack) {
-                grouped_gemm_pack_b<S, true>(local, packed.get(), tt, rows, F, rows, false,
-                                            grouped_gemm_pack_b_wide_ok(local.base, local.nb1, local.nb2, F), stream);
+                grouped_gemm_pack_b<typename S::EB, S::BN, true>(local, packed.get(), tt, rows, F, rows, false, stream);
             } else {
-                stream->parallel_for(sycl::range<1>((size_t) count * S::BN * F), [=](sycl::id<1> id) {
-                    const size_t row = id[0] / F, f = id[0] % F;
-                    const auto tile = tt[row / S::BN];
-                    if (row < (size_t) tile.n1) {
-                        float * a = act + row * 2 * F;
-                        const float gate = a[f];
-                        a[f] = (gate / (1.0f + sycl::exp(-gate))) * a[F + f];
-                    }
-                });
-                grouped_gemm_pack_b<S>(local, packed.get(), tt, rows, F, rows, false,
-                                       grouped_gemm_pack_b_wide_ok(local.base, local.nb1, local.nb2, F), stream);
+                fg_moe_swiglu<S::BN>(act, tt, count, F, stream);
+                grouped_gemm_pack_b<typename S::EB, S::BN>(local, packed.get(), tt, rows, F, rows, false, stream);
             }
         }
         const grouped_gemm_launcher<S> down_launch{ (const char *) wd->data, wd->nb[2], tt, down_packed, nullptr,
                 M, rows, F, false, output, da, count, (M + dm - 1) / dm, stream };
-        GGML_ASSERT(fg_visit_type(wd->type, down_reordered, [&](auto tag) {
-            using T = decltype(tag);
-            down_launch.template run<typename T::type, T::reordered>();
-        }));
+        GGML_ASSERT(down_launch.run(wd->type, down_reordered));
     }
 }
 
@@ -3571,7 +3486,6 @@ static constexpr int SK_WIDE_TILE_MN = 16;
 static constexpr int SK_MID_TILE_MN  = 4;
 static constexpr int SK_TINY_TILE_MN = 1;
 static constexpr int SK_MIN_GROUPS   = 32;
-static constexpr int64_t SK_MAX_MNK  = GGML_SYCL_SK_MAX_MNK;
 
 template <int TILE_MN, int VEC>
 static void small_gemm_f32(const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ dst,

@@ -118,15 +118,17 @@ template <> struct fg_soa_layout<block_q4_K> : fg_streams<QK_K / 2, K_SCALE_SIZE
 template <> struct fg_soa_layout<block_q5_K> : fg_streams<QK_K / 2, QK_K / 8, K_SCALE_SIZE, sizeof(ggml_half2)> {};
 template <> struct fg_soa_layout<block_q6_K> : fg_streams<QK_K / 2, QK_K / 4, QK_K / 16, sizeof(ggml_half)> {};
 
-template <typename T, int QK, bool Plain> struct fg_traits {
-    static constexpr int  qk      = QK;
-    static constexpr bool plain   = Plain;
-    static constexpr bool reorder = fg_soa_layout<T>::nstreams > 1;
+template <typename T, ggml_type Src, int QK, bool Plain> struct fg_traits {
+    static constexpr ggml_type src     = Src;
+    static constexpr int       qk      = QK;
+    static constexpr bool      plain   = Plain;
+    static constexpr bool      reorder = fg_soa_layout<T>::nstreams > 1;
     static_assert(fg_soa_layout<T>::total == sizeof(T), "SoA streams must cover the block");
 };
 
 template <typename T> struct fg_block_traits;
-#define FG_TRAITS(name, block, size, dense) template <> struct fg_block_traits<block> : fg_traits<block, size, dense> {};
+#define FG_TRAITS(name, block, size, dense) \
+    template <> struct fg_block_traits<block> : fg_traits<block, GGML_TYPE_##name, size, dense> {};
 GGML_SYCL_FG_TYPES(FG_TRAITS)
 #undef FG_TRAITS
 
