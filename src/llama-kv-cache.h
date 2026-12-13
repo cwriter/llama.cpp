@@ -192,6 +192,8 @@ public:
     // graph_build API
     //
 
+    static constexpr uint32_t KPOOL_DECODE_PAD = 256; // pools per decode graph capacity step
+
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)

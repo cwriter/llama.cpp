@@ -108,6 +108,13 @@ struct llm_graph_params;
 // llm_graph_input
 //
 
+// Ordered by severity. Parameter changes fit the recorded tensors and use set_input() to refresh device data.
+enum class llm_graph_change {
+    NONE,
+    PARAMETERS,
+    STRUCTURE,
+};
+
 class llm_graph_input_i {
 public:
     llm_graph_input_i() {
@@ -130,6 +137,10 @@ public:
         //   for the input type has not been implemented yet
         GGML_UNUSED(params);
         return false;
+    }
+
+    virtual llm_graph_change check_reuse(const llm_graph_params & params) {
+        return can_reuse(params) ? llm_graph_change::NONE : llm_graph_change::STRUCTURE;
     }
 protected:
     // env: LLAMA_GRAPH_INPUT_DEBUG
@@ -1042,12 +1053,8 @@ public:
     void set_inputs(const llama_ubatch * ubatch, ggml_backend_sched_t sched = nullptr);
     void set_outputs(const llm_graph_params & params);
 
-    // try to update the existing graph result using the new graph parameters in order to reuse it
-    // this can only be done if we determine that the resulting graph using the new graph parameters
-    //   would be identical to the existing graph. in that case, we simply have to update the memory
-    //   contexts of the input tensors of the graph and we can reuse it for another computation
-    // return true if the graph was updated and can be reused
-    bool can_reuse(const llm_graph_params & params);
+    // Refresh the input memory contexts and report the largest change across inputs.
+    llm_graph_change check_reuse(const llm_graph_params & params);
 
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 

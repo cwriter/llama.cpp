@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -1412,6 +1413,8 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
+static bool check_qsa_reuse();
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -1535,6 +1538,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         }
         if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
             continue;
+        }
+
+        if (arch == LLM_ARCH_QWEN4EXP && arch_supported(arch) && (!target_backend || strcmp(target_backend, "CPU") == 0)) {
+            n_tests++;
+            if (!check_qsa_reuse()) {
+                LOG("qwen4exp: QSA graph reuse failed\n");
+                n_failed++;
+                all_ok = false;
+            }
         }
 
         const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
@@ -1720,6 +1732,43 @@ static void decode_range(llama_context * lctx, const llama_token * tokens, uint3
     if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
         throw std::runtime_error("failed to decode batch");
     }
+}
+
+// The pool list grows at token 512 and the KV view used to grow one token later.
+static bool check_qsa_reuse() {
+    auto meta = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    kv_writer(LLM_ARCH_QWEN4EXP, meta.get()).add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(256));
+    const auto model = get_model(meta.get(), nullptr, 42, 0.1f, {});
+    const auto tokens = get_tokens(514, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), 42);
+
+    auto params = llama_context_default_params();
+    params.n_ctx           = 1024;
+    params.n_ubatch        = 128;
+    params.n_threads       = 4;
+    params.n_threads_batch = 4;
+    params.no_perf         = false;
+
+    auto run = [&](uint32_t step) {
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        if (!ctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        decode_range(ctx.get(), tokens.data(), 510, 0, 0, false);
+        const int reused = llama_perf_context(ctx.get()).n_reused;
+        for (uint32_t pos = 510; pos < tokens.size(); pos += step) {
+            decode_range(ctx.get(), tokens.data() + pos, step, pos, 0, false);
+        }
+
+        const float * out = llama_get_logits_ith(ctx.get(), -1);
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        return std::make_pair(std::vector<float>(out, out + n_vocab), llama_perf_context(ctx.get()).n_reused - reused);
+    };
+
+    const auto ref = run(4);
+    const auto dec = run(1);
+    const char * disable = std::getenv("LLAMA_GRAPH_REUSE_DISABLE");
+    const int expected = disable && std::atoi(disable) != 0 ? 0 : 3;
+    return dec.second == expected && nmse(ref.first, dec.first) <= 1e-4;
 }
 
 // the raw attention scores of each layer are linear in K, unlike the logits they do not depend on how sharp the attention is

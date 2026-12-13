@@ -2055,9 +2055,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the KV-only catch-up of a pipelined MTP draft rebuilds its small graph rather than wait for the device it shares with the target
     const bool can_reuse = !graph_reuse_disable && !(cparams.pipeline_parallel && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && n_outputs == 0);
 
-    if (can_reuse && gf_res_prev_active == res && samplers_owned(res, gparams.samplers) && res->can_reuse(gparams)) {
-        //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+    const auto change = can_reuse && gf_res_prev_active == res && samplers_owned(res, gparams.samplers)
+            ? res->check_reuse(gparams) : llm_graph_change::STRUCTURE;
 
+    // set_inputs() below also refreshes dynamic parameters. Keep the scheduler and its split UIDs.
+    if (change != llm_graph_change::STRUCTURE) {
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.

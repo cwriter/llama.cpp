@@ -824,13 +824,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_real));
+    GGML_ASSERT(n_pool >= kpool_pad(st.n_pool_real));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     // the pools a token can select come first, the list scored is the first n_list of them
     const bool     own    = kpool_list_own(*ubatch);
     const uint32_t n_list = (uint32_t) pool_mask->ne[0];
     GGML_ASSERT(!own || ubatch->n_seqs_unq == 1);
-    GGML_ASSERT(n_list <= n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(n_list >= get_n_kpool_list(*ubatch) && n_list <= n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));

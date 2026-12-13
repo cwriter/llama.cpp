@@ -794,27 +794,27 @@ public:
                               ubatch, new_pool_pos, pool_mask_bits);
     }
 
-    bool can_reuse(const llm_graph_params & params) override {
+    llm_graph_change check_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
-
         const auto * idx = mctx->get_idx();
-        if (idx == nullptr) {
-            return false;
+        if (!idx || n_kv != idx->get_n_kv() || n_new != mctx->get_n_kpool_new() ||
+                n_group != sel_group(params.cparams, params.ubatch) || k_idxs->ne[0] != params.ubatch.n_tokens) {
+            return llm_graph_change::STRUCTURE;
         }
 
-        bool res = true;
+        const uint32_t pools = mctx->get_n_kpool();
+        const uint32_t list  = mctx->get_n_kpool_list(params.ubatch);
+        if (pools == n_pool && list == n_list) {
+            return llm_graph_change::NONE;
+        }
+        if (pools < n_pool || list < n_list || pools > pool_cells->ne[0] || list > pool_mask->ne[0]) {
+            return llm_graph_change::STRUCTURE;
+        }
 
-        res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
-        res &= pool_cells->ne[0] == mctx->get_n_kpool();
-        res &= pool_mask->ne[0]  == mctx->get_n_kpool_list(params.ubatch);
-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
-        res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
-        // the scatter mask shape follows n_kv
-        res &= n_kv              == idx->get_n_kv();
-        res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
-
-        return res;
+        // set_input_kpool rewrites the full mask and fills unused indices with the sentinel.
+        n_pool = pools;
+        n_list = list;
+        return llm_graph_change::PARAMETERS;
     }
 
     // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
@@ -849,6 +849,8 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    uint32_t n_pool = 0;
+    uint32_t n_list = 0;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -859,13 +861,25 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
 
-    const uint32_t kpool  = hparams.indexer_kpool;
-    const uint32_t n_pool = mctx_hyb->get_n_kpool();
-    // a ubatch of one sequence (with a stream per sequence) is scored against that sequence's pools only, while the
-    // pool inputs and the gather keep every pool, so a decode of several sequences never outgrows the reserved plan
-    const uint32_t n_list = mctx_hyb->get_n_kpool_list(ubatch);
-
+    const uint32_t kpool = hparams.indexer_kpool;
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+
+    // The gather uses all pools. A single sequence can score just its own prefix.
+    inp->n_pool = mctx_hyb->get_n_kpool();
+    inp->n_list = mctx_hyb->get_n_kpool_list(ubatch);
+
+    // After top-k saturates, padding the list no longer changes the selection width.
+    const bool pad = n_tokens == 1 && inp->n_list >= hparams.indexer_top_k / kpool;
+    auto capacity = [pad, kpool](uint32_t count, uint32_t cells) {
+        if (!pad) {
+            return count;
+        }
+        const uint64_t limit = GGML_PAD(uint64_t(cells)/kpool + 1, 64);
+        const uint64_t padded = GGML_PAD(uint64_t(count), uint64_t(llama_kv_cache::KPOOL_DECODE_PAD));
+        return (uint32_t) std::max<uint64_t>(count, std::min(limit, padded));
+    };
+    const uint32_t n_pool = capacity(inp->n_pool, cparams.n_ctx);
+    const uint32_t n_list = capacity(inp->n_list, cparams.n_ctx_seq);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);

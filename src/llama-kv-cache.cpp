@@ -1340,7 +1340,14 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        const uint32_t used = cells.used_max_p1();
+        // The pool list needs a spare entry. Grow the KV view at the same token as the list.
+        if (hparams.indexer_kpool_by_order && hparams.indexer_kpool > 0 && used >= hparams.indexer_top_k &&
+                sinfo.n_stream() == 1 && sinfo.size() == 1) {
+            const uint64_t step = uint64_t(KPOOL_DECODE_PAD)*hparams.indexer_kpool;
+            return (uint32_t) std::min<uint64_t>(cells.size(), (used/step + 1)*step);
+        }
+        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(used, n_pad))), result);
     }
 
     return result;
