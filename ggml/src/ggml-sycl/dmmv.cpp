@@ -3031,8 +3031,7 @@ static void q6_K_esimd_ncols_launch(const void * vx, const float * y, float * ds
     });
 }
 
-// 2..GGML_SYCL_ESIMD_MAX_NCOLS columns of a reordered q8_0 or q6_K weight. Returns false for
-// anything it does not cover, so the caller can assert rather than silently compute garbage.
+// Keep the column limits in sync with can_use_esimd_ncols().
 static bool dequantize_mul_mat_vec_reorder_esimd_ncols(ggml_type type, const void * vx, const float * y,
                                                        float * dst, const int ncols, const int nrows,
                                                        const int ncols_dst, const int stride_col_y,
@@ -3040,28 +3039,16 @@ static bool dequantize_mul_mat_vec_reorder_esimd_ncols(ggml_type type, const voi
     switch (type) {
         case GGML_TYPE_Q8_0:
             GGML_ASSERT(ncols % QK8_0 == 0);
-            switch (ncols_dst) {
-                case 2: q8_0_esimd_ncols_launch_wg<2>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 3: q8_0_esimd_ncols_launch_wg<3>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 4: q8_0_esimd_ncols_launch_wg<4>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 5: q8_0_esimd_ncols_launch_wg<5>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 6: q8_0_esimd_ncols_launch_wg<6>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 7: q8_0_esimd_ncols_launch_wg<7>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 8: q8_0_esimd_ncols_launch_wg<8>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                default: return false;
-            }
+            return ggml_sycl_dispatch_ncols<2, GGML_SYCL_ESIMD_MAX_NCOLS_Q8_0>(ncols_dst, [&](auto n) {
+                q8_0_esimd_ncols_launch_wg<decltype(n)::value>(
+                    vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream);
+            });
         case GGML_TYPE_Q6_K:
             GGML_ASSERT(ncols % QK_K == 0);
-            switch (ncols_dst) {
-                case 2: q6_K_esimd_ncols_launch<2>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 3: q6_K_esimd_ncols_launch<3>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 4: q6_K_esimd_ncols_launch<4>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 5: q6_K_esimd_ncols_launch<5>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 6: q6_K_esimd_ncols_launch<6>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 7: q6_K_esimd_ncols_launch<7>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                case 8: q6_K_esimd_ncols_launch<8>(vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream); return true;
-                default: return false;
-            }
+            return ggml_sycl_dispatch_ncols<2, GGML_SYCL_ESIMD_MAX_NCOLS>(ncols_dst, [&](auto n) {
+                q6_K_esimd_ncols_launch<decltype(n)::value>(
+                    vx, y, dst, ncols, nrows, stride_col_y, stride_col_dst, stream);
+            });
         default:
             return false;
     }

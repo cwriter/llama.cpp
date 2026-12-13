@@ -467,6 +467,18 @@ typedef sycl::float2 dfloat2;
 
 #define MMVQ_MAX_BATCH_SIZE  8
 
+template <int N, int Max, typename F>
+inline bool ggml_sycl_dispatch_ncols(int ncols, const F & launch) {
+    if (ncols == N) {
+        launch(std::integral_constant<int, N>{});
+        return true;
+    }
+    if constexpr (N < Max) {
+        return ggml_sycl_dispatch_ncols<N + 1, Max>(ncols, launch);
+    }
+    return false;
+}
+
 #if defined(GGML_SYCL_SUPPORT_XMX) && defined(__INTEL_LLVM_COMPILER) && __has_include(<sycl/ext/intel/esimd/xmx/dpas.hpp>) && \
     (!defined(GGML_SYCL_MMVQ_XMX_AOT) || GGML_SYCL_MMVQ_XMX_AOT)
 #    define GGML_SYCL_MMVQ_HAS_XMX
