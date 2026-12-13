@@ -15,15 +15,12 @@
 
 #include "common.hpp"
 #include "convert.hpp"
+#include "quants.hpp"
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, dfloat2 & v);
 typedef void (*dequantize_kernel_t_reorder)(const void *d, const int64_t ib, const void *qs,
                                             const int iqs, dfloat2 &v);
 typedef void (*dequantize_kernel_f32_t)(const void * vx, const int64_t ib, const int iqs, float & v0, float & v1);
-
-#if QK_K == 256
-static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m);
-#endif
 
 static __dpct_inline__ void dequantize_q2_0(const void *vx, const int64_t ib,
                                             const int iqs, dfloat2 &v) {
@@ -1166,18 +1163,6 @@ static void dequantize_block_q3_K_reorder(const void * __restrict__ vx, dst_t * 
     GGML_ABORT("Q3_K reorder dequantize not supported for QK_K != 256");
 #endif
 }
-
-#if QK_K == 256
-static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
-    if (j < 4) {
-        d = q[j] & 63;
-        m = q[j + 4] & 63;
-    } else {
-        d = (q[j+4] & 0xF) | ((q[j-4] >> 6) << 4);
-        m = (q[j+4] >>  4) | ((q[j-0] >> 6) << 4);
-    }
-}
-#endif
 
 // Work-items that cover one 256-weight K-quant block: four 64-element chunks, 8 work-items
 // per chunk, 4 qs bytes per work-item.

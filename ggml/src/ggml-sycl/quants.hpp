@@ -19,6 +19,16 @@
 #include "ggml-common.h"
 #include "ggml.h"
 
+static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >>  4) | ((q[j] >> 6) << 4);
+    }
+}
+
 namespace ggml_sycl_reordered {
 
 // The reordered block moves quants (qs) and  scales(d) to two

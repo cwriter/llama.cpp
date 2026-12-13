@@ -3,6 +3,7 @@
 #include "fused-gemm.hpp"
 #include "fused-gemm-esimd.hpp"
 #include "dmmv.hpp"
+#include "quants.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include "xmx-compat.hpp"
@@ -663,23 +664,11 @@ static __dpct_inline__ void fg_stage_a(const block_iq1_m * __restrict__ xrow, co
 }
 
 // ---------------------------------------------------------------------------------------------
-// k-quant A stages (q4_K, q5_K, q6_K). QK_K == 256, so a superblock is 8 k steps of 32 values.
+// k-quant A stages (q2_K through q6_K). QK_K == 256, so a superblock is 8 k steps of 32 values.
 // The decode of one sub-block is factored out of the canonical and the SoA overload, exactly as
 // dequantize.hpp shares dequantize_q4_K_common(): the two layouts differ only in where the
 // fields live, never in what they mean.
 // ---------------------------------------------------------------------------------------------
-
-// the 12 packed bytes hold eight 6-bit scales and eight 6-bit mins; same unpack as
-// get_scale_min_k4() in ggml-quants.c / dequantize.hpp, renamed so this TU owns its copy
-static __dpct_inline__ void fg_scale_min_k4(const int j, const uint8_t * __restrict__ q, uint8_t & d, uint8_t & m) {
-    if (j < 4) {
-        d = q[j] & 63;
-        m = q[j + 4] & 63;
-    } else {
-        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-        m = (q[j + 4] >> 4)  | ((q[j - 0] >> 6) << 4);
-    }
-}
 
 template <typename E>
 static __dpct_inline__ void fg_decode_q2_K(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ scales,
@@ -687,12 +676,15 @@ static __dpct_inline__ void fg_decode_q2_K(const uint8_t * __restrict__ qs, cons
     const uint8_t * q = qs + 32 * (ib / 4);
     const int shift = 2 * (ib % 4);
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const uint8_t sc = scales[2 * ib + j / 8];
+    for (int g = 0; g < 2; ++g) {
+        const uint8_t sc = scales[2 * ib + g];
         const float dl = d * (sc & 0xF);
         const float ml = dmin * (sc >> 4);
-        a[j] = E::make(dl * ((q[2 * j] >> shift) & 3) - ml,
-                       dl * ((q[2 * j + 1] >> shift) & 3) - ml);
+#pragma unroll
+        for (int j = 8 * g; j < 8 * g + 8; ++j) {
+            a[j] = E::make(dl * ((q[2 * j] >> shift) & 3) - ml,
+                           dl * ((q[2 * j + 1] >> shift) & 3) - ml);
+        }
     }
 }
 
@@ -703,59 +695,41 @@ static __dpct_inline__ void fg_decode_q3_K(const uint8_t * __restrict__ qs, cons
     const uint8_t * q = qs + 32 * (ib / 4);
     const int shift = 2 * (ib % 4);
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int s = 2 * ib + j / 8;
+    for (int g = 0; g < 2; ++g) {
+        const int s = 2 * ib + g;
         const int sc = ((scales[s % 8] >> (4 * (s / 8))) & 0xF) |
                        (((scales[8 + s % 4] >> (2 * (s / 4))) & 3) << 4);
         const float dl = d * (sc - 32);
-        const int q0 = ((q[2 * j] >> shift) & 3) - ((hmask[2 * j] & (1 << ib)) ? 0 : 4);
-        const int q1 = ((q[2 * j + 1] >> shift) & 3) - ((hmask[2 * j + 1] & (1 << ib)) ? 0 : 4);
-        a[j] = E::make(dl * q0, dl * q1);
+#pragma unroll
+        for (int j = 8 * g; j < 8 * g + 8; ++j) {
+            const int q0 = ((q[2 * j] >> shift) & 3) - ((hmask[2 * j] & (1 << ib)) ? 0 : 4);
+            const int q1 = ((q[2 * j + 1] >> shift) & 3) - ((hmask[2 * j + 1] & (1 << ib)) ? 0 : 4);
+            a[j] = E::make(dl * q0, dl * q1);
+        }
     }
 }
 
-// q4_K sub-block ib32 (0..7) of one superblock. Following dequantize_row_q4_K: the outer loop
-// there walks 64 values at a time from q = qs + 32*t with scale indices 2t and 2t+1, so
-// sub-block ib32 uses scale/min pair ib32 and the low (ib32 even) or high (ib32 odd) nibbles of
-// qs[32*(ib32/2) ...]. Value l of the sub-block comes from byte l, so a[j] packs bytes 2j, 2j+1.
-template <typename E>
-static __dpct_inline__ void fg_decode_q4_k(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ scales,
-                                           const float dall, const float dmin, const int ib32, typename E::pair * a) {
+// Q4_K and Q5_K share one nibble per value. Q5_K adds bit ib32 of each high-bit byte.
+template <typename E, bool High>
+static __dpct_inline__ void fg_decode_q45_k(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ qh,
+                                            const uint8_t * __restrict__ scales, const float dall, const float dmin,
+                                            const int ib32, typename E::pair * a) {
     uint8_t sc, mb;
-    fg_scale_min_k4(ib32, scales, sc, mb);
-    const float     d     = dall * sc;
-    const float     m     = dmin * mb;
-    const uint8_t * q     = qs + 32 * (ib32 / 2);
-    const int       shift = 4 * (ib32 & 1);
+    get_scale_min_k4(ib32, scales, sc, mb);
+    const float d = dall * sc;
+    const float m = dmin * mb;
+    const uint8_t * q = qs + 32 * (ib32 / 2);
+    const int shift = 4 * (ib32 & 1);
+    const auto value = [&](int i) {
+        int code = (q[i] >> shift) & 15;
+        if constexpr (High) {
+            code |= (qh[i] & (1 << ib32)) ? 16 : 0;
+        }
+        return d * code - m;
+    };
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        const float v0 = d * (float) ((q[2 * j + 0] >> shift) & 0xF) - m;
-        const float v1 = d * (float) ((q[2 * j + 1] >> shift) & 0xF) - m;
-        a[j] = E::make(v0, v1);
-    }
-}
-
-// q5_K adds one high bit per value. dequantize_row_q5_K keeps qh fixed over the superblock and
-// shifts its mask by 2 per 64 values (u1 = 1 << 2t, u2 = 2 << 2t), which is bit ib32 of qh[l]
-// for sub-block ib32. ql advances the same way as q4_K.
-template <typename E>
-static __dpct_inline__ void fg_decode_q5_k(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ qh,
-                                           const uint8_t * __restrict__ scales, const float dall, const float dmin,
-                                           const int ib32, typename E::pair * a) {
-    uint8_t sc, mb;
-    fg_scale_min_k4(ib32, scales, sc, mb);
-    const float     d     = dall * sc;
-    const float     m     = dmin * mb;
-    const uint8_t * ql    = qs + 32 * (ib32 / 2);
-    const int       shift = 4 * (ib32 & 1);
-    const int       hm    = 1 << ib32;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int l0 = 2 * j;
-        const int l1 = 2 * j + 1;
-        const float v0 = d * (float) (((ql[l0] >> shift) & 0xF) + ((qh[l0] & hm) ? 16 : 0)) - m;
-        const float v1 = d * (float) (((ql[l1] >> shift) & 0xF) + ((qh[l1] & hm) ? 16 : 0)) - m;
-        a[j] = E::make(v0, v1);
+        a[j] = E::make(value(2 * j), value(2 * j + 1));
     }
 }
 
@@ -771,14 +745,16 @@ static __dpct_inline__ void fg_decode_q6_k(const uint8_t * __restrict__ ql_sb, c
     const int       shift_l = 4 * (r >> 1);
     const int       shift_h = 2 * r;
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int   l0 = 2 * j;
-        const int   l1 = 2 * j + 1;
-        // l0 and l1 always fall in the same 16-value scale group, so one lookup serves both
-        const float dl = d * (float) sc[j >> 3];
-        const int   q0 = (int) (((ql[l0] >> shift_l) & 0xF) | (((qh_sb[l0] >> shift_h) & 3) << 4)) - 32;
-        const int   q1 = (int) (((ql[l1] >> shift_l) & 0xF) | (((qh_sb[l1] >> shift_h) & 3) << 4)) - 32;
-        a[j] = E::make(dl * q0, dl * q1);
+    for (int g = 0; g < 2; ++g) {
+        const float dl = d * (float) sc[g];
+#pragma unroll
+        for (int j = 8 * g; j < 8 * g + 8; ++j) {
+            const int   l0 = 2 * j;
+            const int   l1 = 2 * j + 1;
+            const int   q0 = (int) (((ql[l0] >> shift_l) & 0xF) | (((qh_sb[l0] >> shift_h) & 3) << 4)) - 32;
+            const int   q1 = (int) (((ql[l1] >> shift_l) & 0xF) | (((qh_sb[l1] >> shift_h) & 3) << 4)) - 32;
+            a[j] = E::make(dl * q0, dl * q1);
+        }
     }
 }
 
@@ -799,7 +775,7 @@ static __dpct_inline__ void fg_stage_a(const block_q4_K * __restrict__ xrow, con
     const block_q4_K * blk  = xrow + kb / (QK_K / 32);
     const int          ib32 = kb % (QK_K / 32);
     const sycl::half2  dm   = blk->dm;
-    fg_decode_q4_k<E>(blk->qs, blk->scales, (float) dm[0], (float) dm[1], ib32, a);
+    fg_decode_q45_k<E, false>(blk->qs, nullptr, blk->scales, (float) dm[0], (float) dm[1], ib32, a);
 }
 
 template <typename E>
@@ -807,7 +783,7 @@ static __dpct_inline__ void fg_stage_a(const block_q5_K * __restrict__ xrow, con
     const block_q5_K * blk  = xrow + kb / (QK_K / 32);
     const int          ib32 = kb % (QK_K / 32);
     const sycl::half2  dm   = blk->dm;
-    fg_decode_q5_k<E>(blk->qs, blk->qh, blk->scales, (float) dm[0], (float) dm[1], ib32, a);
+    fg_decode_q45_k<E, true>(blk->qs, blk->qh, blk->scales, (float) dm[0], (float) dm[1], ib32, a);
 }
 
 template <typename E>
@@ -927,10 +903,7 @@ template <int N> static __dpct_inline__ void fg_load_bytes(uint8_t * dst, const 
 // load_lite() and decode_lite() are the same split with only part of the block held, for
 // MMID_SCHED_REGS_LITE_A. Every stream of a block is re-read once per k step whatever its width,
 // so a stream of a few bytes removes as many re-reads as the widest one does and costs almost no
-// registers. The rule for what load_lite() takes is therefore the stream's width: at most 4 dwords
-// a block is cached, anything wider keeps streaming and decode_lite() re-reads it exactly as
-// stage() does. In practice that is the metadata of every format, plus the one-byte-per-k-step qh
-// of iq3_s. A single-step block has no re-read to remove.
+// registers. Keep metadata and the high bits reused by every k step of IQ3_S and Q5_K.
 template <typename block_q_t> struct fg_reorder_a;
 
 // One k step consumes both streams [qs][d]. The streaming path reads qs in place.
@@ -1219,7 +1192,7 @@ template <> struct fg_reorder_a<block_iq4_xs> {
 };
 
 template <> struct fg_reorder_a<block_mxfp4> {
-    // reorder_qw_mxfp4_moe() writes each expert slice as [qs][e]: 16 nibble bytes per block, then
+    // reorder_qw_moe() writes each expert slice as [qs][e]: 16 nibble bytes per block, then
     // one E8M0 byte per block, each contiguous over the nblocks of the slice
     template <typename E>
     static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
@@ -1307,131 +1280,87 @@ template <> struct fg_reorder_a<block_q3_K> {
     }
 };
 
-template <> struct fg_reorder_a<block_q4_K> {
-    // Streams are [qs][scales][dm], each contiguous over the nblocks of the slice; see
-    // reorder_qw_q4_k_moe() / reorder_qw_q4_k() and block_q_t<GGML_TYPE_Q4_K>::get_d_offset().
+// The optional high-bit plane sits between qs and the shared scales and dm planes.
+template <typename Block> struct fg_reorder_q45_k {
+    using layout = fg_soa_layout<Block>;
+    static constexpr bool high_bits = layout::nstreams == 4;
+    static constexpr int low_bytes = layout::stream[0];
+    static constexpr int high_bytes = high_bits ? layout::stream[1] : 0;
+    static constexpr int quant_bytes = low_bytes + high_bytes;
+
+    static __dpct_inline__ const uint8_t * high(const uint8_t * xb, int ib, int nblocks) {
+        return high_bits ? xb + (size_t) nblocks * low_bytes + (size_t) ib * high_bytes : nullptr;
+    }
+
+    static __dpct_inline__ const uint8_t * scales(const uint8_t * xb, int ib, int nblocks) {
+        return xb + (size_t) nblocks * quant_bytes + (size_t) ib * K_SCALE_SIZE;
+    }
+
+    static __dpct_inline__ sycl::half2 dm(const uint8_t * xb, int ib, int nblocks) {
+        return ((const sycl::half2 *) (xb + (size_t) nblocks * (quant_bytes + K_SCALE_SIZE)))[ib];
+    }
+
     template <typename E>
     static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
                                       const int kb, typename E::pair * a) {
-        const int ib   = ib_row + kb / (QK_K / 32);
-        const int ib32 = kb % (QK_K / 32);
-
-        const uint8_t * qs     = xb + (size_t) ib * (QK_K / 2);
-        const uint8_t * scales = xb + (size_t) nblocks * (QK_K / 2) + (size_t) ib * K_SCALE_SIZE;
-        const sycl::half2 dm   = *(const sycl::half2 *) (xb + (size_t) nblocks * (QK_K / 2 + K_SCALE_SIZE) +
-                                                         (size_t) ib * sizeof(ggml_half2));
-        fg_decode_q4_k<E>(qs, scales, (float) dm[0], (float) dm[1], ib32, a);
+        const int ib = ib_row + kb / (QK_K / 32);
+        const sycl::half2 scale = dm(xb, ib, nblocks);
+        fg_decode_q45_k<E, high_bits>(xb + (size_t) ib * low_bytes, high(xb, ib, nblocks), scales(xb, ib, nblocks),
+                                 (float) scale[0], (float) scale[1], kb % (QK_K / 32), a);
     }
 
-    // 16 of the 144 bytes: scales and dm. qs (128 B) keeps streaming.
     struct regs_lite {
-        uint8_t scales[K_SCALE_SIZE];
+        uint8_t data[K_SCALE_SIZE + high_bytes];  // scales followed by the optional high bits
         float   dall;
         float   dmin;
     };
 
     static __dpct_inline__ regs_lite load_lite(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
         regs_lite r;
-        fg_load_bytes<K_SCALE_SIZE>(r.scales, xb + (size_t) nblocks * (QK_K / 2) + (size_t) ib * K_SCALE_SIZE);
-        const sycl::half2 dm = *(const sycl::half2 *) (xb + (size_t) nblocks * (QK_K / 2 + K_SCALE_SIZE) +
-                                                       (size_t) ib * sizeof(ggml_half2));
-        r.dall = (float) dm[0];
-        r.dmin = (float) dm[1];
+        fg_load_bytes<K_SCALE_SIZE>(r.data, scales(xb, ib, nblocks));
+        const sycl::half2 scale = dm(xb, ib, nblocks);
+        if constexpr (high_bits) {
+            fg_load_bytes<high_bytes>(r.data + K_SCALE_SIZE, high(xb, ib, nblocks));
+        }
+        r.dall = (float) scale[0];
+        r.dmin = (float) scale[1];
         return r;
     }
 
+    template <typename E>
+    static __dpct_inline__ void decode_qs(const regs_lite & r, const uint8_t * qs, int ib32, typename E::pair * a) {
+        fg_decode_q45_k<E, high_bits>(qs, high_bits ? r.data + K_SCALE_SIZE : nullptr, r.data, r.dall, r.dmin, ib32, a);
+    }
+
     struct regs {
-        uint8_t   qs[QK_K / 2];
+        uint8_t   qs[low_bytes];
         regs_lite meta;
     };
 
     static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
         regs r;
-        fg_load_bytes<QK_K / 2>(r.qs, xb + (size_t) ib * (QK_K / 2));
+        fg_load_bytes<low_bytes>(r.qs, xb + (size_t) ib * low_bytes);
         r.meta = load_lite(xb, ib, nblocks);
         return r;
     }
 
     template <typename E>
     static __dpct_inline__ void decode(const regs & r, const int ib32, typename E::pair * a) {
-        fg_decode_q4_k<E>(r.qs, r.meta.scales, r.meta.dall, r.meta.dmin, ib32, a);
+        decode_qs<E>(r.meta, r.qs, ib32, a);
     }
 
     template <typename E>
     static __dpct_inline__ void decode_lite(const regs_lite & r, const uint8_t * __restrict__ xb, const int ib,
                                             const int, const int ib32, typename E::pair * a) {
-        fg_decode_q4_k<E>(xb + (size_t) ib * (QK_K / 2), r.scales, r.dall, r.dmin, ib32, a);
+        decode_qs<E>(r, xb + (size_t) ib * low_bytes, ib32, a);
     }
 };
 
-template <> struct fg_reorder_a<block_q5_K> {
-    // Streams are [qs][qh][scales][dm]; see reorder_qw_q5_k_moe() / reorder_qw_q5_k() and
-    // block_q_t<GGML_TYPE_Q5_K>::get_block_offset()/get_d_offset().
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib   = ib_row + kb / (QK_K / 32);
-        const int ib32 = kb % (QK_K / 32);
-
-        const uint8_t * qs     = xb + (size_t) ib * (QK_K / 2);
-        const uint8_t * qh     = xb + (size_t) nblocks * (QK_K / 2) + (size_t) ib * (QK_K / 8);
-        const uint8_t * scales = xb + (size_t) nblocks * (QK_K / 2 + QK_K / 8) + (size_t) ib * K_SCALE_SIZE;
-        const sycl::half2 dm   = *(const sycl::half2 *) (xb +
-                                    (size_t) nblocks * (QK_K / 2 + QK_K / 8 + K_SCALE_SIZE) +
-                                    (size_t) ib * sizeof(ggml_half2));
-        fg_decode_q5_k<E>(qs, qh, scales, (float) dm[0], (float) dm[1], ib32, a);
-    }
-
-    // 16 of the 176 bytes: scales and dm. qs (128 B) and qh (32 B) keep streaming -- qh is read
-    // whole at every k step here, so it is a wide stream, not a cheap one like the iq3_s qh.
-    struct regs_lite {
-        uint8_t scales[K_SCALE_SIZE];
-        float   dall;
-        float   dmin;
-    };
-
-    static __dpct_inline__ regs_lite load_lite(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs_lite r;
-        fg_load_bytes<K_SCALE_SIZE>(r.scales,
-                                    xb + (size_t) nblocks * (QK_K / 2 + QK_K / 8) + (size_t) ib * K_SCALE_SIZE);
-        const sycl::half2 dm = *(const sycl::half2 *) (xb +
-                                    (size_t) nblocks * (QK_K / 2 + QK_K / 8 + K_SCALE_SIZE) +
-                                    (size_t) ib * sizeof(ggml_half2));
-        r.dall = (float) dm[0];
-        r.dmin = (float) dm[1];
-        return r;
-    }
-
-    struct regs {
-        uint8_t   qs[QK_K / 2];
-        uint8_t   qh[QK_K / 8];
-        regs_lite meta;
-    };
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<QK_K / 2>(r.qs, xb + (size_t) ib * (QK_K / 2));
-        fg_load_bytes<QK_K / 8>(r.qh, xb + (size_t) nblocks * (QK_K / 2) + (size_t) ib * (QK_K / 8));
-        r.meta = load_lite(xb, ib, nblocks);
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int ib32, typename E::pair * a) {
-        fg_decode_q5_k<E>(r.qs, r.qh, r.meta.scales, r.meta.dall, r.meta.dmin, ib32, a);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode_lite(const regs_lite & r, const uint8_t * __restrict__ xb, const int ib,
-                                            const int nblocks, const int ib32, typename E::pair * a) {
-        const uint8_t * qs = xb + (size_t) ib * (QK_K / 2);
-        const uint8_t * qh = xb + (size_t) nblocks * (QK_K / 2) + (size_t) ib * (QK_K / 8);
-        fg_decode_q5_k<E>(qs, qh, r.scales, r.dall, r.dmin, ib32, a);
-    }
-};
+template <> struct fg_reorder_a<block_q4_K> : fg_reorder_q45_k<block_q4_K> {};
+template <> struct fg_reorder_a<block_q5_K> : fg_reorder_q45_k<block_q5_K> {};
 
 template <> struct fg_reorder_a<block_q6_K> {
-    // Streams are [ql][qh][scales][d]; see reorder_qw_q6_k_moe() / reorder_qw_q6_k() and
+    // Streams are [ql][qh][scales][d]; see reorder_qw_moe() / reorder_qw_q6_k() and
     // block_q_t<GGML_TYPE_Q6_K>::get_block_offset()/get_d_offset(). The scales are stored
     // through a uint8_t pointer but are signed, so they are read back as int8_t.
     template <typename E>
@@ -2354,24 +2283,6 @@ static void grouped_gemm_pack_b(const ggml_sycl_gg_rows & y, typename E::store *
         }
     });
 }
-
-#define FG_VISIT(name, block, ...) case GGML_TYPE_##name: return fg_visit_layout<block>(reordered, f);
-
-template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, F && f) {
-    switch (type) {
-        GGML_SYCL_FG_TYPES(FG_VISIT)
-        default: return false;
-    }
-}
-
-template <typename F> static bool fg_visit_gate_up_type(ggml_type type, bool reordered, F && f) {
-    switch (type) {
-        GGML_SYCL_FG_GATE_UP_TYPES(FG_VISIT)
-        default: return false;
-    }
-}
-
-#undef FG_VISIT
 
 static bool fg_esimd_covers(ggml_type type, bool reordered) {
     bool covered = false;

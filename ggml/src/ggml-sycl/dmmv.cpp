@@ -3459,7 +3459,7 @@ static void q_moe_down_dp4a_persist_esimd_launch(const void * vx_base, const flo
 
 // The 8 sub-block scales d * (ls - 32) of one reordered IQ4_XS super-block, for each of the 16 lanes of a row: lane b
 // holds super-block b of the row (lanes past the row are garbage, not used). Per expert slice the layout is
-// [qs: nb*128] [d: nb halves] [scales_h: nb u16] [scales_l: nb*4 bytes] (reorder_qw_iq4_xs_moe).
+// [qs: nb*128] [d: nb halves] [scales_h: nb u16] [scales_l: nb*4 bytes].
 struct iq4_xs_row_meta {
     sycl::ext::intel::esimd::simd<float, 16>    d;
     sycl::ext::intel::esimd::simd<uint32_t, 16> sh;
@@ -3912,7 +3912,7 @@ static void iq3_s_moe_glu_dp4a_esimd_launch(const void * vx_gate_base, const voi
 }
 
 // NB consecutive reordered IQ3_XXS blocks of one row against the int8 activation in SLM. Per expert slice the layout is
-// [qs: nb*96] [d: nb halves] (reorder_qw_soa2_moe): 64 grid indices, then 8 words of 4 x 7 sign bits and a 4-bit
+// [qs: nb*96] [d: nb halves]: 64 grid indices, then 8 words of 4 x 7 sign bits and a 4-bit
 // scale per 32-value sub-block. Grid entry k holds the magnitudes of elements 4k..4k+3; the 8th sign bit of each group
 // is the parity of its 7 (ksigns_iq2xs), computed here.
 template <int NB>
@@ -3975,7 +3975,7 @@ ESIMD_INLINE void iq3_xxs_moe_dp4a_blocks(const uint8_t * vx, const size_t nb, c
 #define IQ2_S_MOE_DP4A_YQ_SLM (IQ2_S_MOE_DP4A_YD_SLM + IQ3_S_MOE_DP4A_MAX_COLS / 32 * sizeof(float))
 
 // NB consecutive reordered IQ2_S blocks of one row against the int8 activation in SLM. Per expert slice the layout is
-// [qs: nb*64] [qh: nb*8] [scales: nb*8] [d: nb halves] (reorder_qw_iq2_s_moe). Group g of 8 values takes grid entry
+// [qs: nb*64] [qh: nb*8] [scales: nb*8] [d: nb halves]. Group g of 8 values takes grid entry
 // qs[g] | 2 bits of qh[g/4] << 8 and sign byte qs[32 + g]; lane k holds elements 4k..4k+3, half k%2 of group k/2.
 // A 4-bit scale covers 16 values, so the dp4a sums are reduced to 16-value groups.
 template <int NB>

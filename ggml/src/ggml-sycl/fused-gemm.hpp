@@ -96,27 +96,62 @@ using fg_bf16 = sycl::ext::oneapi::bfloat16;
     X(F16,     sycl::half,     1,        false)  \
     X(BF16,    fg_bf16,        1,        false)
 
-// Stream sizes in reorder write order. A single stream is the canonical layout.
-template <int... Bytes> struct fg_streams {
-    static constexpr int nstreams = sizeof...(Bytes);
-    static constexpr int stream[] = { Bytes... };
-    static constexpr int total    = (Bytes + ...);
+// Each plane holds one field per block, or two consecutive fields in the IQ3_S metadata plane.
+struct ggml_sycl_moe_plane {
+    int    n_seg;
+    size_t aos[2];
+    size_t size[2];
 };
 
-template <typename T> struct fg_soa_layout : fg_streams<sizeof(T)> {};
-template <> struct fg_soa_layout<block_iq4_nl> : fg_streams<QK4_NL / 2, sizeof(ggml_half)> {};
-template <> struct fg_soa_layout<block_iq3_s> : fg_streams<QK_K / 4, QK_K / 32, QK_K / 8, sizeof(ggml_half) + IQ3S_N_SCALE> {};
-template <> struct fg_soa_layout<block_iq3_xxs> : fg_streams<3 * QK_K / 8, sizeof(ggml_half)> {};
-template <> struct fg_soa_layout<block_iq4_xs> : fg_streams<QK_K / 2, sizeof(ggml_half), sizeof(uint16_t), 4> {};
-template <> struct fg_soa_layout<block_q8_0> : fg_streams<QK8_0, sizeof(ggml_half)> {};
-template <> struct fg_soa_layout<block_q5_0> : fg_streams<QK5_0 / 2, sizeof(uint32_t), sizeof(ggml_half)> {};
-template <> struct fg_soa_layout<block_mxfp4> : fg_streams<QK_MXFP4 / 2, 1> {};
-template <> struct fg_soa_layout<block_iq2_s> : fg_streams<QK_K / 4, QK_K / 32, QK_K / 32, sizeof(ggml_half)> {};
-template <> struct fg_soa_layout<block_q2_K> : fg_streams<QK_K / 4, QK_K / 16, sizeof(ggml_half2)> {};
-template <> struct fg_soa_layout<block_q3_K> : fg_streams<QK_K / 4, QK_K / 8, 12, sizeof(ggml_half)> {};
-template <> struct fg_soa_layout<block_q4_K> : fg_streams<QK_K / 2, K_SCALE_SIZE, sizeof(ggml_half2)> {};
-template <> struct fg_soa_layout<block_q5_K> : fg_streams<QK_K / 2, QK_K / 8, K_SCALE_SIZE, sizeof(ggml_half2)> {};
-template <> struct fg_soa_layout<block_q6_K> : fg_streams<QK_K / 2, QK_K / 4, QK_K / 16, sizeof(ggml_half)> {};
+template <size_t Offset, size_t Bytes, size_t Offset2 = 0, size_t Bytes2 = 0> struct fg_field {
+    static constexpr int bytes = Bytes + Bytes2;
+    static constexpr ggml_sycl_moe_plane plane = { Bytes2 ? 2 : 1, { Offset, Offset2 }, { Bytes, Bytes2 } };
+};
+
+// Expert layouts may also support cache copies, or both cache and host transfers.
+enum class fg_soa_use { dense_only, expert, cache, host };
+
+template <fg_soa_use Use, typename... Fields> struct fg_streams {
+    static constexpr fg_soa_use use = Use;
+    static constexpr int nstreams = sizeof...(Fields);
+    static constexpr int stream[] = { Fields::bytes... };
+    static constexpr int total    = (Fields::bytes + ...);
+    static constexpr ggml_sycl_moe_plane planes[] = { Fields::plane... };
+    static_assert(nstreams <= 4);
+};
+
+template <typename T> struct fg_soa_layout : fg_streams<fg_soa_use::dense_only, fg_field<0, sizeof(T)>> {};
+
+#define FG_FIELD(T, member) offsetof(T, member), sizeof(T::member)
+#define FG_PLANE(T, member) fg_field<FG_FIELD(T, member)>
+template <> struct fg_soa_layout<block_iq4_nl> : fg_streams<fg_soa_use::cache,
+    FG_PLANE(block_iq4_nl, qs), FG_PLANE(block_iq4_nl, d)> {};
+template <> struct fg_soa_layout<block_iq3_s> : fg_streams<fg_soa_use::cache,
+    FG_PLANE(block_iq3_s, qs), FG_PLANE(block_iq3_s, qh), FG_PLANE(block_iq3_s, signs), fg_field<FG_FIELD(block_iq3_s, d), FG_FIELD(block_iq3_s, scales)>> {};
+template <> struct fg_soa_layout<block_iq3_xxs> : fg_streams<fg_soa_use::host,
+    FG_PLANE(block_iq3_xxs, qs), FG_PLANE(block_iq3_xxs, d)> {};
+template <> struct fg_soa_layout<block_iq4_xs> : fg_streams<fg_soa_use::host,
+    FG_PLANE(block_iq4_xs, qs), FG_PLANE(block_iq4_xs, d), FG_PLANE(block_iq4_xs, scales_h), FG_PLANE(block_iq4_xs, scales_l)> {};
+template <> struct fg_soa_layout<block_q8_0> : fg_streams<fg_soa_use::cache,
+    FG_PLANE(block_q8_0, qs), FG_PLANE(block_q8_0, d)> {};
+template <> struct fg_soa_layout<block_q5_0> : fg_streams<fg_soa_use::host,
+    FG_PLANE(block_q5_0, qs), FG_PLANE(block_q5_0, qh), FG_PLANE(block_q5_0, d)> {};
+template <> struct fg_soa_layout<block_mxfp4> : fg_streams<fg_soa_use::expert,
+    FG_PLANE(block_mxfp4, qs), FG_PLANE(block_mxfp4, e)> {};
+template <> struct fg_soa_layout<block_iq2_s> : fg_streams<fg_soa_use::host,
+    FG_PLANE(block_iq2_s, qs), FG_PLANE(block_iq2_s, qh), FG_PLANE(block_iq2_s, scales), FG_PLANE(block_iq2_s, d)> {};
+template <> struct fg_soa_layout<block_q2_K> : fg_streams<fg_soa_use::dense_only,
+    FG_PLANE(block_q2_K, qs), FG_PLANE(block_q2_K, scales), FG_PLANE(block_q2_K, dm)> {};
+template <> struct fg_soa_layout<block_q3_K> : fg_streams<fg_soa_use::host,
+    FG_PLANE(block_q3_K, qs), FG_PLANE(block_q3_K, hmask), FG_PLANE(block_q3_K, scales), FG_PLANE(block_q3_K, d)> {};
+template <> struct fg_soa_layout<block_q4_K> : fg_streams<fg_soa_use::expert,
+    FG_PLANE(block_q4_K, qs), FG_PLANE(block_q4_K, scales), FG_PLANE(block_q4_K, dm)> {};
+template <> struct fg_soa_layout<block_q5_K> : fg_streams<fg_soa_use::expert,
+    FG_PLANE(block_q5_K, qs), FG_PLANE(block_q5_K, qh), FG_PLANE(block_q5_K, scales), FG_PLANE(block_q5_K, dm)> {};
+template <> struct fg_soa_layout<block_q6_K> : fg_streams<fg_soa_use::expert,
+    FG_PLANE(block_q6_K, ql), FG_PLANE(block_q6_K, qh), FG_PLANE(block_q6_K, scales), FG_PLANE(block_q6_K, d)> {};
+#undef FG_PLANE
+#undef FG_FIELD
 
 template <typename T, ggml_type Src, int QK, bool Plain> struct fg_traits {
     static constexpr ggml_type src     = Src;
@@ -148,6 +183,24 @@ template <typename T, typename F> static bool fg_visit_layout(bool reordered, F 
     }
     return false;
 }
+
+#define FG_VISIT(name, block, ...) case GGML_TYPE_##name: return fg_visit_layout<block>(reordered, f);
+
+template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, F && f) {
+    switch (type) {
+        GGML_SYCL_FG_TYPES(FG_VISIT)
+        default: return false;
+    }
+}
+
+template <typename F> static bool fg_visit_gate_up_type(ggml_type type, bool reordered, F && f) {
+    switch (type) {
+        GGML_SYCL_FG_GATE_UP_TYPES(FG_VISIT)
+        default: return false;
+    }
+}
+
+#undef FG_VISIT
 
 struct fg_format {
     int  qk;

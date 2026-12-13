@@ -1180,81 +1180,32 @@ struct ggml_sycl_moe_stream {
     size_t aos;
 };
 
+// Only device cache copies support planes with two fields.
+static int ggml_sycl_moe_planes(ggml_type type, ggml_sycl_moe_plane * p, bool host = false) {
+    int count = 0;
+    fg_visit_type(type, true, [&](auto tag) {
+        using layout = fg_soa_layout<typename decltype(tag)::type>;
+        if (layout::use == fg_soa_use::host || (!host && layout::use == fg_soa_use::cache)) {
+            count = layout::nstreams;
+            std::copy_n(layout::planes, count, p);
+        }
+    });
+    return count;
+}
+
 static int ggml_sycl_moe_streams(ggml_type type, ggml_sycl_moe_stream * st) {
-    switch (type) {
-        case GGML_TYPE_Q3_K:    // reorder_qw_q3_k_moe
-            st[0] = { QK_K / 4, offsetof(block_q3_K, qs) };
-            st[1] = { QK_K / 8, offsetof(block_q3_K, hmask) };
-            st[2] = { 12, offsetof(block_q3_K, scales) };
-            st[3] = { sizeof(ggml_half), offsetof(block_q3_K, d) };
-            return 4;
-        case GGML_TYPE_IQ3_XXS:
-            st[0] = { 3 * QK_K / 8, offsetof(block_iq3_xxs, qs) };
-            st[1] = { sizeof(ggml_half), 0 };
-            return 2;
-        case GGML_TYPE_IQ4_XS:
-            st[0] = { QK_K / 2, offsetof(block_iq4_xs, qs) };
-            st[1] = { sizeof(ggml_half), 0 };
-            st[2] = { 2, offsetof(block_iq4_xs, scales_h) };
-            st[3] = { 4, offsetof(block_iq4_xs, scales_l) };
-            return 4;
-        case GGML_TYPE_Q5_0:
-            st[0] = { QK5_0 / 2, offsetof(block_q5_0, qs) };
-            st[1] = { 4, offsetof(block_q5_0, qh) };
-            st[2] = { sizeof(ggml_half), 0 };
-            return 3;
-        case GGML_TYPE_IQ2_S:
-            st[0] = { QK_K / 4, offsetof(block_iq2_s, qs) };
-            st[1] = { QK_K / 32, offsetof(block_iq2_s, qh) };
-            st[2] = { QK_K / 32, offsetof(block_iq2_s, scales) };
-            st[3] = { sizeof(ggml_half), 0 };
-            return 4;
-        default:
-            return 0;
+    ggml_sycl_moe_plane planes[4];
+    const int count = ggml_sycl_moe_planes(type, planes, true);
+    for (int i = 0; i < count; ++i) {
+        GGML_ASSERT(planes[i].n_seg == 1);
+        st[i] = { planes[i].size[0], planes[i].aos[0] };
     }
+    return count;
 }
 
 static bool ggml_sycl_moe_restorable_type(ggml_type type) {
-    ggml_sycl_moe_stream st[4];
-    return ggml_sycl_moe_streams(type, st) > 0;
-}
-
-// The MoE reorder layouts as planes, for the device copies of the MoE cache: per type, the planes of an expert
-// slice in order, each holding per block up to two byte ranges of the canonical block. This also covers layouts
-// that no host transfer restores, and only these types are reordered through a view (ggml_sycl_moe_slice_root)
-struct ggml_sycl_moe_plane {
-    int    n_seg;
-    size_t aos[2];
-    size_t size[2];
-};
-
-static int ggml_sycl_moe_planes(ggml_type type, ggml_sycl_moe_plane * p) {
-    ggml_sycl_moe_stream st[4];
-    const int n_streams = ggml_sycl_moe_streams(type, st);
-    for (int i = 0; i < n_streams; ++i) {
-        p[i] = { 1, { st[i].aos, 0 }, { st[i].size, 0 } };
-    }
-    if (n_streams > 0) {
-        return n_streams;
-    }
-    switch (type) {
-        case GGML_TYPE_IQ4_NL:  // reorder_qw_soa2_moe: [qs of every block][d of every block]
-            p[0] = { 1, { offsetof(block_iq4_nl, qs), 0 }, { QK4_NL / 2, 0 } };
-            p[1] = { 1, { 0, 0 }, { sizeof(ggml_half), 0 } };
-            return 2;
-        case GGML_TYPE_Q8_0:
-            p[0] = { 1, { offsetof(block_q8_0, qs), 0 }, { QK8_0, 0 } };
-            p[1] = { 1, { 0, 0 }, { sizeof(ggml_half), 0 } };
-            return 2;
-        case GGML_TYPE_IQ3_S:   // reorder_qw_iq3_s_moe: qs, qh, signs, then d and the scales of each block together
-            p[0] = { 1, { offsetof(block_iq3_s, qs), 0 }, { QK_K / 4, 0 } };
-            p[1] = { 1, { offsetof(block_iq3_s, qh), 0 }, { QK_K / 32, 0 } };
-            p[2] = { 1, { offsetof(block_iq3_s, signs), 0 }, { QK_K / 8, 0 } };
-            p[3] = { 2, { 0, offsetof(block_iq3_s, scales) }, { sizeof(ggml_half), IQ3S_N_SCALE } };
-            return 4;
-        default:
-            return 0;
-    }
+    ggml_sycl_moe_plane planes[4];
+    return ggml_sycl_moe_planes(type, planes, true) > 0;
 }
 
 // The weight a view of whole expert slices reads, the view itself if it is not a view, nullptr for any other
@@ -5849,392 +5800,63 @@ static bool reorder_qw_q4_k(uint8_t * data_device, size_t size, size_t offset, d
         }, stream);
 }
 
-// Reorder each Q8_0 expert slice into a self-contained [qs][d] SoA layout, a few experts at a time.
-static bool reorder_qw_q8_0_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
-    GGML_ASSERT(expert_bytes % sizeof(block_q8_0) == 0);
-    const int     blocks_per_expert = (int) (expert_bytes / sizeof(block_q8_0));
-    const size_t  max_chunk_bytes   = 32u << 20;
-    const int64_t chunk_experts     = std::max<int64_t>(1, std::min<int64_t>(n_expert, (int64_t) (max_chunk_bytes / expert_bytes)));
+// Each expert is a separate set of planes, even when a chunk contains multiple experts.
+template <typename T>
+static bool reorder_qw_moe(uint8_t * data, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    using layout = fg_soa_layout<T>;
+    static_assert(layout::total == sizeof(T) && layout::nstreams > 1);
+    GGML_ASSERT(expert_bytes > 0 && expert_bytes % sizeof(T) == 0);
+    GGML_ASSERT(n_expert > 0 && expert_bytes <= SIZE_MAX / (size_t) n_expert);
+    const size_t nb = expert_bytes / sizeof(T);
 
-    sycl_reorder_temp_buffer tmp(stream, (size_t) chunk_experts * expert_bytes);
+    // MXFP4 always chunks to avoid paging on nearly full devices.
+    size_t limit = expert_bytes * (size_t) n_expert;
+    if constexpr (std::is_same_v<T, block_mxfp4>) {
+        limit = 32u << 20;
+    } else if (g_ggml_sycl_mem_save & GGML_SYCL_MEM_SAVE_REORDER_CHUNK) {
+        limit = g_ggml_sycl_reorder_chunk_bytes;
+    }
+    const size_t chunk = std::clamp<size_t>(limit / expert_bytes, 1, n_expert);
+    sycl_reorder_temp_buffer tmp(stream, chunk * expert_bytes);
     if (!tmp) {
-        GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", __func__,
-                      (size_t) chunk_experts * expert_bytes);
+        GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", __func__, chunk * expert_bytes);
         return false;
     }
-    uint8_t * tmp_buf = static_cast<uint8_t *>(tmp.ptr);
-
-    for (int64_t e0 = 0; e0 < n_expert; e0 += chunk_experts) {
-        const int64_t n_chunk = std::min(chunk_experts, n_expert - e0);
-        uint8_t *     chunk   = data_device + (size_t) e0 * expert_bytes;
-
-        sycl::event copy_event;
-        SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes)));
+    auto * buf = static_cast<uint8_t *>(tmp.ptr);
+    // The in-order queue keeps the next copy behind the kernel that reads this chunk.
+    for (size_t e = 0; e < (size_t) n_expert; e += chunk) {
+        const size_t count = std::min(chunk, (size_t) n_expert - e);
+        uint8_t * dst = data + e * expert_bytes;
+        sycl::event copy;
+        SYCL_CHECK(CHECK_TRY_ERROR(copy = stream->memcpy(buf, dst, count * expert_bytes)));
         if (!g_ggml_sycl_use_async_mem_op) {
-            copy_event.wait();
+            copy.wait();
         }
-
-        const int total_blocks = blocks_per_expert * (int) n_chunk;
-        auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-            const int          gb   = gb_;
-            const int          e    = gb / blocks_per_expert;
-            const int          ib   = gb % blocks_per_expert;
-            const block_q8_0 * x    = (const block_q8_0 *) (tmp_buf + (size_t) e * expert_bytes);
-            uint8_t *          base = chunk + (size_t) e * expert_bytes;
-
-            auto * qs_ptr = base;
-            auto * d_ptr  = (sycl::half *) (qs_ptr + (size_t) blocks_per_expert * QK8_0);
-
-            for (int j = 0; j < QK8_0; ++j) {
-                *((int8_t *) qs_ptr + ib * QK8_0 + j) = x[ib].qs[j];
+        auto event = stream->parallel_for(sycl::range<2>(count, nb), [=](sycl::id<2> id) {
+            const size_t ib = id[1];
+            const uint8_t * src = buf + id[0] * expert_bytes + ib * sizeof(T);
+            uint8_t * base = dst + id[0] * expert_bytes;
+#pragma unroll
+            for (int i = 0; i < layout::nstreams; ++i) {
+                const auto & p = layout::planes[i];
+                uint8_t * out = base + ib * layout::stream[i];
+                // On B60 the byte loop is faster for small blocks and memcpy is faster for large ones.
+                if constexpr (sizeof(T) <= 64) {
+                    for (size_t j = 0; j < p.size[0]; ++j) {
+                        out[j] = src[p.aos[0] + j];
+                    }
+                } else {
+                    memcpy(out, src + p.aos[0], p.size[0]);
+                }
+                if (p.n_seg == 2) {
+                    memcpy(out + p.size[0], src + p.aos[1], p.size[1]);
+                }
+                base += nb * layout::stream[i];
             }
-            d_ptr[ib] = x[ib].d;
         });
         if (!g_ggml_sycl_use_async_mem_op) {
-            reorder_event.wait_and_throw();
+            event.wait_and_throw();
         }
-    }
-    return true;
-}
-
-// Reorder each expert slice into a self-contained SoA layout.
-static bool reorder_qw_q4_k_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream,
-                                uint8_t * tmp_buf) {
-    GGML_ASSERT(expert_bytes % sizeof(block_q4_K) == 0);
-    const int    blocks_per_expert = (int) (expert_bytes / sizeof(block_q4_K));
-    const size_t total_bytes       = expert_bytes * (size_t) n_expert;
-
-    sycl::event copy_event;
-    SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, data_device, total_bytes)));
-    if (!g_ggml_sycl_use_async_mem_op) {
-        copy_event.wait();
-    }
-
-    const int total_blocks = blocks_per_expert * (int) n_expert;
-    auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-        const int          gb   = gb_;
-        const int          e    = gb / blocks_per_expert;
-        const int          ib   = gb % blocks_per_expert;
-        const block_q4_K * x    = (const block_q4_K *) (tmp_buf + (size_t) e * expert_bytes);
-        uint8_t *          base = data_device + (size_t) e * expert_bytes;
-
-        auto * qs_ptr     = base;
-        auto * scales_ptr = qs_ptr + QK_K / 2 * blocks_per_expert;
-        auto * dm_ptr     = (sycl::half2 *) (scales_ptr + K_SCALE_SIZE * blocks_per_expert);
-
-        for (int j = 0; j < QK_K / 2; ++j) {
-            qs_ptr[ib * (QK_K / 2) + j] = x[ib].qs[j];
-        }
-        for (int j = 0; j < K_SCALE_SIZE; ++j) {
-            scales_ptr[ib * K_SCALE_SIZE + j] = x[ib].scales[j];
-        }
-        dm_ptr[ib] = x[ib].dm;
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        reorder_event.wait_and_throw();
-    }
-    return true;
-}
-
-// Reorder each Q5_K expert slice into [qs][qh][scales][dm].
-static bool reorder_qw_q5_k_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream,
-                                uint8_t * tmp_buf) {
-    GGML_ASSERT(expert_bytes % sizeof(block_q5_K) == 0);
-    const int    blocks_per_expert = (int) (expert_bytes / sizeof(block_q5_K));
-    const size_t total_bytes       = expert_bytes * (size_t) n_expert;
-
-    sycl::event copy_event;
-    SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, data_device, total_bytes)));
-    if (!g_ggml_sycl_use_async_mem_op) {
-        copy_event.wait();
-    }
-
-    const int total_blocks = blocks_per_expert * (int) n_expert;
-    auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-        const int          gb   = gb_;
-        const int          e    = gb / blocks_per_expert;
-        const int          ib   = gb % blocks_per_expert;
-        const block_q5_K * x    = (const block_q5_K *) (tmp_buf + (size_t) e * expert_bytes);
-        uint8_t *          base = data_device + (size_t) e * expert_bytes;
-
-        auto * qs_ptr     = base;
-        auto * qh_ptr     = qs_ptr + (QK_K / 2) * blocks_per_expert;
-        auto * scales_ptr = qh_ptr + (QK_K / 8) * blocks_per_expert;
-        auto * dm_ptr     = (sycl::half2 *) (scales_ptr + K_SCALE_SIZE * blocks_per_expert);
-
-        for (int j = 0; j < QK_K / 2; ++j) {
-            qs_ptr[ib * (QK_K / 2) + j] = x[ib].qs[j];
-        }
-        for (int j = 0; j < QK_K / 8; ++j) {
-            qh_ptr[ib * (QK_K / 8) + j] = x[ib].qh[j];
-        }
-        for (int j = 0; j < K_SCALE_SIZE; ++j) {
-            scales_ptr[ib * K_SCALE_SIZE + j] = x[ib].scales[j];
-        }
-        dm_ptr[ib] = x[ib].dm;
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        reorder_event.wait_and_throw();
-    }
-    return true;
-}
-
-// Reorder each Q6_K expert slice into [ql][qh][scales][d].
-static bool reorder_qw_q6_k_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream,
-                                uint8_t * tmp_buf) {
-    GGML_ASSERT(expert_bytes % sizeof(block_q6_K) == 0);
-    const int    blocks_per_expert = (int) (expert_bytes / sizeof(block_q6_K));
-    const size_t total_bytes       = expert_bytes * (size_t) n_expert;
-
-    sycl::event copy_event;
-    SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, data_device, total_bytes)));
-    if (!g_ggml_sycl_use_async_mem_op) {
-        copy_event.wait();
-    }
-
-    const int total_blocks = blocks_per_expert * (int) n_expert;
-    auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-        const int          gb   = gb_;
-        const int          e    = gb / blocks_per_expert;
-        const int          ib   = gb % blocks_per_expert;
-        const block_q6_K * x    = (const block_q6_K *) (tmp_buf + (size_t) e * expert_bytes);
-        uint8_t *          base = data_device + (size_t) e * expert_bytes;
-
-        auto * ql_ptr     = base;
-        auto * qh_ptr     = ql_ptr + (QK_K / 2) * blocks_per_expert;
-        auto * scales_ptr = qh_ptr + (QK_K / 4) * blocks_per_expert;
-        auto * d_ptr      = (sycl::half *) (scales_ptr + (QK_K / 16) * blocks_per_expert);
-
-        for (int j = 0; j < QK_K / 2; ++j) {
-            ql_ptr[ib * (QK_K / 2) + j] = x[ib].ql[j];
-        }
-        for (int j = 0; j < QK_K / 4; ++j) {
-            qh_ptr[ib * (QK_K / 4) + j] = x[ib].qh[j];
-        }
-        for (int j = 0; j < QK_K / 16; ++j) {
-            scales_ptr[ib * (QK_K / 16) + j] = x[ib].scales[j];
-        }
-        d_ptr[ib] = x[ib].d;
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        reorder_event.wait_and_throw();
-    }
-    return true;
-}
-
-// Reorder each MXFP4 expert slice into [qs][e]: 16-byte nibble blocks, then one E8M0 byte per block.
-// Experts are self-contained, so the tensor is reordered a few experts at a time through a small
-// temporary: a whole-tensor temporary (hundreds of MB) can exceed the VRAM left on a nearly full card,
-// and on Windows the driver then pages device memory out to host RAM instead of failing.
-static bool reorder_qw_mxfp4_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
-    GGML_ASSERT(expert_bytes % sizeof(block_mxfp4) == 0);
-    const int     blocks_per_expert = (int) (expert_bytes / sizeof(block_mxfp4));
-    const size_t  max_chunk_bytes   = 32u << 20;
-    const int64_t chunk_experts     = std::max<int64_t>(1, std::min<int64_t>(n_expert, (int64_t) (max_chunk_bytes / expert_bytes)));
-
-    sycl_reorder_temp_buffer tmp(stream, (size_t) chunk_experts * expert_bytes);
-    if (!tmp) {
-        GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", __func__,
-                      (size_t) chunk_experts * expert_bytes);
-        return false;
-    }
-    uint8_t * tmp_buf = static_cast<uint8_t *>(tmp.ptr);
-    for (int64_t e0 = 0; e0 < n_expert; e0 += chunk_experts) {
-        const int64_t n_chunk = std::min(chunk_experts, n_expert - e0);
-        uint8_t * chunk = data_device + (size_t) e0 * expert_bytes;
-        sycl::event copy_event;
-        SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes)));
-        if (!g_ggml_sycl_use_async_mem_op) {
-            copy_event.wait();
-        }
-        const int total_blocks = blocks_per_expert * (int) n_chunk;
-        auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-            const int gb = gb_;
-            const int e = gb / blocks_per_expert;
-            const int ib = gb % blocks_per_expert;
-            const block_mxfp4 * x = (const block_mxfp4 *) (tmp_buf + (size_t) e * expert_bytes);
-            uint8_t * base = chunk + (size_t) e * expert_bytes;
-            uint8_t * qs_ptr = base;
-            uint8_t * e_ptr = qs_ptr + (QK_MXFP4 / 2) * (size_t) blocks_per_expert;
-            for (int j = 0; j < QK_MXFP4 / 2; ++j) {
-                qs_ptr[(size_t) ib * (QK_MXFP4 / 2) + j] = x[ib].qs[j];
-            }
-            e_ptr[ib] = x[ib].e;
-        });
-        if (!g_ggml_sycl_use_async_mem_op) {
-            reorder_event.wait_and_throw();
-        }
-    }
-    return true;
-}
-
-// One SoA producer for every block that is just a scale plus flat quants: q4_0, q8_0 and
-// iq4_nl all have {ggml_half d; <qs bytes>}, so the reorder is the same byte permutation.
-// Per expert slice the layout becomes [qs of every block][d of every block], which is what
-// block_q_t<>::get_block_offset()/get_d_offset() address.
-template <typename block_t, int qs_bytes>
-static bool reorder_qw_soa2_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert,
-                                dpct::queue_ptr stream, uint8_t * tmp_buf) {
-    static_assert(qs_bytes + sizeof(ggml_half) == sizeof(block_t),
-                  "this reorder only fits a block of one half scale followed by flat quants");
-    GGML_ASSERT(expert_bytes > 0 && expert_bytes % sizeof(block_t) == 0);
-    GGML_ASSERT(n_expert > 0 && expert_bytes <= SIZE_MAX / (size_t) n_expert);
-    const size_t blocks_per_expert = expert_bytes / sizeof(block_t);
-    const size_t total_bytes       = expert_bytes * (size_t) n_expert;
-
-    sycl::event copy_event;
-    SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, data_device, total_bytes)));
-    if (!g_ggml_sycl_use_async_mem_op) {
-        copy_event.wait();
-    }
-
-    const size_t total_blocks = blocks_per_expert * (size_t) n_expert;
-    auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-        const size_t    gb   = gb_;
-        const size_t    e    = gb / blocks_per_expert;
-        const size_t    ib   = gb % blocks_per_expert;
-        const block_t * x    = (const block_t *) (tmp_buf + (size_t) e * expert_bytes);
-        uint8_t *       base = data_device + (size_t) e * expert_bytes;
-
-        uint8_t *    qs_ptr = base;
-        sycl::half * d_ptr  = (sycl::half *) (qs_ptr + (size_t) blocks_per_expert * qs_bytes);
-
-        for (int j = 0; j < qs_bytes; ++j) {
-            qs_ptr[ib * qs_bytes + j] = (uint8_t) x[ib].qs[j];
-        }
-        d_ptr[ib] = x[ib].d;
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        reorder_event.wait_and_throw();
-    }
-    return true;
-}
-
-static bool reorder_qw_iq4_xs_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert,
-                                  dpct::queue_ptr stream, uint8_t * tmp_buf) {
-    static_assert(sizeof(block_iq4_xs) == 136);
-    GGML_ASSERT(expert_bytes > 0 && expert_bytes % sizeof(block_iq4_xs) == 0);
-    GGML_ASSERT(n_expert > 0 && expert_bytes <= SIZE_MAX / (size_t) n_expert);
-    const size_t nb = expert_bytes / sizeof(block_iq4_xs);
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tmp_buf, data_device, expert_bytes * (size_t) n_expert)));
-    auto event = stream->parallel_for(nb * (size_t) n_expert, [=](sycl::id<1> id) {
-        const size_t e = id[0] / nb;
-        const size_t b = id[0] % nb;
-        const auto * x = (const block_iq4_xs *) (tmp_buf + e * expert_bytes);
-        auto * base = data_device + e * expert_bytes;
-        for (int j = 0; j < 128; ++j) {
-            base[128 * b + j] = x[b].qs[j];
-        }
-        *(ggml_half *) (base + 128 * nb + 2 * b) = x[b].d;
-        *(uint16_t *) (base + 130 * nb + 2 * b) = x[b].scales_h;
-        for (int j = 0; j < 4; ++j) {
-            base[132 * nb + 4 * b + j] = x[b].scales_l[j];
-        }
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        event.wait_and_throw();
-    }
-    return true;
-}
-
-// q5_0 per expert slice: [qs 16][qh 4][d 2] streams, as block_q_t<GGML_TYPE_Q5_0> addresses them
-static bool reorder_qw_q5_0_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert,
-                                dpct::queue_ptr stream, uint8_t * tmp_buf) {
-    static_assert(sizeof(block_q5_0) == sizeof(ggml_half) + sizeof(uint32_t) + QK5_0 / 2);
-    GGML_ASSERT(expert_bytes > 0 && expert_bytes % sizeof(block_q5_0) == 0);
-    GGML_ASSERT(n_expert > 0 && expert_bytes <= SIZE_MAX / (size_t) n_expert);
-    const size_t nb = expert_bytes / sizeof(block_q5_0);
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tmp_buf, data_device, expert_bytes * (size_t) n_expert)));
-    auto event = stream->parallel_for(nb * (size_t) n_expert, [=](sycl::id<1> id) {
-        const size_t e = id[0] / nb;
-        const size_t b = id[0] % nb;
-        const auto * x = (const block_q5_0 *) (tmp_buf + e * expert_bytes);
-        auto * base = data_device + e * expert_bytes;
-        for (int j = 0; j < QK5_0 / 2; ++j) {
-            base[(QK5_0 / 2) * b + j] = x[b].qs[j];
-        }
-        for (int j = 0; j < 4; ++j) {
-            base[(QK5_0 / 2) * nb + 4 * b + j] = x[b].qh[j];
-        }
-        *(ggml_half *) (base + (QK5_0 / 2 + 4) * nb + 2 * b) = x[b].d;
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        event.wait_and_throw();
-    }
-    return true;
-}
-
-// iq2_s per expert slice: [qs 64][qh 8][scales 8][d 2] streams, as block_q_t<GGML_TYPE_IQ2_S> addresses them
-static bool reorder_qw_iq2_s_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert,
-                                 dpct::queue_ptr stream, uint8_t * tmp_buf) {
-    static_assert(sizeof(block_iq2_s) == sizeof(ggml_half) + QK_K / 4 + QK_K / 16);
-    GGML_ASSERT(expert_bytes > 0 && expert_bytes % sizeof(block_iq2_s) == 0);
-    GGML_ASSERT(n_expert > 0 && expert_bytes <= SIZE_MAX / (size_t) n_expert);
-    const size_t nb = expert_bytes / sizeof(block_iq2_s);
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tmp_buf, data_device, expert_bytes * (size_t) n_expert)));
-    auto event = stream->parallel_for(nb * (size_t) n_expert, [=](sycl::id<1> id) {
-        const size_t e = id[0] / nb;
-        const size_t b = id[0] % nb;
-        const auto * x = (const block_iq2_s *) (tmp_buf + e * expert_bytes);
-        auto * base = data_device + e * expert_bytes;
-        for (int j = 0; j < QK_K / 4; ++j) {
-            base[(QK_K / 4) * b + j] = x[b].qs[j];
-        }
-        for (int j = 0; j < QK_K / 32; ++j) {
-            base[(QK_K / 4) * nb + (QK_K / 32) * b + j]               = x[b].qh[j];
-            base[(QK_K / 4 + QK_K / 32) * nb + (QK_K / 32) * b + j] = x[b].scales[j];
-        }
-        *(ggml_half *) (base + (QK_K / 4 + QK_K / 16) * nb + 2 * b) = x[b].d;
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        event.wait_and_throw();
-    }
-    return true;
-}
-
-static bool reorder_qw_iq3_s_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream,
-                                 uint8_t * tmp_buf) {
-    GGML_ASSERT(expert_bytes % sizeof(block_iq3_s) == 0);
-    const int    blocks_per_expert = (int) (expert_bytes / sizeof(block_iq3_s));
-    const size_t total_bytes       = expert_bytes * (size_t) n_expert;
-
-    sycl::event copy_event;
-    SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, data_device, total_bytes)));
-    if (!g_ggml_sycl_use_async_mem_op) {
-        copy_event.wait();
-    }
-
-    const int total_blocks = blocks_per_expert * (int) n_expert;
-    auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-        const int           gb   = gb_;
-        const int           e    = gb / blocks_per_expert;
-        const int           ib   = gb % blocks_per_expert;
-        const block_iq3_s * x    = (const block_iq3_s *) (tmp_buf + (size_t) e * expert_bytes);
-        uint8_t *           base = data_device + (size_t) e * expert_bytes;
-
-        auto * qs_ptr       = base;
-        auto * qh_ptr       = qs_ptr + (QK_K / 4) * blocks_per_expert;
-        auto * signs_ptr    = qh_ptr + (QK_K / 32) * blocks_per_expert;
-        auto * metadata_ptr = signs_ptr + (QK_K / 8) * blocks_per_expert;
-
-        for (int j = 0; j < QK_K / 4; ++j) {
-            qs_ptr[ib * (QK_K / 4) + j] = x[ib].qs[j];
-        }
-        for (int j = 0; j < QK_K / 32; ++j) {
-            qh_ptr[ib * (QK_K / 32) + j] = x[ib].qh[j];
-        }
-        for (int j = 0; j < QK_K / 8; ++j) {
-            signs_ptr[ib * (QK_K / 8) + j] = x[ib].signs[j];
-        }
-
-        uint8_t * metadata = metadata_ptr + ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
-        *(ggml_half *) metadata = x[ib].d;
-        for (int j = 0; j < IQ3S_N_SCALE; ++j) {
-            metadata[sizeof(ggml_half) + j] = x[ib].scales[j];
-        }
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        reorder_event.wait_and_throw();
     }
     return true;
 }
@@ -6265,50 +5887,6 @@ static bool reorder_qw_q3_k(uint8_t * data_device, size_t size, size_t offset, d
             }
             ((sycl::half *) (scales + 12 * nblocks))[ib] = x.d;
         }, stream);
-}
-
-// Reorder each Q3_K expert slice into [qs][hmask][scales][d], the layout reorder_qw_q3_k gives a
-// dense weight, so the dense and MoE readers share it. One kernel for n_expert slices out of tmp_buf.
-static bool reorder_qw_q3_k_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream,
-                                uint8_t * tmp_buf) {
-    GGML_ASSERT(expert_bytes % sizeof(block_q3_K) == 0);
-    const int    blocks_per_expert = (int) (expert_bytes / sizeof(block_q3_K));
-    const size_t total_bytes       = expert_bytes * (size_t) n_expert;
-
-    sycl::event copy_event;
-    SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, data_device, total_bytes)));
-    if (!g_ggml_sycl_use_async_mem_op) {
-        copy_event.wait();
-    }
-
-    const int total_blocks = blocks_per_expert * (int) n_expert;
-    auto reorder_event = stream->parallel_for(total_blocks, [=](auto gb_) {
-        const int          gb   = gb_;
-        const int          e    = gb / blocks_per_expert;
-        const int          ib   = gb % blocks_per_expert;
-        const block_q3_K * x    = (const block_q3_K *) (tmp_buf + (size_t) e * expert_bytes);
-        uint8_t *          base = data_device + (size_t) e * expert_bytes;
-
-        uint8_t * qs_ptr     = base;
-        uint8_t * hmask_ptr  = qs_ptr + (QK_K / 4) * blocks_per_expert;
-        uint8_t * scales_ptr = hmask_ptr + (QK_K / 8) * blocks_per_expert;
-        auto *    d_ptr      = (sycl::half *) (scales_ptr + 12 * blocks_per_expert);
-
-        for (int j = 0; j < QK_K / 4; ++j) {
-            qs_ptr[ib * (QK_K / 4) + j] = x[ib].qs[j];
-        }
-        for (int j = 0; j < QK_K / 8; ++j) {
-            hmask_ptr[ib * (QK_K / 8) + j] = x[ib].hmask[j];
-        }
-        for (int j = 0; j < 12; ++j) {
-            scales_ptr[ib * 12 + j] = x[ib].scales[j];
-        }
-        d_ptr[ib] = x[ib].d;
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        reorder_event.wait_and_throw();
-    }
-    return true;
 }
 
 static bool reorder_qw_q5_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
@@ -6471,68 +6049,14 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
         GGML_ASSERT((size_t) size == (size_t) src0->ne[2] * src0->nb[2]);
         const size_t  expert_bytes = src0->nb[2];
         const int64_t n_expert     = src0->ne[2];
-        auto slice = [&](uint8_t * data, int64_t n, uint8_t * tmp_buf) -> bool {
-            switch (src0->type) {
-                case GGML_TYPE_Q4_K:
-                    return reorder_qw_q4_k_moe(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_Q5_K:
-                    return reorder_qw_q5_k_moe(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_Q6_K:
-                    return reorder_qw_q6_k_moe(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_Q3_K:
-                    return reorder_qw_q3_k_moe(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_IQ3_S:
-                    return reorder_qw_iq3_s_moe(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_IQ4_NL:
-                    return reorder_qw_soa2_moe<block_iq4_nl, QK4_NL / 2>(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_Q8_0:
-                    return reorder_qw_soa2_moe<block_q8_0, QK8_0>(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_IQ3_XXS:
-                    return reorder_qw_soa2_moe<block_iq3_xxs, 3 * (QK_K / 8)>(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_IQ4_XS:
-                    return reorder_qw_iq4_xs_moe(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_Q5_0:
-                    return reorder_qw_q5_0_moe(data, expert_bytes, n, stream, tmp_buf);
-                case GGML_TYPE_IQ2_S:
-                    return reorder_qw_iq2_s_moe(data, expert_bytes, n, stream, tmp_buf);
-                default:
-                    return false;
+        bool reordered = false;
+        fg_visit_type(src0->type, true, [&](auto tag) {
+            using block = typename decltype(tag)::type;
+            if constexpr (fg_soa_layout<block>::use != fg_soa_use::dense_only) {
+                reordered = reorder_qw_moe<block>(data_device, expert_bytes, n_expert, stream);
             }
-        };
-        switch (src0->type) {
-            case GGML_TYPE_MXFP4:
-                return reorder_qw_mxfp4_moe(data_device, src0->nb[2], src0->ne[2], stream);
-            case GGML_TYPE_Q3_K:
-            case GGML_TYPE_Q4_K:
-            case GGML_TYPE_Q5_K:
-            case GGML_TYPE_Q6_K:
-            case GGML_TYPE_IQ3_S:
-            case GGML_TYPE_IQ4_NL:
-            case GGML_TYPE_Q8_0:
-            case GGML_TYPE_IQ3_XXS:
-            case GGML_TYPE_IQ4_XS:
-            case GGML_TYPE_Q5_0:
-            case GGML_TYPE_IQ2_S:
-                break;
-            default:
-                return false;
-        }
-        // each expert slice is reordered on its own, so a few experts at a time give the same bytes
-        int64_t chunk = n_expert;
-        if (g_ggml_sycl_mem_save & GGML_SYCL_MEM_SAVE_REORDER_CHUNK) {
-            chunk = std::clamp<int64_t>((int64_t) (g_ggml_sycl_reorder_chunk_bytes / expert_bytes), 1, n_expert);
-        }
-        sycl_reorder_temp_buffer tmp(stream, (size_t) chunk * expert_bytes);
-        if (!tmp) {
-            GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", __func__,
-                          (size_t) chunk * expert_bytes);
-            return false;
-        }
-        // the queue is in order, so the copy of the next chunk waits for the kernel that reads this one
-        for (int64_t e0 = 0; e0 < n_expert; e0 += chunk) {
-            slice(data_device + e0 * expert_bytes, std::min(chunk, n_expert - e0), static_cast<uint8_t *>(tmp.ptr));
-        }
-        return true;
+        });
+        return reordered;
     }
 
     switch (src0->type) {
