@@ -6588,6 +6588,11 @@ static bool ggml_sycl_match_matvec_epilogue(const ggml_cgraph * cgraph, int i, g
     return true;
 }
 
+bool ggml_sycl_matvec_skips_output(const ggml_cgraph * cgraph, int node_idx) {
+    ggml_sycl_matvec_epi_match m;
+    return ggml_sycl_match_matvec_epilogue(cgraph, node_idx, m, /*any_tokens=*/false);
+}
+
 // {mul_mat(gate), mul_mat(up), GLU} over the standard (non-reorder) weight layout,
 // for quant pairs the reorder kernel does not cover (mixed gate/up types, e.g. UD-Q4_K_XL's
 // iq4_xs gate + q5_K up). Two launches replace five: one shared q8_1 quantization and one

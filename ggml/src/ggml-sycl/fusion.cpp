@@ -839,7 +839,7 @@ bool ggml_sycl_match_rms_norm_gate(const ggml_cgraph * cgraph, int node_idx, ggm
     if (!r.out) {
         return false;
     }
-    // the kernel reads the gate input when it runs: a graph input, or a mat-vec (which no fusion skips) before it.
+    // The kernel reads the gate input, even when the gate ran earlier.
     // An in-place gate that ran earlier has already overwritten that input with its result.
     const ggml_tensor * g  = r.gate->src[0];
     const ggml_tensor * gb = g->view_src ? g->view_src : g;
@@ -854,6 +854,10 @@ bool ggml_sycl_match_rms_norm_gate(const ggml_cgraph * cgraph, int node_idx, ggm
             }
             g_idx = j;
         }
+    }
+    // A fused mat-vec writes the activated gate and leaves its input uninitialized.
+    if (g_idx >= 0 && ggml_sycl_matvec_skips_output(cgraph, g_idx)) {
+        return false;
     }
     if (ggml_sycl_written_between(cgraph, g, g_idx, node_idx)) {
         return false;

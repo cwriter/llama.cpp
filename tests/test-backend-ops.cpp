@@ -7618,12 +7618,15 @@ struct test_fusion_guard : public test_case {
     bool run_whole_graph() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        if (mode == 2) {
-            auto * zw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64);
-            auto * zx   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 4);
-            auto * gate = ggml_sigmoid_inplace(ctx, ggml_mul_mat(ctx, zw, zx));
+        if (mode == 2 || mode == 5) {
+            // The gate runs earlier, either in place or as a mat-vec epilogue that never writes the raw input.
+            const int64_t tokens = mode == 2 ? 4 : 1;
+            auto * zw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 256);
+            auto * zx   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, tokens);
+            auto * z    = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, zw, zx), 64, 4*tokens);
+            auto * gate = mode == 2 ? ggml_sigmoid_inplace(ctx, z) : ggml_sigmoid(ctx, z);
             ggml_build_forward_expand(gf, gate);
-            auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 4);
+            auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 4*tokens);
             auto * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
             return ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w), gate);
         }
@@ -16835,7 +16838,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_siblings(2560, 321, 257, 2));
     // hc_down + hc_inject at decode, odd sizes, the longest row the rows kernel takes, and a batch (not fused)
     test_cases.emplace_back(new test_mul_mat_q8_f32_rows(10240, 320, 4));
-    for (int mode = 2; mode <= 4; ++mode) {
+    for (int mode = 2; mode <= 5; ++mode) {
         test_cases.emplace_back(new test_fusion_guard(mode));
     }
     test_cases.emplace_back(new test_mul_mat_q8_f32_rows(4096, 33, 1));

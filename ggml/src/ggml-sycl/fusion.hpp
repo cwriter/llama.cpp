@@ -36,6 +36,8 @@ bool ggml_sycl_gdn_qk_norm_now(const ggml_tensor * gdn);
 // RMS_NORM at `node_idx` that a matched gated delta net norms itself; returns that net's index, or -1
 int ggml_sycl_gdn_qk_norm_reader(const ggml_cgraph * cgraph, int node_idx);
 
+bool ggml_sycl_matvec_skips_output(const ggml_cgraph * cgraph, int node_idx);
+
 // RMS_NORM at `node_idx` * a row weight * sigmoid or silu of a gate (build_norm_gated), in one kernel
 struct ggml_sycl_norm_gate_match {
     const ggml_tensor * rms   = nullptr;
