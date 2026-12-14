@@ -479,10 +479,17 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         return false;
     }
 
-    // the window reads state and x, the kernel writes the cache: they must not overlap
     const ggml_tensor * state_base = conv_window_base(state);
     const ggml_tensor * x_base     = conv_window_base(xt);
-    if (state_base == cache || x_base == cache) {
+    if (state_base == cache) {
+        // For one token each work-item loads its channel's full state before overwriting the same three values.
+        const ggml_tensor * dst = r.cpy[0]->src[1];
+        if (xt->ne[0] != 1 || r.n_slots != 1 || state->view_offs != dst->view_offs ||
+            !ggml_is_contiguous(state) || !ggml_is_contiguous(dst)) {
+            return false;
+        }
+    }
+    if (x_base == cache || conv_window_base(weights) == cache) {
         return false;
     }
 
@@ -522,6 +529,9 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         r.silu     = cgraph->nodes[r.conv_idx + 1];
         r.last_idx = r.conv_idx + 1;
     } else {
+        return false;
+    }
+    if (r.add && (conv_window_base(r.add->src[0]) == cache || conv_window_base(r.add->src[1]) == cache)) {
         return false;
     }
     if (r.silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.silu)) {

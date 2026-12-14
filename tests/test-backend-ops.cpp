@@ -6073,6 +6073,7 @@ struct test_ssm_conv_window : public test_case {
     const bool    bias;
     const bool    cont;    // tail copied through a cont, as before #31443; qwen4exp now copies the view
     const ggml_type type_w;
+    const bool in_place;
     std::vector<ggml_tensor *> outputs;
 
     std::string op_desc(ggml_tensor * t) override {
@@ -6085,12 +6086,12 @@ struct test_ssm_conv_window : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
 
     std::string vars() override {
-        return VARS_TO_STR8(channels, n_t, n_seqs, n_slots, gather, bias, cont, type_w);
+        return VARS_TO_STR9(channels, n_t, n_seqs, n_slots, gather, bias, cont, type_w, in_place);
     }
 
     test_ssm_conv_window(int64_t channels, int64_t n_t, int64_t n_seqs = 1, int64_t n_slots = 1, bool gather = true,
-            bool bias = false, bool cont = false, ggml_type type_w = GGML_TYPE_F32)
-        : channels(channels), n_t(n_t), n_seqs(n_seqs), n_slots(n_slots), gather(gather), bias(bias), cont(cont), type_w(type_w) {}
+            bool bias = false, bool cont = false, ggml_type type_w = GGML_TYPE_F32, bool in_place = false)
+        : channels(channels), n_t(n_t), n_seqs(n_seqs), n_slots(n_slots), gather(gather), bias(bias), cont(cont), type_w(type_w), in_place(in_place) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t state_cols = 3;
@@ -6103,7 +6104,9 @@ struct test_ssm_conv_window : public test_case {
         ggml_set_name(cache, "cache");
 
         ggml_tensor * state;
-        if (gather) {
+        if (in_place) {
+            state = ggml_view_3d(ctx, cache, state_cols, channels, n_seqs, state_cols * sizeof(float), cache->nb[1], kv_head * cache->nb[1]);
+        } else if (gather) {
             ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
             ggml_set_name(ids, "ids");
             state = ggml_reshape_3d(ctx, ggml_get_rows(ctx, cache, ids), state_cols, channels, n_seqs);
@@ -16515,6 +16518,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_conv_window(256, 13, 2, 3, true, false, true));
     test_cases.emplace_back(new test_ssm_conv_window(10240, 1, 1, 1, true, false, true));
     test_cases.emplace_back(new test_ssm_conv_window(10240, 512));
+    test_cases.emplace_back(new test_ssm_conv_window(10240, 1, 1, 1, false, false, false, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_ssm_conv_window(33, 1, 2, 1, false, true, false, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_ssm_conv_window(33, 13, 2, 1, false, false, false, GGML_TYPE_F32, true));
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)
@@ -20324,7 +20330,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1})); // generate
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1}, true));  // prefill
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}, true));  // generate
-    test_cases.emplace_back(new test_ssm_conv_window(10240, 1));    // qwen4exp generate
+    test_cases.emplace_back(new test_ssm_conv_window(10240, 1, 1, 1, false, false, false, GGML_TYPE_F32, true)); // qwen4exp generate
     test_cases.emplace_back(new test_ssm_conv_window(10240, 512));  // qwen4exp prefill
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 48, 1, 512, 1)); // prefill
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 48, 1, 1,   1)); // generate
