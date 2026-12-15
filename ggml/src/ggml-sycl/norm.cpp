@@ -414,8 +414,15 @@ static void rms_norm_f32_launch(const float* x, float* dst, const int ncols, con
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+        int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
         assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+        // the float4 path gives each work-item ncols/4 elements: size the group to cover them instead of
+        // using the device maximum, which left half of a 1024 group idle at 2048 columns. Rounded up to
+        // WARP_SIZE * WARP_SIZE so the second reduction stage reads only written partials
+        if (ncols % 4 == 0) {
+            constexpr int step = WARP_SIZE * WARP_SIZE;
+            work_group_size    = std::min(work_group_size, (ncols / 4 + step - 1) / step * step);
+        }
         const sycl::range<3> block_dims(1, 1, work_group_size);
         stream->submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE),

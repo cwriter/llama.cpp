@@ -800,7 +800,7 @@ template <int MR> struct gg_esimd_a<block_iq3_xxs, MR> {
 // T is the dpas operand type, sycl::half or bfloat16: the type B is packed in. A is decoded straight
 // into T, so a bf16 A is the f32 decode rounded once, at the cost of an f16 one. AOS: the weight
 // is in the canonical block layout rather than the reorder (SoA) one. A: the gg_arch built for.
-template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct grouped_gemm_esimd_kernel {
+template <typename block_q_t, int KS, typename T, bool AOS, typename A, bool share = false> struct grouped_gemm_esimd_kernel {
     using F = gg_esimd_a<block_q_t, A::MR>;
 
     const char *              src0_dd;
@@ -831,9 +831,15 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
         constexpr int NT = BN / NW;
 
         if constexpr (F::slm_bytes > 0) {
-            // the format's lookup table; a work-group is one thread, so nothing else writes it
             slm_init<F::slm_bytes>();
-            F::init_slm();
+            if constexpr (share) {
+                if (it.get_local_id(0) == 0) {
+                    F::init_slm();
+                }
+                barrier();
+            } else {
+                F::init_slm();
+            }
         }
 
         const int mblocks = M / MR;
@@ -1258,14 +1264,23 @@ template <typename block_q_t, typename T, bool AOS, typename A>
 static void grouped_gemm_esimd_launch(const char * src0_dd, size_t expert_stride, const ggml_sycl_gg_tile * tiles,
                                       const T * packed, float * dst, int M, int Npad, int K, bool tight,
                                       const ggml_sycl_gg_rows & dst_rows, int64_t n_tiles, dpct::queue_ptr stream) {
-    const sycl::nd_range<1> range((size_t) n_tiles * (M / A::MR), 1);
+    const size_t count = (size_t) n_tiles * (M / A::MR);
+    const sycl::nd_range<1> range(count, 1);
     if (ggml_sycl_grouped_gemm_esimd_mode() == 2) {
         stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, GGML_SYCL_GG_KSPLIT, T, AOS, A>{
                                         src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, tight, dst_rows });
-    } else {
-        stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, 1, T, AOS, A>{
-                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, tight, dst_rows });
+        return;
     }
+    // Share a 1 KiB IQ lookup table across eight independent output tiles.
+    if constexpr (A::NW == 16 && std::is_same_v<T, sycl::half> && gg_esimd_a<block_q_t, A::MR>::slm_bytes == 1024) {
+        if (count % 8 == 0) {
+            stream->parallel_for(sycl::nd_range<1>(count, 8), grouped_gemm_esimd_kernel<block_q_t, 1, T, AOS, A, true>{
+                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, tight, dst_rows });
+            return;
+        }
+    }
+    stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, 1, T, AOS, A>{
+                                    src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, tight, dst_rows });
 }
 
 template <int NW> using gg_arch_of = std::conditional_t<NW == 16, gg_xe2, gg_xehpg>;

@@ -3,6 +3,7 @@
 #include "fill.hpp"
 #include "kq-mask-bits.hpp"
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
+#include <type_traits>
 
 namespace mx = sycl::ext::oneapi::experimental::matrix;
 
@@ -339,10 +340,6 @@ static void lightning_indexer_vec_sycl(
 static constexpr int LI_XMX_TM     = 8;
 static constexpr int LI_XMX_TN     = 16;
 static constexpr int LI_XMX_TK     = 16;
-static constexpr int LI_XMX_SG     = 4;
-static constexpr int LI_XMX_KEYS   = LI_XMX_SG * LI_XMX_TN;
-static constexpr int LI_XMX_TOK    = 4 * LI_XMX_TM;
-static constexpr int LI_XMX_WG_TOK = 4 * LI_XMX_TOK;
 static_assert(LI_XMX_TN == WARP_SIZE, "the epilogue maps one lane to one key");
 
 static bool li_xmx_supported(queue_ptr stream) {
@@ -375,6 +372,13 @@ static void lightning_indexer_xmx_sycl(
         size_t nbm1, size_t nbm3, bool mbits,
         size_t nb1, size_t nb3,
         queue_ptr stream) {
+
+    // Smaller tiles give the gathered Q8_0 indexer more independent work-groups per query batch.
+    constexpr bool compact = std::is_same_v<KA, li_k_gather_q8_0> && std::is_same_v<Weight, ggml_sycl_value_reader<float, true>>;
+    constexpr int LI_XMX_SG     = compact ? 2 : 4;
+    constexpr int LI_XMX_KEYS   = LI_XMX_SG * LI_XMX_TN;
+    constexpr int LI_XMX_TOK    = (compact ? 2 : 4) * LI_XMX_TM;
+    constexpr int LI_XMX_WG_TOK = (compact ? 2 : 4) * LI_XMX_TOK;
 
     // q as f16 [stream][head][token][embd], tokens padded with zeros to whole tiles
     const int n_batch_pad = (n_batch + LI_XMX_TOK - 1) / LI_XMX_TOK * LI_XMX_TOK;

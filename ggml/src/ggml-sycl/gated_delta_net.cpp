@@ -629,7 +629,6 @@ namespace gdn_mx = sycl::ext::oneapi::experimental::matrix;
 static constexpr int GDN_XMX_TM = 8;
 static constexpr int GDN_XMX_TN = 16;
 static constexpr int GDN_XMX_TK = 16;
-static constexpr int GDN_XMX_SG = 4;
 static constexpr int GDN_LD     = 8;  // rows whose global loads stage 2 issues together
 static constexpr int GDN_WY_PARTS = 4;  // XMX stage 2: items per state column
 
@@ -999,6 +998,7 @@ static void gdn_chunk_pass_xmx_launch(dpct::queue_ptr stream, const gdn_chunk_ar
     constexpr int TN = GDN_XMX_TN;
     constexpr int TM = GDN_XMX_TM;
     constexpr int TK = GDN_XMX_TK;
+    constexpr int GDN_XMX_SG = S_v == 128 ? 16 : 4;
     constexpr int NI = GDN_XMX_SG * WARP_SIZE;
     static_assert(S_v % TK == 0 && C % TK == 0 && C % TM == 0 && S_v % TM == 0, "whole tiles");
 
