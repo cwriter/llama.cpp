@@ -583,7 +583,7 @@ static void qsa_union_fa(ggml_backend_sycl_context & ctx, const qsa_union_args &
 // ---------------------------------------------------------------------------------------------
 
 bool ggml_sycl_qsa_sparse_fa_supported(const ggml_tensor * fa) {
-    if (!fa || fa->op != GGML_OP_FLASH_ATTN_EXT) {
+    if (!fa || fa->op != GGML_OP_FLASH_ATTN_EXT || fa->src[5]) {
         return false;
     }
     const ggml_tensor * Q    = fa->src[0];
