@@ -19207,6 +19207,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_ffn_reduce(t, 512, 256, 16, 4, 64, GGML_TYPE_Q5_0));
         test_cases.emplace_back(new test_moe_ffn_reduce(t, 2048, 512, 32, 8, 96, GGML_TYPE_Q5_0));
     }
+    // every format of the paired gate/up GEMM (and of the int8 path with GGML_SYCL_MMID_INT8), and the mixes of
+    // Qwen3.8-Flash-Next UD-IQ4_XS (IQ3_XXS gate/up with Q5_0 or IQ4_NL down) and an int8 format into a down type
+    // without the int8 decode
+    for (ggml_type t : { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0,
+                         GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+                         GGML_TYPE_Q6_K }) {
+        for (int nt : { 32, 96 }) {
+            test_cases.emplace_back(new test_moe_ffn_reduce(t, 512, 256, 16, 4, nt));
+        }
+    }
+    for (ggml_type td : { GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q6_K }) {
+        test_cases.emplace_back(new test_moe_ffn_reduce(GGML_TYPE_IQ3_XXS, 512, 256, 16, 4, 64, td));
+        test_cases.emplace_back(new test_moe_ffn_reduce(GGML_TYPE_IQ3_XXS, 2048, 512, 32, 8, 96, td));
+    }
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
@@ -19877,10 +19891,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         true, 512, 10, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 512, 10, false, 2560, 1, 640));
     // the XMX dequant-GEMM range of the iq4 formats (Qwen3 MoE shapes)
-    for (ggml_type t : { GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
+    for (ggml_type t : { GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_XXS }) {
         for (int nt : { 512, 2048 }) {
             test_cases.emplace_back(new test_moe_ffn_reduce(t, 2048, 512, 256, 8, nt));
         }
+    }
+    for (int nt : { 512, 2048 }) {
+        test_cases.emplace_back(new test_moe_ffn_reduce(GGML_TYPE_IQ3_XXS, 2048, 512, 256, 8, nt, GGML_TYPE_Q5_0));
     }
     for (ggml_type t : { GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
         for (int n : { 128, 512, 2048 }) {
