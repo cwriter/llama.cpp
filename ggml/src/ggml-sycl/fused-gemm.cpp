@@ -2392,6 +2392,27 @@ static fg_arms fg_pick_arms(bool reordered) {
     return r;
 }
 
+// The joint_matrix arms of one weight format and layout (grouped_gemm_launcher::jm_tile). Declared here,
+// defined only in the fused-gemm-part-N.cpp translation units (GGML_SYCL_FG_PART): with the default
+// per-source device code split every translation unit is its own set of device images, so the ~3000
+// grouped kernels compile as GGML_SYCL_FG_PARTS images in parallel instead of as a few huge ones that
+// ocloc takes ~20 minutes each on. fg_part_of() assigns a format to its part.
+template <typename S> struct grouped_gemm_launcher;
+template <typename S, typename block_q_t, bool reordered> void fg_grouped_jm_launch(const grouped_gemm_launcher<S> & l);
+
+static constexpr int GGML_SYCL_FG_PARTS = 8;
+
+// position of the format in GGML_SYCL_FG_TYPES, round robin over the parts
+template <typename B> constexpr int fg_part_of() {
+    int i = 0, r = -1;
+#define FG_PART_INDEX(name, block, ...) \
+    if (std::is_same_v<B, block> && r < 0) { r = i; }      \
+    ++i;
+    GGML_SYCL_FG_TYPES(FG_PART_INDEX)
+#undef FG_PART_INDEX
+    return r % GGML_SYCL_FG_PARTS;
+}
+
 template <typename S> struct grouped_gemm_launcher {
     const char *              src0_dd;
     size_t                    expert_stride;
@@ -2511,6 +2532,11 @@ template <typename S> struct grouped_gemm_launcher {
                 return;
             }
         }
+        fg_grouped_jm_launch<S, block_q_t, reordered>(*this);
+    }
+
+    // the joint_matrix kernel of the format, by arm; instantiated in the format's part (fg_part_of)
+    template <typename block_q_t, bool reordered> void jm_tile() const {
         if constexpr (!fg_is_tuned<S>()) {
             launch_c<block_q_t, reordered, S::SG_ROWS, false, false, false, false, false, false, false, false>();
         } else if (arms.mrows == FG_HUGE_ROWS) {
@@ -2531,6 +2557,38 @@ template <typename S> struct grouped_gemm_launcher {
         }
     }
 };
+
+#if defined(GGML_SYCL_FG_PART)
+template <typename S, typename block_q_t, bool reordered> void fg_grouped_jm_launch(const grouped_gemm_launcher<S> & l) {
+    l.template jm_tile<block_q_t, reordered>();
+}
+
+// The instances run() can ask for (every combination, both layouts, the operand types the format holds),
+// for the formats of this part. The stores to a volatile keep them: never called.
+#define FG_PART_FN2(n) ggml_sycl_fg_part_instances_##n
+#define FG_PART_FN(n)  FG_PART_FN2(n)
+void FG_PART_FN(GGML_SYCL_FG_PART)();
+void FG_PART_FN(GGML_SYCL_FG_PART)() {
+    static void * volatile keep;
+    for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
+        fg_visit_combo(idx, [&](auto s) {
+            using S = decltype(s);
+            auto add = [&](auto tag) {
+                using T = decltype(tag);
+                if constexpr (fg_part_of<typename T::type>() == GGML_SYCL_FG_PART &&
+                              fg_mode_holds_src0(S::EA::mode, T::src)) {
+                    keep = (void *) &fg_grouped_jm_launch<S, typename T::type, T::reordered>;
+                }
+            };
+#define FG_PART_ADD(name, block, ...)            \
+            fg_visit_layout<block>(false, add);  \
+            fg_visit_layout<block>(true, add);
+            GGML_SYCL_FG_TYPES(FG_PART_ADD)
+#undef FG_PART_ADD
+        });
+    }
+}
+#else // the main translation unit
 
 template <typename S>
 static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
@@ -3435,3 +3493,5 @@ bool ggml_sycl_small_gemm_f32(const float * a, const float * b, float * dst, int
     }
     return true;
 }
+
+#endif // GGML_SYCL_FG_PART
