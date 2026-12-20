@@ -1393,3 +1393,529 @@ GGML_SYCL_FG_ESIMD_TYPES(GG_DENSE_TYPES)
 #endif // GGML_SYCL_FG_BUILD_SG(16)
 
 #undef GG_ESIMD_INSTANCE_T
+
+// ---------------------------------------------------------------------------------------------------------------
+// int8 XMX variant of the grouped GEMM for the iq4 formats (GGML_SYCL_MMID_INT8, prototype).
+//
+// The iq4 codes decode straight to the int8 dpas A operand (iq4nl_codes_to_int8), with no conversion and no
+// per-value scale. B is src1 quantized per 32 values of a column, as q8_0: [K/4][Npad] dwords of 4 int8 along k,
+// and one f32 scale per (k step, column). One k step is one int8 dpas per row group and column tile (8 x 16 x 32),
+// whose int32 result is scaled by the row's weight scale times the column's activation scale into the f32
+// accumulator. Xe2 / Xe-HPC only (2D block loads, dpas width 16).
+// SPAN: k values per B scale. 32 rescales every k step (GGML_SYCL_MMID_INT8=1). 256 (=2) defers it: B has one scale
+// per column and 256 k, so within a span only the weight scale changes. iq4_xs: its 6-bit sub-scale (ls - 32) is an
+// integer and folds into an int32 sum, S += p * (ls - 32), and its d is per superblock, so the f32 rescale runs once
+// a superblock: acc += S * d[row] * db[col]. iq4_nl: d is per k step, so T += p * d[row] in f32 each step and the
+// column scale once a span: acc += T * db[col]. |S| <= 127 * 127 * 32 * 8 < 2^31.
+template <typename block_q_t, bool AOS, int SPAN = 32> struct grouped_gemm_int8_esimd_kernel {
+    using A = gg_xe2;
+    using F = gg_esimd_a<block_q_t, A::MR>;
+
+    const char *              src0_dd;
+    size_t                    expert_stride;
+    const ggml_sycl_gg_tile * tiles;
+    const uint32_t *          bq;
+    const float *             bd;
+    float *                   dst;
+    int                       M;
+    int                       Npad;
+    int                       K;
+    bool                      tight;
+    ggml_sycl_gg_rows         dst_rows;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        if constexpr (fg_built<A::NW>()) {
+            run(it);
+        }
+    }
+
+    // the int8 A operand of row group g: [row][32 k], the low nibbles' 16 values then the high nibbles'
+    template <int g, typename Q> static ESIMD_INLINE sycl::ext::intel::esimd::simd<int8_t, GG_RC * GG_QK> a_int8(Q q) {
+        using namespace sycl::ext::intel::esimd;
+        constexpr int          RC = GG_RC;
+        simd<uint32_t, RC * 4> qg = q.template select<RC * 4, 1>(g * RC * 4);
+        simd<uint32_t, RC * 4> lo, hi;
+        iq4nl_codes_to_int8(qg, lo, hi);
+        simd<uint32_t, RC * 8> a;
+        auto                   am = a.template bit_cast_view<uint32_t, RC, 8>();
+        am.template select<RC, 1, 4, 1>(0, 0) = lo.template bit_cast_view<uint32_t, RC, 4>();
+        am.template select<RC, 1, 4, 1>(0, 4) = hi.template bit_cast_view<uint32_t, RC, 4>();
+        return a.template bit_cast_view<int8_t>();
+    }
+
+    ESIMD_INLINE void run(sycl::nd_item<1> it) const {
+        using namespace sycl::ext::intel::esimd;
+        namespace xmx = ggml_sycl_xmx::esimd;
+        constexpr int MR  = A::MR;
+        constexpr int NW  = A::NW;
+        constexpr int RC  = GG_RC;
+        constexpr int RG  = MR / RC;
+        constexpr int BN  = GGML_SYCL_GG_BN;
+        constexpr int NT  = BN / NW;
+        constexpr int KPB = F::qk / GG_QK;
+
+        const int mblocks = M / MR;
+        const int gid     = it.get_global_id(0);
+        const int t       = gid / mblocks;
+        const int m0      = (gid % mblocks) * MR;
+
+        const ggml_sycl_gg_tile tile = tiles[t];
+        if (tile.n1 <= tile.n0) {
+            return;
+        }
+        const int b0 = tight ? tile.n0 : t * BN;
+
+        const int                                 bpr = K / F::qk;
+        const gg_esimd::slice<MR, typename A::HW> sl  = { (const uint8_t *) src0_dd + (size_t) tile.expert * expert_stride,
+                                                          M, bpr, M * bpr, m0, AOS, (int) sizeof(block_q_t) };
+        const int      nstep = K / GG_QK;
+        const unsigned bw    = (unsigned) Npad * 4; // bytes of one packed B row (4 k a dword)
+
+        simd<float, RC * NW> acc[RG][NT];
+#pragma unroll
+        for (int g = 0; g < RG; ++g) {
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                acc[g][nt] = 0.0f;
+            }
+        }
+
+        const int          ncols = tile.n1 - tile.n0;
+        simd_mask<BN>      cm    = simd<int32_t, BN>(0, 1) < ncols;
+        simd<int32_t, BN>  i1 = 0, i2 = 0, r1 = 0;
+        simd<float, BN>    wt = 0.0f;
+        if (dst_rows.map) {
+            const int32_t *    mp = (const int32_t *) (dst_rows.map + tile.n0);
+            simd<uint32_t, BN> mo(0, sizeof(mmid_row_mapping));
+            i1 = gather<int32_t, BN>(mp, mo, cm);
+            i2 = gather<int32_t, BN>(mp + 1, mo, cm);
+            r1 = i1 % simd<int32_t, BN>((int32_t) dst_rows.ne1);
+            if (dst_rows.w) {
+                simd<uint32_t, BN> wo = simd<uint32_t, BN>(i1) * (uint32_t) dst_rows.w_nb1 +
+                                        simd<uint32_t, BN>(i2) * (uint32_t) dst_rows.w_nb2;
+                wt = gather<float, BN>((const float *) dst_rows.w, wo, cm);
+            }
+        }
+
+        constexpr int  KPS = SPAN / GG_QK; // k steps a B scale
+        constexpr bool XS  = std::is_same_v<block_q_t, block_iq4_xs>;
+        static_assert(SPAN == GG_QK || !XS || SPAN == QK_K, "iq4_xs folds its sub-scales over exactly one superblock");
+        // the sums before the deferred rescale (SPAN > 32): int32 for iq4_xs, f32 for iq4_nl
+        using part_t = std::conditional_t<XS, int32_t, float>;
+        simd<part_t, RC * NW> part[SPAN > GG_QK ? RG : 1][SPAN > GG_QK ? NT : 1];
+
+        typename F::sb_t sb;
+        for (int kb = 0; kb < nstep; ++kb) {
+            const int j = kb % KPB;
+            if (j == 0) {
+                F::load_sb(sb, sl, kb / KPB);
+            }
+            typename F::raw r;
+            F::load(r, sb, sl, kb, j);
+
+            // B: 8 dword rows (32 k) x NW columns per tile
+            simd<uint32_t, 8 * NW> b[NT];
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                b[nt] = xmx::load_2d<typename A::HW, uint32_t, NW, 8>(bq, bw - 1, K / 4 - 1, bw - 1, b0 + nt * NW, kb * 8);
+            }
+            const int js = kb % KPS;
+
+            if constexpr (SPAN == GG_QK) {
+                simd<float, NW> db[NT];
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    db[nt] = block_load<float, NW>(bd + (size_t) kb * Npad + b0 + nt * NW, overaligned_tag<64>{});
+                }
+                simd<float, MR> da = r.d;
+                auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
+                    constexpr int            g   = decltype(gc)::value;
+                    simd<int8_t, RC * GG_QK> a8  = a_int8<g>(r.q);
+                    simd<float, RC>          dg  = da.template select<RC, 1>(g * RC);
+                    simd<float, RC * NW>     dar = dg.template replicate_vs_w_hs<RC, 1, NW, 0>(0);
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        simd<int8_t, 32 * NW>  b8 = b[nt].template bit_cast_view<int8_t>();
+                        simd<int32_t, RC * NW> p  = xmx::dpas<8, RC, int32_t>(b8, a8);
+                        acc[g][nt] += simd<float, RC * NW>(p) * (dar * db[nt].template replicate<RC>());
+                    }
+                };
+                gg_esimd::static_for<0, RG>::run(row_group);
+            } else {
+                if (js == 0) {
+#pragma unroll
+                    for (int g = 0; g < RG; ++g) {
+#pragma unroll
+                        for (int nt = 0; nt < NT; ++nt) {
+                            part[g][nt] = 0;
+                        }
+                    }
+                }
+                // the weight scale of this k step: iq4_xs the integer sub-scale, iq4_nl d
+                simd<part_t, MR> ws;
+                if constexpr (XS) {
+                    ws = simd<int32_t, MR>(((sb.sl >> (4 * j)) & 0xf) | (((sb.sh >> (2 * j)) & 3) << 4)) - 32;
+                } else {
+                    ws = r.d;
+                }
+                auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
+                    constexpr int            g   = decltype(gc)::value;
+                    simd<int8_t, RC * GG_QK> a8  = a_int8<g>(r.q);
+                    simd<part_t, RC>         wg  = ws.template select<RC, 1>(g * RC);
+                    simd<part_t, RC * NW>    wr  = wg.template replicate_vs_w_hs<RC, 1, NW, 0>(0);
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        simd<int8_t, 32 * NW>  b8 = b[nt].template bit_cast_view<int8_t>();
+                        simd<int32_t, RC * NW> p  = xmx::dpas<8, RC, int32_t>(b8, a8);
+                        part[g][nt] += simd<part_t, RC * NW>(p) * wr;
+                    }
+                };
+                gg_esimd::static_for<0, RG>::run(row_group);
+                if (js == KPS - 1) {
+                    simd<float, MR> dsb;
+                    if constexpr (XS) {
+                        dsb = sb.d;
+                    }
+#pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        simd<float, NW> db = block_load<float, NW>(bd + (size_t) (kb / KPS) * Npad + b0 + nt * NW,
+                                                                   overaligned_tag<64>{});
+                        simd<float, RC * NW> dbr = db.template replicate<RC>();
+#pragma unroll
+                        for (int g = 0; g < RG; ++g) {
+                            if constexpr (XS) {
+                                simd<float, RC> dg = dsb.template select<RC, 1>(g * RC);
+                                acc[g][nt] += simd<float, RC * NW>(part[g][nt]) *
+                                              (dbr * dg.template replicate_vs_w_hs<RC, 1, NW, 0>(0));
+                            } else {
+                                acc[g][nt] += part[g][nt] * dbr;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < BN; ++c) {
+            if (c >= ncols) {
+                continue;
+            }
+            simd<float, MR> col;
+#pragma unroll
+            for (int g = 0; g < RG; ++g) {
+                col.template select<RC, 1>(g * RC) = acc[g][c / NW].template select<RC, NW>(c % NW);
+            }
+            const int n = tile.n0 + c;
+            if (dst_rows.map) {
+                if (dst_rows.w) {
+                    float * out = (float *) (dst_rows.base + i2[c] * dst_rows.nb2) + m0;
+                    simd<uint32_t, 16> off(0, sizeof(float));
+#pragma unroll
+                    for (int u = 0; u < MR / 16; ++u) {
+                        atomic_update<atomic_op::fadd, float, 16>(out + u * 16, off,
+                                                                  col.template select<16, 1>(u * 16) * (float) wt[c]);
+                    }
+                } else {
+                    float * out = (float *) (dst_rows.base + (size_t) r1[c] * dst_rows.nb1 + i2[c] * dst_rows.nb2) + m0;
+                    block_store<float, MR>(out, col, element_aligned_tag{});
+                }
+            } else {
+                block_store<float, MR>(dst + (size_t) n * M + m0, col, element_aligned_tag{});
+            }
+        }
+    }
+
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// The paired gate/up GEMM of the fused MoE chain on the int8 XMX path (gate_up_esimd_kernel's work split: two threads
+// a work-group, one per product, the up thread's accumulators to the gate thread through SLM). B is the int8 B of the
+// grouped int8 GEMM (span 32). The gate thread's epilogue computes silu(gate) * up for its MR = 32 output rows, which
+// are exactly one 32-value k step of the down GEMM's input, and stores it as the down GEMM's B:
+//   Q8:  quantized per column in registers (amax / 127 over the 32 rows), [F/4][Npad] dwords and [F/32][Npad] scales,
+//        the layout grouped_gemm_pack_b_q8 writes, for an int8 down GEMM
+//   !Q8: f16 [F/2][Npad][2], gate_up_esimd_kernel's output, for an f16 down GEMM
+// Columns past the tile's routes are 0.
+template <typename block_q_t, bool AOS, bool Q8> struct gate_up_int8_esimd_kernel {
+    using A = gg_xe2;
+    using F = gg_esimd_a<block_q_t, A::MR>;
+    static constexpr int X_SIZE = GG_MR * GGML_SYCL_GG_BN * sizeof(float);
+
+    const char *              gate;
+    const char *              up;
+    size_t                    expert_stride;
+    const ggml_sycl_gg_tile * tiles;
+    const uint32_t *          bq;
+    const float *             bd;
+    void *                    out_q;  // Q8: dwords; else f16 pairs
+    float *                   out_d;  // Q8: scales
+    int                       FR;     // rows of each product
+    int                       K;
+    int                       Npad;
+    bool                      merged;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        if constexpr (fg_built<A::NW>()) {
+            run(it);
+        }
+    }
+
+    ESIMD_INLINE void run(sycl::nd_item<1> it) const {
+        using namespace sycl::ext::intel::esimd;
+        namespace xmx = ggml_sycl_xmx::esimd;
+        constexpr int MR  = A::MR;
+        constexpr int NW  = A::NW;
+        constexpr int RC  = GG_RC;
+        constexpr int RG  = MR / RC;
+        constexpr int BN  = GGML_SYCL_GG_BN;
+        constexpr int NT  = BN / NW;
+        constexpr int KPB = F::qk / GG_QK;
+        static_assert(MR == 32, "the epilogue quantizes one 32-row down k step a thread");
+
+        slm_init<X_SIZE>();
+        const int q       = it.get_local_id(0); // 0 gate, 1 up
+        const int mblocks = FR / MR;
+        const int w       = it.get_group(0);
+        const int t       = w / mblocks;
+        const int m0      = (w % mblocks) * MR;
+
+        const ggml_sycl_gg_tile tile = tiles[t];
+        if (tile.n1 <= tile.n0) {
+            return;
+        }
+        const int b0 = t * BN;
+
+        const int    bpr  = K / F::qk;
+        const int    rows = merged ? 2 * FR : FR;
+        const char * base = q == 0 ? gate : up;
+        const gg_esimd::slice<MR, typename A::HW> sl = { (const uint8_t *) base + (size_t) tile.expert * expert_stride,
+                                                         rows, bpr, rows * bpr, m0 + (merged && q == 1 ? FR : 0), AOS,
+                                                         (int) sizeof(block_q_t) };
+        const unsigned bw    = (unsigned) Npad * 4;
+        const int      nstep = K / GG_QK;
+
+        simd<float, RC * NW> acc[RG][NT];
+#pragma unroll
+        for (int g = 0; g < RG; ++g) {
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                acc[g][nt] = 0.0f;
+            }
+        }
+        typename F::sb_t sb;
+        for (int kb = 0; kb < nstep; ++kb) {
+            const int j = kb % KPB;
+            if (j == 0) {
+                F::load_sb(sb, sl, kb / KPB);
+            }
+            typename F::raw r;
+            F::load(r, sb, sl, kb, j);
+            simd<uint32_t, 8 * NW> b[NT];
+            simd<float, NW>        db[NT];
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                b[nt]  = xmx::load_2d<typename A::HW, uint32_t, NW, 8>(bq, bw - 1, K / 4 - 1, bw - 1, b0 + nt * NW, kb * 8);
+                db[nt] = block_load<float, NW>(bd + (size_t) kb * Npad + b0 + nt * NW, overaligned_tag<64>{});
+            }
+            simd<float, MR> da = r.d;
+            auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
+                constexpr int            g   = decltype(gc)::value;
+                simd<int8_t, RC * GG_QK> a8  = grouped_gemm_int8_esimd_kernel<block_q_t, AOS>::template a_int8<g>(r.q);
+                simd<float, RC>          dg  = da.template select<RC, 1>(g * RC);
+                simd<float, RC * NW>     dar = dg.template replicate_vs_w_hs<RC, 1, NW, 0>(0);
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    simd<int8_t, 32 * NW>  b8 = b[nt].template bit_cast_view<int8_t>();
+                    simd<int32_t, RC * NW> p  = xmx::dpas<8, RC, int32_t>(b8, a8);
+                    acc[g][nt] += simd<float, RC * NW>(p) * (dar * db[nt].template replicate<RC>());
+                }
+            };
+            gg_esimd::static_for<0, RG>::run(row_group);
+        }
+
+        if (q == 1) {
+#pragma unroll
+            for (int g = 0; g < RG; ++g) {
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    slm_block_store<float, RC * NW>((g * NT + nt) * RC * NW * 4, acc[g][nt]);
+                }
+            }
+        }
+        barrier();
+        if (q == 1) {
+            return;
+        }
+
+        // silu(g) * u as [row][column], columns past the routes 0
+        const int     ncols = tile.n1 - tile.n0;
+        simd_mask<BN> cm    = simd<int32_t, BN>(0, 1) < ncols;
+        simd<float, MR * BN> v;
+        auto                 vm = v.template bit_cast_view<float, MR, BN>();
+#pragma unroll
+        for (int g = 0; g < RG; ++g) {
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                simd<float, RC * NW> gt = acc[g][nt];
+                simd<float, RC * NW> u  = slm_block_load<float, RC * NW>((g * NT + nt) * RC * NW * 4);
+                simd<float, RC * NW> sv = gt / (1.0f + exp(-gt)) * u;
+                vm.template select<RC, 1, NW, 1>(g * RC, nt * NW) = sv.template bit_cast_view<float, RC, NW>();
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < MR; ++r) {
+            simd<float, BN> row = v.template select<BN, 1>(r * BN);
+            row.merge(simd<float, BN>(0.0f), !cm);
+            v.template select<BN, 1>(r * BN) = row;
+        }
+        if constexpr (Q8) {
+            simd<float, BN> amax = 0.0f;
+#pragma unroll
+            for (int r = 0; r < MR; ++r) {
+                simd<float, BN> x = v.template select<BN, 1>(r * BN);
+                amax = max(amax, sycl::ext::intel::esimd::abs<float, BN>(x));
+            }
+            simd<float, BN> d  = amax * (1.0f / 127.0f);
+            simd<float, BN> id = 0.0f;
+            id.merge(1.0f / d, d != 0.0f);
+            uint32_t * oq = (uint32_t *) out_q;
+            const int  kq = m0 / 32; // the down GEMM's k step
+#pragma unroll
+            for (int wd = 0; wd < 8; ++wd) {
+                simd<uint32_t, BN> dw = 0;
+#pragma unroll
+                for (int bb = 0; bb < 4; ++bb) {
+                    simd<float, BN>   x  = v.template select<BN, 1>((4 * wd + bb) * BN);
+                    simd<float, BN>   xs = x * id;
+                    // round half away from zero, as sycl::round in the packs
+                    simd<float, BN>   ra = xs + 0.5f;
+                    ra.merge(xs - 0.5f, xs < 0.0f);
+                    simd<int32_t, BN> qi = ra;
+                    dw |= (simd<uint32_t, BN>(qi) & 0xffu) << (8 * bb);
+                }
+                block_store<uint32_t, BN>(oq + ((size_t) kq * 8 + wd) * Npad + b0, dw, overaligned_tag<16>{});
+            }
+            block_store<float, BN>(out_d + (size_t) kq * Npad + b0, d, overaligned_tag<16>{});
+        } else {
+            uint32_t * out = (uint32_t *) out_q;
+#pragma unroll
+            for (int pr = 0; pr < MR / 2; ++pr) {
+                simd<float, BN>        lo = v.template select<BN, 1>((2 * pr) * BN);
+                simd<float, BN>        hi = v.template select<BN, 1>((2 * pr + 1) * BN);
+                simd<sycl::half, 2 * BN> hv;
+                hv.template select<BN, 2>(0) = lo;
+                hv.template select<BN, 2>(1) = hi;
+                block_store<uint32_t, BN>(out + (size_t) (m0 / 2 + pr) * Npad + b0, hv.template bit_cast_view<uint32_t>(),
+                                          element_aligned_tag{});
+            }
+        }
+    }
+
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+static int ggml_sycl_grouped_gemm_int8_mode() {
+    static const int mode = ggml_sycl_get_env("GGML_SYCL_MMID_INT8", 0);
+    return mode;
+}
+
+template <typename F> static bool gg_int8_visit(ggml_type type, F && f) {
+    switch (type) {
+        case GGML_TYPE_IQ4_NL: f((block_iq4_nl *) nullptr); return true;
+        case GGML_TYPE_IQ4_XS: f((block_iq4_xs *) nullptr); return true;
+        default:               return false;
+    }
+}
+
+int ggml_sycl_grouped_gemm_int8_span() {
+    return ggml_sycl_grouped_gemm_int8_mode() == 2 ? 256 : 32;
+}
+
+bool ggml_sycl_grouped_gemm_int8_ok(ggml_type type, const char * src0_dd, size_t expert_stride, int M, int K,
+                                    int Npad, bool reordered) {
+#if GGML_SYCL_FG_BUILD_SG(16)
+    if (ggml_sycl_grouped_gemm_int8_mode() == 0 || Npad % 16 != 0) {
+        return false;
+    }
+    bool ok = false;
+    gg_int8_visit(type, [&](auto * blk) {
+        using block_q_t = std::remove_pointer_t<decltype(blk)>;
+        ok = (ggml_sycl_grouped_gemm_int8_mode() != 2 || K % 256 == 0) &&
+             (!reordered || fg_block_traits<block_q_t>::reorder) &&
+             grouped_gemm_esimd_shape_ok<block_q_t, gg_xe2>(M, K, reordered) &&
+             gg_esimd_weights_ok(src0_dd, expert_stride, reordered);
+    });
+    return ok;
+#else
+    (void) type; (void) src0_dd; (void) expert_stride; (void) M; (void) K; (void) Npad; (void) reordered;
+    return false;
+#endif
+}
+
+bool ggml_sycl_gate_up_int8(ggml_type type, const char * gate, const char * up, size_t expert_stride,
+                            const ggml_sycl_gg_tile * tiles, const uint32_t * bq, const float * bd, void * out_q,
+                            float * out_d, int F, int K, int Npad, bool merged, bool reordered, int64_t n_tiles,
+                            dpct::queue_ptr stream) {
+#if GGML_SYCL_FG_BUILD_SG(16)
+    if (F % GG_MR != 0 || (uintptr_t) bq % 64 != 0 || (uintptr_t) bd % 64 != 0 || (uintptr_t) out_q % 64 != 0 ||
+        (out_d && (uintptr_t) out_d % 64 != 0)) {
+        return false;
+    }
+    bool launched = false;
+    gg_int8_visit(type, [&](auto * blk) {
+        using block_q_t = std::remove_pointer_t<decltype(blk)>;
+        if (!gg_esimd_weights_ok(gate, expert_stride, reordered) || !gg_esimd_weights_ok(up, expert_stride, reordered)) {
+            return;
+        }
+        const sycl::nd_range<1> range((size_t) n_tiles * (F / GG_MR) * 2, 2);
+        launched = fg_visit_layout<block_q_t>(reordered, [&](auto tag) {
+            constexpr bool aos = !decltype(tag)::reordered;
+            if (out_d) {
+                stream->parallel_for(range, gate_up_int8_esimd_kernel<block_q_t, aos, true>{
+                                                gate, up, expert_stride, tiles, bq, bd, out_q, out_d, F, K, Npad, merged });
+            } else {
+                stream->parallel_for(range, gate_up_int8_esimd_kernel<block_q_t, aos, false>{
+                                                gate, up, expert_stride, tiles, bq, bd, out_q, nullptr, F, K, Npad, merged });
+            }
+        });
+    });
+    return launched;
+#else
+    (void) type; (void) gate; (void) up; (void) expert_stride; (void) tiles; (void) bq; (void) bd; (void) out_q;
+    (void) out_d; (void) F; (void) K; (void) Npad; (void) merged; (void) reordered; (void) n_tiles; (void) stream;
+    return false;
+#endif
+}
+
+bool ggml_sycl_grouped_gemm_int8(ggml_type type, const char * src0_dd, size_t expert_stride,
+                                 const ggml_sycl_gg_tile * tiles, const uint32_t * bq, const float * bd, float * dst,
+                                 int M, int Npad, int K, bool tight, const ggml_sycl_gg_rows & dst_rows, bool reordered,
+                                 int64_t n_tiles, dpct::queue_ptr stream) {
+#if GGML_SYCL_FG_BUILD_SG(16)
+    if ((uintptr_t) bq % 64 != 0 || (uintptr_t) bd % 64 != 0) {
+        return false;
+    }
+    bool launched = false;
+    gg_int8_visit(type, [&](auto * blk) {
+        using block_q_t = std::remove_pointer_t<decltype(blk)>;
+        const size_t            count = (size_t) n_tiles * (M / gg_xe2::MR);
+        const sycl::nd_range<1> range(count, 1);
+        launched = fg_visit_layout<block_q_t>(reordered, [&](auto tag) {
+            constexpr bool aos = !decltype(tag)::reordered;
+            if (ggml_sycl_grouped_gemm_int8_mode() == 2) {
+                stream->parallel_for(range, grouped_gemm_int8_esimd_kernel<block_q_t, aos, 256>{
+                                                src0_dd, expert_stride, tiles, bq, bd, dst, M, Npad, K, tight, dst_rows });
+            } else {
+                stream->parallel_for(range, grouped_gemm_int8_esimd_kernel<block_q_t, aos, 32>{
+                                                src0_dd, expert_stride, tiles, bq, bd, dst, M, Npad, K, tight, dst_rows });
+            }
+        });
+    });
+    return launched;
+#else
+    (void) type; (void) src0_dd; (void) expert_stride; (void) tiles; (void) bq; (void) bd; (void) dst; (void) M;
+    (void) Npad; (void) K; (void) tight; (void) dst_rows; (void) reordered; (void) n_tiles; (void) stream;
+    return false;
+#endif
+}

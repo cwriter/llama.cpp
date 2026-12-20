@@ -36,6 +36,26 @@ bool ggml_sycl_gate_up_esimd(const char * gate, const char * up, size_t expert_s
                              const T * input, T * output, int F, int K, int Npad, bool merged,
                              bool reordered, int64_t n_tiles, dpct::queue_ptr stream);
 
+// int8 XMX grouped GEMM of the iq4 formats (GGML_SYCL_MMID_INT8, default 0): B is src1 quantized per 32 values
+// of a column, [K/4][Npad] dwords of 4 int8 along k and [K/32][Npad] f32 scales. _ok says whether it takes the
+// call (decide before packing B); the GEMM then launches.
+// k values per B scale the int8 GEMM wants packed: 32 (GGML_SYCL_MMID_INT8=1) or 256 (=2, deferred rescale)
+int ggml_sycl_grouped_gemm_int8_span();
+bool ggml_sycl_grouped_gemm_int8_ok(ggml_type type, const char * src0_dd, size_t expert_stride, int M, int K,
+                                    int Npad, bool reordered);
+bool ggml_sycl_grouped_gemm_int8(ggml_type type, const char * src0_dd, size_t expert_stride,
+                                 const ggml_sycl_gg_tile * tiles, const uint32_t * bq, const float * bd, float * dst,
+                                 int M, int Npad, int K, bool tight, const ggml_sycl_gg_rows & dst_rows, bool reordered,
+                                 int64_t n_tiles, dpct::queue_ptr stream);
+
+// The paired gate/up GEMM of the MoE chain on the int8 path: silu(gate) * up of F rows from the int8 B of
+// ggml_sycl_grouped_gemm_int8, stored as the down GEMM's B: int8 ([F/4][Npad] dwords at out_q, [F/32][Npad] scales
+// at out_d) or, with out_d null, f16 pairs [F/2][Npad][2] at out_q. False when not covered (nothing launched).
+bool ggml_sycl_gate_up_int8(ggml_type type, const char * gate, const char * up, size_t expert_stride,
+                            const ggml_sycl_gg_tile * tiles, const uint32_t * bq, const float * bd, void * out_q,
+                            float * out_d, int F, int K, int Npad, bool merged, bool reordered, int64_t n_tiles,
+                            dpct::queue_ptr stream);
+
 // GGML_SYCL_MMID_ESIMD: 1 (default) takes the ESIMD kernels above where they apply, 0 never does
 bool ggml_sycl_grouped_gemm_esimd_enabled();
 

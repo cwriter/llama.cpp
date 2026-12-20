@@ -67,12 +67,12 @@ using fg_bf16 = sycl::ext::oneapi::bfloat16;
     X(IQ3_S,   block_iq3_s,    QK_K,     true)   \
     X(Q8_0,    block_q8_0,     QK8_0,    true)   \
     X(Q4_K,    block_q4_K,     QK_K,     true)   \
-    X(IQ2_S,   block_iq2_s,    QK_K,     true)
+    X(IQ2_S,   block_iq2_s,    QK_K,     true)   \
+    X(IQ4_NL,  block_iq4_nl,   QK4_NL,   true)   \
+    X(IQ4_XS,  block_iq4_xs,   QK_K,     true)
 
 #define GGML_SYCL_FG_ESIMD_TYPES(X)              \
     GGML_SYCL_FG_GATE_UP_TYPES(X)                \
-    X(IQ4_NL,  block_iq4_nl,   QK4_NL,   true)   \
-    X(IQ4_XS,  block_iq4_xs,   QK_K,     true)   \
     X(IQ3_XXS, block_iq3_xxs,  QK_K,     true)   \
     X(Q6_K,    block_q6_K,     QK_K,     true)   \
     X(Q5_K,    block_q5_K,     QK_K,     true)   \
