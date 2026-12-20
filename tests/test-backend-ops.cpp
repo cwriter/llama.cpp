@@ -11335,9 +11335,10 @@ struct test_moe_ffn_reduce : public test_case {
     const int       n_mats;
     const int       n_used;
     const int64_t   n_tokens;
+    const ggml_type type_down;
 
     std::string vars() override {
-        return VARS_TO_STR6(type, n_embd, n_ff, n_mats, n_used, n_tokens);
+        return VARS_TO_STR7(type, n_embd, n_ff, n_mats, n_used, n_tokens, type_down);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -11349,8 +11350,9 @@ struct test_moe_ffn_reduce : public test_case {
     bool run_whole_graph() override { return true; }
 
     test_moe_ffn_reduce(ggml_type type = GGML_TYPE_Q8_0, int64_t n_embd = 512, int64_t n_ff = 128, int n_mats = 16,
-                        int n_used = 4, int64_t n_tokens = 64)
-        : type(type), n_embd(n_embd), n_ff(n_ff), n_mats(n_mats), n_used(n_used), n_tokens(n_tokens) {}
+                        int n_used = 4, int64_t n_tokens = 64, ggml_type type_down = GGML_TYPE_COUNT)
+        : type(type), n_embd(n_embd), n_ff(n_ff), n_mats(n_mats), n_used(n_used), n_tokens(n_tokens),
+          type_down(type_down == GGML_TYPE_COUNT ? type : type_down) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -11362,7 +11364,7 @@ struct test_moe_ffn_reduce : public test_case {
         ggml_set_name(weights, "weights");
         ggml_tensor * w_gate = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
         ggml_tensor * w_up   = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_mats);
-        ggml_tensor * w_down = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_mats);
+        ggml_tensor * w_down = ggml_new_tensor_3d(ctx, type_down, n_ff, n_embd, n_mats);
 
         ggml_tensor * cur  = ggml_reshape_3d(ctx, x, n_embd, 1, n_tokens);
         ggml_tensor * gate = ggml_mul_mat_id(ctx, w_gate, cur, ids);
@@ -19195,6 +19197,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_ffn_reduce(GGML_TYPE_Q8_0, 512, 128, 16, 4, nt));
     }
     test_cases.emplace_back(new test_moe_ffn_reduce(GGML_TYPE_Q8_0, 2560, 640, 32, 10, 96));
+    // the tiled MoE chain on the iq4 formats: paired f16, and int8 XMX with GGML_SYCL_MMID_INT8
+    for (ggml_type t : { GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
+        for (int nt : { 32, 64, 96 }) {
+            test_cases.emplace_back(new test_moe_ffn_reduce(t, 512, 256, 16, 4, nt));
+        }
+        test_cases.emplace_back(new test_moe_ffn_reduce(t, 2048, 512, 32, 8, 96));
+        // a down type without the int8 GEMM: the paired kernels' f16 output
+        test_cases.emplace_back(new test_moe_ffn_reduce(t, 512, 256, 16, 4, 64, GGML_TYPE_Q5_0));
+        test_cases.emplace_back(new test_moe_ffn_reduce(t, 2048, 512, 32, 8, 96, GGML_TYPE_Q5_0));
+    }
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));
@@ -19864,6 +19876,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_S, GGML_GLU_OP_SWIGLU, 1, 640, 2560,
         true, 512, 10, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 512, 10, false, 2560, 1, 640));
+    // the XMX dequant-GEMM range of the iq4 formats (Qwen3 MoE shapes)
+    for (ggml_type t : { GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
+        for (int nt : { 512, 2048 }) {
+            test_cases.emplace_back(new test_moe_ffn_reduce(t, 2048, 512, 256, 8, nt));
+        }
+    }
+    for (ggml_type t : { GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
+        for (int n : { 128, 512, 2048 }) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        }
+    }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 512, 10, false, 640, 1, 2560));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 2560, 1, 640));
     // q8_0 mat-vec too large for L2 (the shapes above stay cached across repetitions), K=2560 leaves a tail
