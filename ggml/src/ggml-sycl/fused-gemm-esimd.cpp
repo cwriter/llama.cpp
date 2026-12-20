@@ -1,5 +1,6 @@
 #include "fused-gemm-esimd.hpp"
 #include "grouped-gemm-core.hpp"
+#include "iq4nl-bits.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -29,33 +30,16 @@ ESIMD_INLINE simd<T, GG_RC * 16> scale_half(simd<float, GG_RC * 16> v, simd<floa
     return v;
 }
 
-// The iq4 codebook by byte, in SLM: entry b holds the values of its low and its high nibble as the
-// two 16-bit halves of one dword, as T (half, or int16 for an f32 product). A read-only table every
-// lane indexes, which is what SLM is for: register-indirect iselect() over the same lanes cost
-// 7.3 of 12.7 ms, a 16-entry SLM table per nibble about 0.4.
-template <typename T> ESIMD_INLINE void iq4_pair_table_to_slm() {
-    static_assert(sizeof(T) == 2, "two values a dword");
-    simd<uint32_t, 16> lo;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        lo[i] = sycl::bit_cast<uint16_t>((T) kvalues_iq4nl[i]);
-    }
-#pragma unroll
-    for (int hi = 0; hi < 16; ++hi) {
-        slm_block_store<uint32_t, 16>(hi * 64, lo | ((uint32_t) sycl::bit_cast<uint16_t>((T) kvalues_iq4nl[hi]) << 16));
-    }
-}
-
 // 16 packed bytes a row; byte j holds k = j in its low and k = 16 + j in its high nibble (the order
-// of fg_decode_iq4_xs and of the iq4_nl stage). One gather per byte; the low halves are k half 0,
-// the high halves k half 1, each [row][16].
+// of fg_decode_iq4_xs and of the iq4_nl stage). The codebook values come from bit logic on the
+// dwords (iq4nl_codes_to_int8), the low nibbles' as k half 0 and the high nibbles' as k half 1, each
+// [row][16]. It replaced a 256-entry SLM table of value pairs and its one gather a byte.
 template <typename T> ESIMD_INLINE simd<T, GG_RC * GG_QK> iq4_codes(simd<uint32_t, GG_RC * 4> q) {
-    simd<uint32_t, GG_RC * 16> off = q.template bit_cast_view<uint8_t>();
-    simd<uint32_t, GG_RC * 16> pr  = slm_gather<uint32_t, GG_RC * 16>(off * 4);
-    auto                       pv  = pr.template bit_cast_view<T>();
-    simd<T, GG_RC * GG_QK>     v;
-    v.template select<GG_RC * 16, 1>(0)          = pv.template select<GG_RC * 16, 2>(0);
-    v.template select<GG_RC * 16, 1>(GG_RC * 16) = pv.template select<GG_RC * 16, 2>(1);
+    simd<uint32_t, GG_RC * 4> lo, hi;
+    iq4nl_codes_to_int8(q, lo, hi);
+    simd<T, GG_RC * GG_QK> v;
+    v.template select<GG_RC * 16, 1>(0)          = lo.template bit_cast_view<int8_t>();
+    v.template select<GG_RC * 16, 1>(GG_RC * 16) = hi.template bit_cast_view<int8_t>();
     return v;
 }
 // A 2D surface: rows `pitch` bytes apart, 16-byte aligned and at least 64 bytes
@@ -195,8 +179,8 @@ template <int MR> struct gg_esimd_a<block_q8_0, MR> {
 template <int MR> struct gg_esimd_a<block_iq4_nl, MR> {
     static constexpr int  qk        = QK4_NL;
     static constexpr bool whole     = false;
-    static constexpr int  slm_bytes = 256 * sizeof(uint32_t);
-    static ESIMD_INLINE void init_slm() { gg_esimd::iq4_pair_table_to_slm<sycl::half>(); }
+    static constexpr int  slm_bytes = 0;
+    static ESIMD_INLINE void init_slm() {}
     struct raw {
         gg_esimd::simd<uint32_t, MR * 4>  q;
         gg_esimd::simd<sycl::half, MR>    d;
@@ -396,10 +380,10 @@ template <int MR> struct gg_esimd_a<block_iq2_s, MR> {
 template <int MR> struct gg_esimd_a<block_iq4_xs, MR> {
     static constexpr int  qk        = QK_K;
     static constexpr bool whole     = false;
-    // int16 table and f32 products: d * (scale - 32) * value can need 24 significant bits, more
+    // int16 codes and f32 products: d * (scale - 32) * value can need 24 significant bits, more
     // than a half multiply keeps
-    static constexpr int  slm_bytes = 256 * sizeof(uint32_t);
-    static ESIMD_INLINE void init_slm() { gg_esimd::iq4_pair_table_to_slm<int16_t>(); }
+    static constexpr int  slm_bytes = 0;
+    static ESIMD_INLINE void init_slm() {}
     struct raw {
         gg_esimd::simd<uint32_t, MR * 4> q;
         gg_esimd::simd<float, MR>        d;

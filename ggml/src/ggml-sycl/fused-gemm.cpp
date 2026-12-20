@@ -4,6 +4,7 @@
 #include "fused-gemm-esimd.hpp"
 #include "dmmv.hpp"
 #include "quants.hpp"
+#include "iq4nl-bits.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include "xmx-compat.hpp"
@@ -396,10 +397,23 @@ static __dpct_inline__ void fg_decode_lut4(const uint8_t * __restrict__ qs, cons
     }
 }
 
+// The 16 code bytes of an iq4_nl block or an iq4_xs sub-block, times d: byte j holds k = j in its
+// low and k = 16 + j in its high nibble. kvalues_iq4nl is decoded by bit logic, four bytes a dword,
+// instead of 32 table loads; d * value is the same f32 product either way.
 template <typename E>
 static __dpct_inline__ void fg_decode_qs(fg_block_traits<block_iq4_nl>, const uint8_t * __restrict__ q4,
                                         const float d, typename E::pair * a) {
-    fg_decode_lut4<E, QK4_NL>(q4, d, kvalues_iq4nl, a);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        uint32_t q;
+        memcpy(&q, q4 + 4 * w, sizeof(q));
+        uint32_t lo, hi;
+        iq4nl_codes_to_int8(q, lo, hi);
+        a[2 * w]         = E::make(d * (int8_t) lo, d * (int8_t) (lo >> 8));
+        a[2 * w + 1]     = E::make(d * (int8_t) (lo >> 16), d * (int8_t) (lo >> 24));
+        a[8 + 2 * w]     = E::make(d * (int8_t) hi, d * (int8_t) (hi >> 8));
+        a[8 + 2 * w + 1] = E::make(d * (int8_t) (hi >> 16), d * (int8_t) (hi >> 24));
+    }
 }
 
 template <typename E>
