@@ -63,16 +63,14 @@ using fg_bf16 = sycl::ext::oneapi::bfloat16;
 
 // Each list includes the formats above it. All formats support grouped GEMM.
 // The last column enables the plain dense joint_matrix kernel.
+// Every format with an ESIMD A decoder (gg_esimd_a) also has the paired gate/up GEMM of the MoE chain.
 #define GGML_SYCL_FG_GATE_UP_TYPES(X)            \
     X(IQ3_S,   block_iq3_s,    QK_K,     true)   \
     X(Q8_0,    block_q8_0,     QK8_0,    true)   \
     X(Q4_K,    block_q4_K,     QK_K,     true)   \
     X(IQ2_S,   block_iq2_s,    QK_K,     true)   \
     X(IQ4_NL,  block_iq4_nl,   QK4_NL,   true)   \
-    X(IQ4_XS,  block_iq4_xs,   QK_K,     true)
-
-#define GGML_SYCL_FG_ESIMD_TYPES(X)              \
-    GGML_SYCL_FG_GATE_UP_TYPES(X)                \
+    X(IQ4_XS,  block_iq4_xs,   QK_K,     true)   \
     X(IQ3_XXS, block_iq3_xxs,  QK_K,     true)   \
     X(Q6_K,    block_q6_K,     QK_K,     true)   \
     X(Q5_K,    block_q5_K,     QK_K,     true)   \
@@ -80,6 +78,9 @@ using fg_bf16 = sycl::ext::oneapi::bfloat16;
     X(Q3_K,    block_q3_K,     QK_K,     false)  \
     X(Q2_K,    block_q2_K,     QK_K,     false)  \
     X(Q2_0,    block_q2_0,     QK2_0,    true)
+
+#define GGML_SYCL_FG_ESIMD_TYPES(X)              \
+    GGML_SYCL_FG_GATE_UP_TYPES(X)
 
 #define GGML_SYCL_FG_TYPES(X)                    \
     GGML_SYCL_FG_ESIMD_TYPES(X)                  \
