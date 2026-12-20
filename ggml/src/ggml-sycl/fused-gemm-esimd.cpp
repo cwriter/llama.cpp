@@ -42,6 +42,16 @@ template <typename T> ESIMD_INLINE simd<T, GG_RC * GG_QK> iq4_codes(simd<uint32_
     v.template select<GG_RC * 16, 1>(GG_RC * 16) = hi.template bit_cast_view<int8_t>();
     return v;
 }
+// the int8 A operand of a row group, [row][32 k]: the low nibbles' 16 values, then the high nibbles'
+ESIMD_INLINE simd<int8_t, GG_RC * GG_QK> iq4_i8(simd<uint32_t, GG_RC * 4> q) {
+    simd<uint32_t, GG_RC * 4> lo, hi;
+    iq4nl_codes_to_int8(q, lo, hi);
+    simd<uint32_t, GG_RC * 8> a;
+    auto                      am = a.template bit_cast_view<uint32_t, GG_RC, 8>();
+    am.template select<GG_RC, 1, 4, 1>(0, 0) = lo.template bit_cast_view<uint32_t, GG_RC, 4>();
+    am.template select<GG_RC, 1, 4, 1>(0, 4) = hi.template bit_cast_view<uint32_t, GG_RC, 4>();
+    return a.template bit_cast_view<int8_t>();
+}
 // A 2D surface: rows `pitch` bytes apart, 16-byte aligned and at least 64 bytes
 constexpr bool surface_ok(const int pitch) {
     return pitch % 16 == 0 && pitch >= 64;
@@ -134,9 +144,26 @@ ESIMD_INLINE a_vals<T> grid_signed2(simd<uint32_t, GG_RC * 8> ge, simd<uint32_t,
     }
     return v;
 }
+
+// int8 A operand of a row group from grid dwords ([row][8 entries], byte b of entry e is k = 4e + b) and a sign
+// dword per row (bit k negates k): the same values as grid_signed before its scale, as [row][32 k] int8. Four bytes
+// at a time: (b ^ 0xff) + 1 negates a byte without a carry out of it, as no grid value is 0.
+ESIMD_INLINE simd<int8_t, GG_RC * GG_QK> grid_signed_i8(simd<uint32_t, GG_RC * 8> ge, simd<uint32_t, GG_RC> signs) {
+    simd<uint32_t, GG_RC * 8> sg = signs.template replicate_vs_w_hs<GG_RC, 1, 8, 0>(0);
+    simd<uint32_t, GG_RC * 8> e(0, 1);
+    e &= 7;
+    simd<uint32_t, GG_RC * 8> m = (sg >> (e * 4)) & 0xfu;
+    simd<uint32_t, GG_RC * 8> x = (m | (m << 7) | (m << 14) | (m << 21)) & 0x01010101u; // bit i to byte i
+    simd<uint32_t, GG_RC * 8> v = (ge ^ (x * 0xffu)) + x;
+    return v.template bit_cast_view<int8_t>();
+}
 } // namespace gg_esimd
 
 template <typename block_q_t, int MR = GG_MR> struct gg_esimd_a;
+
+// the format has the int8 A decode (decode_i8, scale_i8) of the int8 XMX GEMMs
+template <typename F, typename = void> inline constexpr bool gg_has_i8 = false;
+template <typename F> inline constexpr bool gg_has_i8<F, std::void_t<decltype(F::int8)>> = F::int8;
 
 // [qs 32][d], one block a k step
 template <int MR> struct gg_esimd_a<block_q8_0, MR> {
@@ -155,6 +182,16 @@ template <int MR> struct gg_esimd_a<block_q8_0, MR> {
     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t &, const Sl & s, const int kb, const int) {
         r.q = s.template rows<8>(QS, kb, 0);
         r.d = s.u16(D, kb, 0);
+    }
+    // int8 A (GGML_SYCL_MMID_INT8): a row group's [row][32 k] codes and the rows' scale, exact
+    static constexpr bool int8 = true;
+    template <int g> static ESIMD_INLINE gg_esimd::simd<int8_t, GG_RC * GG_QK> decode_i8(raw & r) {
+        gg_esimd::simd<uint32_t, GG_RC * 8> q = r.q.template select<GG_RC * 8, 1>(g * GG_RC * 8);
+        return q.template bit_cast_view<int8_t>();
+    }
+    static ESIMD_INLINE gg_esimd::simd<float, MR> scale_i8(raw & r) {
+        gg_esimd::simd<uint16_t, MR> d = r.d;
+        return gg_esimd::simd<sycl::half, MR>(d.template bit_cast_view<sycl::half>());
     }
     // all MR x 32 quants at once: int8 -> half, times the row's scale. q * d needs at most 19
     // significant bits, so the f32 product the joint_matrix stage rounds to half is exact and one
@@ -195,6 +232,12 @@ template <int MR> struct gg_esimd_a<block_iq4_nl, MR> {
         simd<uint16_t, MR> d = s.u16(D, kb, 0);
         r.d                     = d.template bit_cast_view<sycl::half>();
     }
+    // int8 A (GGML_SYCL_MMID_INT8): a row group's [row][32 k] codes and the rows' scale, exact
+    static constexpr bool int8 = true;
+    template <int g> static ESIMD_INLINE gg_esimd::simd<int8_t, GG_RC * GG_QK> decode_i8(raw & r) {
+        return gg_esimd::iq4_i8(r.q.template select<GG_RC * 4, 1>(g * GG_RC * 4));
+    }
+    static ESIMD_INLINE gg_esimd::simd<float, MR> scale_i8(raw & r) { return r.d; }
     // the codebook values are integers below 128, exact in half, and d * value has at most 18
     // significant bits: one correctly rounded half multiply is the stage's f32 product rounded
     template <int g, typename T = sycl::half> static ESIMD_INLINE gg_esimd::a_vals<T> decode(raw & r) {
@@ -242,6 +285,24 @@ template <int MR> struct gg_esimd_a<block_q5_0, MR> {
         simd<uint16_t, MR> d = s.u16(D, kb, 0);
         r.d                  = d.template bit_cast_view<sycl::half>();
     }
+    // int8 A (GGML_SYCL_MMID_INT8): a row group's [row][32 k] codes and the rows' scale, exact
+    static constexpr bool int8 = true;
+    template <int g> static ESIMD_INLINE gg_esimd::simd<int8_t, GG_RC * GG_QK> decode_i8(raw & r) {
+        using namespace gg_esimd;
+        simd<uint32_t, GG_RC * 16> b   = r.q.template select<GG_RC * 4, 1>(g * GG_RC * 4).template bit_cast_view<uint8_t>();
+        simd<uint32_t, GG_RC>      qhr = r.qh.template select<GG_RC, 1>(g * GG_RC);
+        simd<uint32_t, GG_RC * 16> qh  = qhr.template replicate_vs_w_hs<GG_RC, 1, 16, 0>(0);
+        simd<uint32_t, GG_RC * 16> k(0, 1);
+        k &= 15;
+        simd<int32_t, GG_RC * 16> lo = simd<int32_t, GG_RC * 16>((b & 0xfu) | (((qh >> k) & 1u) << 4)) - 16;
+        simd<int32_t, GG_RC * 16> hi = simd<int32_t, GG_RC * 16>((b >> 4) | (((qh >> (k + 16)) & 1u) << 4)) - 16;
+        simd<int8_t, GG_RC * GG_QK> a;
+        auto                        am = a.template bit_cast_view<int8_t, GG_RC, GG_QK>();
+        am.template select<GG_RC, 1, 16, 1>(0, 0)  = lo.template bit_cast_view<int32_t, GG_RC, 16>();
+        am.template select<GG_RC, 1, 16, 1>(0, 16) = hi.template bit_cast_view<int32_t, GG_RC, 16>();
+        return a;
+    }
+    static ESIMD_INLINE gg_esimd::simd<float, MR> scale_i8(raw & r) { return r.d; }
     // codes -16..15 are exact in half and d * code has at most 16 significant bits: one correctly rounded half
     // multiply is the stage's f32 product rounded
     template <int g, typename T = sycl::half> static ESIMD_INLINE gg_esimd::a_vals<T> decode(raw & r) {
@@ -291,6 +352,24 @@ template <int MR> struct gg_esimd_a<block_q2_0, MR> {
         simd<uint16_t, MR> d = s.u16(D, ib, 0);
         r.d                  = d.template bit_cast_view<sycl::half>();
     }
+    // int8 A (GGML_SYCL_MMID_INT8): a row group's [row][32 k] codes and the rows' scale, exact
+    static constexpr bool int8 = true;
+    template <int g> static ESIMD_INLINE gg_esimd::simd<int8_t, GG_RC * GG_QK> decode_i8(raw & r) {
+        using namespace gg_esimd;
+        const simd<uint32_t, GG_RC * 16> sh = simd<uint32_t, 16>(0, 2).template replicate<GG_RC>();
+        simd<int8_t, GG_RC * GG_QK>      a;
+        auto                             am = a.template bit_cast_view<int8_t, GG_RC, GG_QK>();
+        auto half = [&](auto hc) SYCL_ESIMD_FUNCTION {
+            constexpr int              h  = decltype(hc)::value;
+            simd<uint32_t, GG_RC>      w  = r.q.template select<GG_RC, 2>(g * GG_RC * 2 + h);
+            simd<uint32_t, GG_RC * 16> wr = w.template replicate_vs_w_hs<GG_RC, 1, 16, 0>(0);
+            simd<int32_t, GG_RC * 16>  c  = simd<int32_t, GG_RC * 16>((wr >> sh) & 3u) - 1;
+            am.template select<GG_RC, 1, 16, 1>(0, 16 * h) = c.template bit_cast_view<int32_t, GG_RC, 16>();
+        };
+        static_for<0, 2>::run(half);
+        return a;
+    }
+    static ESIMD_INLINE gg_esimd::simd<float, MR> scale_i8(raw & r) { return r.d; }
     template <int g, typename T = sycl::half> static ESIMD_INLINE gg_esimd::a_vals<T> decode(raw & r) {
         using namespace gg_esimd;
         const simd<uint32_t, GG_RC * 16> sh = simd<uint32_t, 16>(0, 2).template replicate<GG_RC>();
@@ -410,6 +489,12 @@ template <int MR> struct gg_esimd_a<block_iq4_xs, MR> {
         simd<int32_t, MR> sc = simd<int32_t, MR>(((sb.sl >> (4 * j)) & 0xf) | (((sb.sh >> (2 * j)) & 3) << 4)) - 32;
         r.d = sb.d * simd<float, MR>(sc);
     }
+    // int8 A (GGML_SYCL_MMID_INT8): a row group's [row][32 k] codes and the rows' scale, exact
+    static constexpr bool int8 = true;
+    template <int g> static ESIMD_INLINE gg_esimd::simd<int8_t, GG_RC * GG_QK> decode_i8(raw & r) {
+        return gg_esimd::iq4_i8(r.q.template select<GG_RC * 4, 1>(g * GG_RC * 4));
+    }
+    static ESIMD_INLINE gg_esimd::simd<float, MR> scale_i8(raw & r) { return r.d; }
     template <int g, typename T = sycl::half> static ESIMD_INLINE gg_esimd::a_vals<T> decode(raw & r) {
         using namespace gg_esimd;
         simd<int16_t, GG_RC * GG_QK> c  = iq4_codes<int16_t>(r.q.template select<GG_RC * 4, 1>(g * GG_RC * 4));
@@ -474,6 +559,19 @@ template <int MR> struct gg_esimd_a<block_iq3_s, MR> {
         r.signs = s.template rows<1>(SG, ib, 4 * j);
         r.d     = sb.d * simd<float, MR>(simd<int32_t, MR>(1 + 2 * ((sb.sc >> (4 * j)) & 0xf)));
     }
+    // int8 A (GGML_SYCL_MMID_INT8): a row group's [row][32 k] codes and the rows' scale, exact
+    static constexpr bool int8 = true;
+    template <int g> static ESIMD_INLINE gg_esimd::simd<int8_t, GG_RC * GG_QK> decode_i8(raw & r) {
+        using namespace gg_esimd;
+        simd<uint16_t, GG_RC * 8> qb = r.q.template select<GG_RC * 2, 1>(g * GG_RC * 2).template bit_cast_view<uint8_t>();
+        simd<uint32_t, GG_RC>     qr = r.qh.template select<GG_RC, 1>(g * GG_RC);
+        simd<uint32_t, GG_RC * 8> qh = qr.template replicate_vs_w_hs<GG_RC, 1, 8, 0>(0);
+        simd<uint32_t, GG_RC * 8> j(0, 1);
+        j &= 7;
+        simd<uint32_t, GG_RC * 8> idx = simd<uint32_t, GG_RC * 8>(qb) | (((qh >> j) & 1) << 8);
+        return grid_signed_i8(slm_gather<uint32_t, GG_RC * 8>(idx * 4), r.signs.template select<GG_RC, 1>(g * GG_RC));
+    }
+    static ESIMD_INLINE gg_esimd::simd<float, MR> scale_i8(raw & r) { return r.d; }
     template <int g, typename T = sycl::half> static ESIMD_INLINE gg_esimd::a_vals<T> decode(raw & r) {
         using namespace gg_esimd;
         // the 8 grid entries of each of the row group's rows
@@ -766,6 +864,22 @@ template <int MR> struct gg_esimd_a<block_iq3_xxs, MR> {
         r.aux = s.template rows<1>(QS, ib, 64 + 4 * j);
         r.d   = sb.d * (0.5f + simd<float, MR>(r.aux >> 28)) * 0.5f;
     }
+    // int8 A (GGML_SYCL_MMID_INT8): a row group's [row][32 k] codes and the rows' scale, exact
+    static constexpr bool int8 = true;
+    template <int g> static ESIMD_INLINE gg_esimd::simd<int8_t, GG_RC * GG_QK> decode_i8(raw & r) {
+        using namespace gg_esimd;
+        simd<uint32_t, GG_RC * 8> qb = r.q.template select<GG_RC * 2, 1>(g * GG_RC * 2).template bit_cast_view<uint8_t>();
+        simd<uint32_t, GG_RC * 8> ge = slm_gather<uint32_t, GG_RC * 8>(qb * 4);
+        simd<uint32_t, GG_RC>     ax = r.aux.template select<GG_RC, 1>(g * GG_RC);
+        simd<uint32_t, GG_RC>     sg = 0;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            simd<uint32_t, GG_RC> si = (ax >> (7 * il)) & 127;
+            sg |= (si | ((cbit(si) & 1) << 7)) << (8 * il);
+        }
+        return grid_signed_i8(ge, sg);
+    }
+    static ESIMD_INLINE gg_esimd::simd<float, MR> scale_i8(raw & r) { return r.d; }
     template <int g, typename T = sycl::half> static ESIMD_INLINE gg_esimd::a_vals<T> decode(raw & r) {
         using namespace gg_esimd;
         simd<uint32_t, GG_RC * 8> qb = r.q.template select<GG_RC * 2, 1>(g * GG_RC * 2).template bit_cast_view<uint8_t>();
@@ -1429,20 +1543,6 @@ template <typename block_q_t, bool AOS, int SPAN = 32> struct grouped_gemm_int8_
         }
     }
 
-    // the int8 A operand of row group g: [row][32 k], the low nibbles' 16 values then the high nibbles'
-    template <int g, typename Q> static ESIMD_INLINE sycl::ext::intel::esimd::simd<int8_t, GG_RC * GG_QK> a_int8(Q q) {
-        using namespace sycl::ext::intel::esimd;
-        constexpr int          RC = GG_RC;
-        simd<uint32_t, RC * 4> qg = q.template select<RC * 4, 1>(g * RC * 4);
-        simd<uint32_t, RC * 4> lo, hi;
-        iq4nl_codes_to_int8(qg, lo, hi);
-        simd<uint32_t, RC * 8> a;
-        auto                   am = a.template bit_cast_view<uint32_t, RC, 8>();
-        am.template select<RC, 1, 4, 1>(0, 0) = lo.template bit_cast_view<uint32_t, RC, 4>();
-        am.template select<RC, 1, 4, 1>(0, 4) = hi.template bit_cast_view<uint32_t, RC, 4>();
-        return a.template bit_cast_view<int8_t>();
-    }
-
     ESIMD_INLINE void run(sycl::nd_item<1> it) const {
         using namespace sycl::ext::intel::esimd;
         namespace xmx = ggml_sycl_xmx::esimd;
@@ -1454,6 +1554,14 @@ template <typename block_q_t, bool AOS, int SPAN = 32> struct grouped_gemm_int8_
         constexpr int NT  = BN / NW;
         constexpr int KPB = F::qk / GG_QK;
 
+        static_assert(gg_has_i8<F>, "the format has no int8 A decode");
+        static_assert(SPAN == GG_QK || std::is_same_v<block_q_t, block_iq4_xs> || std::is_same_v<block_q_t, block_iq4_nl>,
+                      "the deferred rescale is iq4 only");
+        if constexpr (F::slm_bytes > 0) {
+            // the format's lookup table; a work-group is one thread
+            slm_init<F::slm_bytes>();
+            F::init_slm();
+        }
         const int mblocks = M / MR;
         const int gid     = it.get_global_id(0);
         const int t       = gid / mblocks;
@@ -1527,10 +1635,10 @@ template <typename block_q_t, bool AOS, int SPAN = 32> struct grouped_gemm_int8_
                 for (int nt = 0; nt < NT; ++nt) {
                     db[nt] = block_load<float, NW>(bd + (size_t) kb * Npad + b0 + nt * NW, overaligned_tag<64>{});
                 }
-                simd<float, MR> da = r.d;
+                simd<float, MR> da = F::scale_i8(r);
                 auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
                     constexpr int            g   = decltype(gc)::value;
-                    simd<int8_t, RC * GG_QK> a8  = a_int8<g>(r.q);
+                    simd<int8_t, RC * GG_QK> a8  = F::template decode_i8<g>(r);
                     simd<float, RC>          dg  = da.template select<RC, 1>(g * RC);
                     simd<float, RC * NW>     dar = dg.template replicate_vs_w_hs<RC, 1, NW, 0>(0);
 #pragma unroll
@@ -1560,7 +1668,7 @@ template <typename block_q_t, bool AOS, int SPAN = 32> struct grouped_gemm_int8_
                 }
                 auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
                     constexpr int            g   = decltype(gc)::value;
-                    simd<int8_t, RC * GG_QK> a8  = a_int8<g>(r.q);
+                    simd<int8_t, RC * GG_QK> a8  = F::template decode_i8<g>(r);
                     simd<part_t, RC>         wg  = ws.template select<RC, 1>(g * RC);
                     simd<part_t, RC * NW>    wr  = wg.template replicate_vs_w_hs<RC, 1, NW, 0>(0);
 #pragma unroll
@@ -1640,6 +1748,7 @@ template <typename block_q_t, bool AOS, int SPAN = 32> struct grouped_gemm_int8_
 template <typename block_q_t, bool AOS, bool Q8> struct gate_up_int8_esimd_kernel {
     using A = gg_xe2;
     using F = gg_esimd_a<block_q_t, A::MR>;
+    static constexpr int SLM_X  = (F::slm_bytes + 63) / 64 * 64; // the exchange, past the format's table
     static constexpr int X_SIZE = GG_MR * GGML_SYCL_GG_BN * sizeof(float);
 
     const char *              gate;
@@ -1673,7 +1782,11 @@ template <typename block_q_t, bool AOS, bool Q8> struct gate_up_int8_esimd_kerne
         constexpr int KPB = F::qk / GG_QK;
         static_assert(MR == 32, "the epilogue quantizes one 32-row down k step a thread");
 
-        slm_init<X_SIZE>();
+        static_assert(gg_has_i8<F>, "the format has no int8 A decode");
+        slm_init<SLM_X + X_SIZE>();
+        if constexpr (F::slm_bytes > 0) {
+            F::init_slm(); // both threads write the same table; each reads only after its own writes
+        }
         const int q       = it.get_local_id(0); // 0 gate, 1 up
         const int mblocks = FR / MR;
         const int w       = it.get_group(0);
@@ -1718,10 +1831,10 @@ template <typename block_q_t, bool AOS, bool Q8> struct gate_up_int8_esimd_kerne
                 b[nt]  = xmx::load_2d<typename A::HW, uint32_t, NW, 8>(bq, bw - 1, K / 4 - 1, bw - 1, b0 + nt * NW, kb * 8);
                 db[nt] = block_load<float, NW>(bd + (size_t) kb * Npad + b0 + nt * NW, overaligned_tag<64>{});
             }
-            simd<float, MR> da = r.d;
+            simd<float, MR> da = F::scale_i8(r);
             auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
                 constexpr int            g   = decltype(gc)::value;
-                simd<int8_t, RC * GG_QK> a8  = grouped_gemm_int8_esimd_kernel<block_q_t, AOS>::template a_int8<g>(r.q);
+                simd<int8_t, RC * GG_QK> a8  = F::template decode_i8<g>(r);
                 simd<float, RC>          dg  = da.template select<RC, 1>(g * RC);
                 simd<float, RC * NW>     dar = dg.template replicate_vs_w_hs<RC, 1, NW, 0>(0);
 #pragma unroll
@@ -1739,7 +1852,7 @@ template <typename block_q_t, bool AOS, bool Q8> struct gate_up_int8_esimd_kerne
             for (int g = 0; g < RG; ++g) {
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
-                    slm_block_store<float, RC * NW>((g * NT + nt) * RC * NW * 4, acc[g][nt]);
+                    slm_block_store<float, RC * NW>(SLM_X + (g * NT + nt) * RC * NW * 4, acc[g][nt]);
                 }
             }
         }
@@ -1758,7 +1871,7 @@ template <typename block_q_t, bool AOS, bool Q8> struct gate_up_int8_esimd_kerne
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 simd<float, RC * NW> gt = acc[g][nt];
-                simd<float, RC * NW> u  = slm_block_load<float, RC * NW>((g * NT + nt) * RC * NW * 4);
+                simd<float, RC * NW> u  = slm_block_load<float, RC * NW>(SLM_X + (g * NT + nt) * RC * NW * 4);
                 simd<float, RC * NW> sv = gt / (1.0f + exp(-gt)) * u;
                 vm.template select<RC, 1, NW, 1>(g * RC, nt * NW) = sv.template bit_cast_view<float, RC, NW>();
             }
@@ -1820,11 +1933,17 @@ static int ggml_sycl_grouped_gemm_int8_mode() {
     return mode;
 }
 
+// the formats with the int8 A decode (gg_has_i8)
 template <typename F> static bool gg_int8_visit(ggml_type type, F && f) {
     switch (type) {
-        case GGML_TYPE_IQ4_NL: f((block_iq4_nl *) nullptr); return true;
-        case GGML_TYPE_IQ4_XS: f((block_iq4_xs *) nullptr); return true;
-        default:               return false;
+        case GGML_TYPE_IQ4_NL:  f((block_iq4_nl *) nullptr);  return true;
+        case GGML_TYPE_IQ4_XS:  f((block_iq4_xs *) nullptr);  return true;
+        case GGML_TYPE_IQ3_XXS: f((block_iq3_xxs *) nullptr); return true;
+        case GGML_TYPE_IQ3_S:   f((block_iq3_s *) nullptr);   return true;
+        case GGML_TYPE_Q8_0:    f((block_q8_0 *) nullptr);    return true;
+        case GGML_TYPE_Q5_0:    f((block_q5_0 *) nullptr);    return true;
+        case GGML_TYPE_Q2_0:    f((block_q2_0 *) nullptr);    return true;
+        default:                return false;
     }
 }
 
@@ -1841,7 +1960,8 @@ bool ggml_sycl_grouped_gemm_int8_ok(ggml_type type, const char * src0_dd, size_t
     bool ok = false;
     gg_int8_visit(type, [&](auto * blk) {
         using block_q_t = std::remove_pointer_t<decltype(blk)>;
-        ok = (ggml_sycl_grouped_gemm_int8_mode() != 2 || K % 256 == 0) &&
+        constexpr bool iq4 = std::is_same_v<block_q_t, block_iq4_nl> || std::is_same_v<block_q_t, block_iq4_xs>;
+        ok = (ggml_sycl_grouped_gemm_int8_mode() != 2 || (iq4 && K % 256 == 0)) &&
              (!reordered || fg_block_traits<block_q_t>::reorder) &&
              grouped_gemm_esimd_shape_ok<block_q_t, gg_xe2>(M, K, reordered) &&
              gg_esimd_weights_ok(src0_dd, expert_stride, reordered);
@@ -1903,10 +2023,15 @@ bool ggml_sycl_grouped_gemm_int8(ggml_type type, const char * src0_dd, size_t ex
         const sycl::nd_range<1> range(count, 1);
         launched = fg_visit_layout<block_q_t>(reordered, [&](auto tag) {
             constexpr bool aos = !decltype(tag)::reordered;
-            if (ggml_sycl_grouped_gemm_int8_mode() == 2) {
-                stream->parallel_for(range, grouped_gemm_int8_esimd_kernel<block_q_t, aos, 256>{
-                                                src0_dd, expert_stride, tiles, bq, bd, dst, M, Npad, K, tight, dst_rows });
-            } else {
+            constexpr bool iq4 = std::is_same_v<block_q_t, block_iq4_nl> || std::is_same_v<block_q_t, block_iq4_xs>;
+            if constexpr (iq4) {
+                if (ggml_sycl_grouped_gemm_int8_mode() == 2) {
+                    stream->parallel_for(range, grouped_gemm_int8_esimd_kernel<block_q_t, aos, 256>{
+                                                    src0_dd, expert_stride, tiles, bq, bd, dst, M, Npad, K, tight, dst_rows });
+                    return;
+                }
+            }
+            {
                 stream->parallel_for(range, grouped_gemm_int8_esimd_kernel<block_q_t, aos, 32>{
                                                 src0_dd, expert_stride, tiles, bq, bd, dst, M, Npad, K, tight, dst_rows });
             }
