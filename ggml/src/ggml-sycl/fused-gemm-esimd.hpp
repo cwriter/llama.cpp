@@ -41,6 +41,10 @@ bool ggml_sycl_gate_up_esimd(const char * gate, const char * up, size_t expert_s
 // call (decide before packing B); the GEMM then launches.
 // k values per B scale the int8 GEMM wants packed: 32 (GGML_SYCL_MMID_INT8=1) or 256 (=2, deferred rescale)
 int ggml_sycl_grouped_gemm_int8_span();
+// GGML_SYCL_MMID_INT8=3: the two-part split, B as two int8 planes (the second right after the first, in every int8 B
+// and in the paired kernel's int8 output) and scales of d / 254; planes() is 2 then, else 1
+bool ggml_sycl_grouped_gemm_int8_split();
+int  ggml_sycl_grouped_gemm_int8_planes();
 bool ggml_sycl_grouped_gemm_int8_ok(ggml_type type, const char * src0_dd, size_t expert_stride, int M, int K,
                                     int Npad, bool reordered);
 bool ggml_sycl_grouped_gemm_int8(ggml_type type, const char * src0_dd, size_t expert_stride,

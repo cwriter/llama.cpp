@@ -2682,6 +2682,25 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const 
     return launched;
 }
 
+// int8 B of GGML_SYCL_MMID_INT8: value v of a block with scale d (id = 1 / d) as q_hi = round(v / d) and, with the
+// two-part split (=3), the remainder as q_lo = round((v - d q_hi) * 254 / d), |q_lo| <= 127. The int8 GEMMs then sum
+// 254 p_hi + p_lo and the stored scale is d / 254: about 15 bits a block instead of 8.
+static constexpr float FG_Q8_SPLIT = 254.0f;
+
+static inline void fg_q8_bytes(const float * v, float d, float id, bool split, uint32_t & hi, uint32_t & lo) {
+    hi = 0;
+    lo = 0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const float qh = sycl::round(v[b] * id);
+        hi |= (uint32_t) (uint8_t) (int8_t) (int) qh << (8 * b);
+        if (split) {
+            const float ql = sycl::fmin(127.0f, sycl::fmax(-127.0f, sycl::round((v[b] - d * qh) * id * FG_Q8_SPLIT)));
+            lo |= (uint32_t) (uint8_t) (int8_t) (int) ql << (8 * b);
+        }
+    }
+}
+
 // B for the int8 grouped GEMM (ggml_sycl_grouped_gemm_int8): each column's SPAN values (32 or 256) quantized with
 // one scale (amax / 127, round to nearest), [K/4][Npad] dwords of 4 int8 along k and [K/SPAN][Npad] f32 scales.
 // Columns that hold no row are zero. One work-item per (span, column), fully unrolled: a 32-value chunk is read into
@@ -2691,6 +2710,9 @@ template <int BN, int SPAN, bool WIDE, bool SWIGLU = false>
 static void grouped_gemm_pack_b_q8_impl(const ggml_sycl_gg_rows & y, uint32_t * bq, float * bd,
                                         const ggml_sycl_gg_tile * tiles, int Npad, int K, int total_rows, bool tight,
                                         dpct::queue_ptr stream) {
+    const bool split = ggml_sycl_grouped_gemm_int8_split();
+    GGML_ASSERT(!split || SPAN == 32);
+    uint32_t * bq_lo = bq + (size_t) K / 4 * Npad; // the lo plane, with split
     static_assert(SPAN % 32 == 0, "whole 32-value chunks");
     constexpr int            NC   = SPAN / 32; // chunks a span
     using vec8                    = sycl::vec<float, 8>;
@@ -2792,16 +2814,16 @@ static void grouped_gemm_pack_b_q8_impl(const ggml_sycl_gg_rows & y, uint32_t * 
                 }
 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
-                    uint32_t q = 0;
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) {
-                        const int qi = (int) sycl::round(v[4 * w + b] * id);
-                        q |= (uint32_t) (uint8_t) (int8_t) qi << (8 * b);
+                    uint32_t hi, lo;
+                    fg_q8_bytes(v + 4 * w, d, id, split, hi, lo);
+                    const size_t o = ((size_t) sp * (SPAN / 4) + 8 * c + w) * Npad + n;
+                    bq[o]          = hi;
+                    if (split) {
+                        bq_lo[o] = lo;
                     }
-                    bq[((size_t) sp * (SPAN / 4) + 8 * c + w) * Npad + n] = q;
                 }
             }
-            bd[(size_t) sp * Npad + n] = d;
+            bd[(size_t) sp * Npad + n] = split ? d / FG_Q8_SPLIT : d;
         });
 }
 
@@ -2833,6 +2855,8 @@ static void grouped_gemm_pack_b_q8(const ggml_sycl_gg_rows & y, uint32_t * bq, f
 template <bool WIDE>
 static void fg_q8_quantize_rows_impl(const char * x, size_t nb_row, int nrows, int K, uint32_t * xq, float * xd,
                                      dpct::queue_ptr stream) {
+    const bool split = ggml_sycl_grouped_gemm_int8_split();
+    uint32_t * xq_lo = xq + (size_t) nrows * K / 4; // the lo plane, with split
     using vec8 = sycl::vec<float, 8>;
     using vu8  = sycl::vec<uint32_t, 8>;
     stream->parallel_for(sycl::range<2>((size_t) nrows, K / 32), [=](sycl::id<2> id) {
@@ -2862,18 +2886,19 @@ static void fg_q8_quantize_rows_impl(const char * x, size_t nb_row, int nrows, i
         }
         const float d  = amax / 127.0f;
         const float id_ = d != 0.0f ? 1.0f / d : 0.0f;
-        vu8         q;
+        vu8         q, ql;
 #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            uint32_t qw = 0;
-#pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                qw |= (uint32_t) (uint8_t) (int8_t) (int) sycl::round(v[4 * w + b] * id_) << (8 * b);
-            }
-            q[w] = qw;
+            uint32_t hi, lo;
+            fg_q8_bytes(v + 4 * w, d, id_, split, hi, lo);
+            q[w]  = hi;
+            ql[w] = lo;
         }
         ((vu8 *) (xq + (size_t) r * (K / 4)))[kb] = q;
-        xd[(size_t) r * (K / 32) + kb] = d;
+        if (split) {
+            ((vu8 *) (xq_lo + (size_t) r * (K / 4)))[kb] = ql;
+        }
+        xd[(size_t) r * (K / 32) + kb] = split ? d / FG_Q8_SPLIT : d;
     });
 }
 
@@ -2891,9 +2916,12 @@ static void fg_q8_quantize_rows(const char * x, size_t nb_row, int nrows, int K,
 // its route (map), or row n (no map). Same layout and zero columns as grouped_gemm_pack_b_q8 (span 32): 8 dwords
 // and a scale per (32 values, column), one work-item each, a 32-byte vector load.
 template <int BN>
-static void grouped_gemm_pack_b_q8_gather(const uint32_t * xq, const float * xd, const mmid_row_mapping * map,
+static void grouped_gemm_pack_b_q8_gather(const uint32_t * xq, const float * xd, int64_t xrows, const mmid_row_mapping * map,
                                           int64_t ne1, uint32_t * bq, float * bd, const ggml_sycl_gg_tile * tiles,
                                           int Npad, int K, int total_rows, bool tight, dpct::queue_ptr stream) {
+    const bool       split = ggml_sycl_grouped_gemm_int8_split();
+    const uint32_t * xq_lo = xq + (size_t) xrows * K / 4;
+    uint32_t *       bq_lo = bq + (size_t) K / 4 * Npad;
     using vu8 = sycl::vec<uint32_t, 8>;
     GGML_ASSERT(Npad % BN == 0 && K % 32 == 0);
     stream->parallel_for(
@@ -2910,7 +2938,7 @@ static void grouped_gemm_pack_b_q8_gather(const uint32_t * xq, const float * xd,
                 row = tile.n0 + n % BN;
                 in  = row < tile.n1;
             }
-            vu8   q(0u);
+            vu8   q(0u), ql(0u);
             float d = 0.0f;
             if (in) {
                 int64_t srow = row;
@@ -2919,11 +2947,17 @@ static void grouped_gemm_pack_b_q8_gather(const uint32_t * xq, const float * xd,
                     srow = rm.i1 % ne1 + (int64_t) rm.i2 * ne1;
                 }
                 q = ((const vu8 *) (xq + (size_t) srow * (K / 4)))[kb];
+                if (split) {
+                    ql = ((const vu8 *) (xq_lo + (size_t) srow * (K / 4)))[kb];
+                }
                 d = xd[(size_t) srow * (K / 32) + kb];
             }
 #pragma unroll
             for (int w = 0; w < 8; ++w) {
                 bq[((size_t) kb * 8 + w) * Npad + n] = q[w];
+                if (split) {
+                    bq_lo[((size_t) kb * 8 + w) * Npad + n] = ql[w];
+                }
             }
             bd[(size_t) kb * Npad + n] = d;
         });
@@ -2941,7 +2975,7 @@ static bool fg_grouped_int8_run(ggml_type src0_type, const void * src0_base, siz
                                             reordered)) {
             return false;
         }
-        ggml_sycl_pool_alloc<uint32_t> bq(pool, grouped_gemm_packed_capacity((size_t) K / 4 * Npad));
+        ggml_sycl_pool_alloc<uint32_t> bq(pool, grouped_gemm_packed_capacity((size_t) K / 4 * Npad * ggml_sycl_grouped_gemm_int8_planes()));
         const int                      span = ggml_sycl_grouped_gemm_int8_span();
         ggml_sycl_pool_alloc<float>    bd(pool, grouped_gemm_packed_capacity((size_t) K / span * Npad));
         grouped_gemm_pack_b_q8<S::BN>(src1, bq.get(), bd.get(), tiles_dev, Npad, (int) K, (int) total_rows, tight, span,
@@ -3597,6 +3631,7 @@ static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor 
     const int64_t n_tok = x->ne[1] * x->ne[2];
     // only what the int8 GEMMs use: the pool refuses an empty allocation. Declared in allocation order, since the
     // VMM pool is a stack and the destructors free in reverse declaration order.
+    const int                      planes = ggml_sycl_grouped_gemm_int8_planes(); // 2 with the two-part split
     ggml_sycl_pool_alloc<uint32_t> bq(pool);
     ggml_sycl_pool_alloc<float>    bd(pool);
     ggml_sycl_pool_alloc<uint32_t> oq(pool);
@@ -3604,16 +3639,16 @@ static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor 
     ggml_sycl_pool_alloc<uint32_t> xq(pool);
     ggml_sycl_pool_alloc<float>    xd(pool);
     if (i8_up || i8_pair || i8_down) {
-        bq.alloc((size_t) rows * std::max(K, F) / 4);
+        bq.alloc((size_t) rows * std::max(K, F) / 4 * planes);
         bd.alloc((size_t) rows * std::max(K, F) / 32);
     }
     if (i8_pair && i8_down) {
         // the paired kernel's int8 output, while bq / bd still hold its input
-        oq.alloc((size_t) rows * F / 4);
+        oq.alloc((size_t) rows * F / 4 * planes);
         od.alloc((size_t) rows * F / 32);
     }
     if (i8_up || i8_pair) {
-        xq.alloc((size_t) n_tok * K / 4);
+        xq.alloc((size_t) n_tok * K / 4 * planes);
         xd.alloc((size_t) n_tok * K / 32);
         fg_q8_quantize_rows((const char *) x->data, x->nb[1], (int) n_tok, K, xq.get(), xd.get(), stream);
     }
@@ -3625,7 +3660,7 @@ static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor 
         const int count = std::min<int64_t>(batch, n_tiles - first);
         fg_moe_map_tiles<S::BN>(full_tiles + first, full_map, tt, dense, map, count, stream);
         if (i8_pair) {
-            grouped_gemm_pack_b_q8_gather<S::BN>(xq.get(), xd.get(), map, x->ne[1], bq.get(), bd.get(), tt, rows, K, rows,
+            grouped_gemm_pack_b_q8_gather<S::BN>(xq.get(), xd.get(), n_tok, map, x->ne[1], bq.get(), bd.get(), tt, rows, K, rows,
                                                  false, stream);
             GGML_ASSERT(ggml_sycl_gate_up_int8(wu->type, (const char *) (wg ? wg : wu)->data, (const char *) wu->data,
                                                wu->nb[2], tt, bq.get(), bd.get(),
@@ -3645,7 +3680,7 @@ static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor 
         }
         if (i8_up) {
             const int up_m = gate ? F : 2 * F;
-            grouped_gemm_pack_b_q8_gather<S::BN>(xq.get(), xd.get(), map, x->ne[1], bq.get(), bd.get(), tt, rows, K, rows,
+            grouped_gemm_pack_b_q8_gather<S::BN>(xq.get(), xd.get(), n_tok, map, x->ne[1], bq.get(), bd.get(), tt, rows, K, rows,
                                                  false, stream);
             const ggml_sycl_gg_rows up_rows = { (char *) (act + F), dense, 1, 0, (size_t) 2 * F * sizeof(float) };
             GGML_ASSERT(ggml_sycl_grouped_gemm_int8(wu->type, (const char *) wu->data, wu->nb[2], tt, bq.get(), bd.get(),
