@@ -18644,6 +18644,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 4, 1024, 513, 33, 2, GGML_TYPE_Q8_0, true, true));
+    // prefill over fewer listed rows than cache rows: only the listed rows are converted
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 4, 2048, 513, 33, 2, GGML_TYPE_Q8_0, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 4, 4096, 300, 64, 2, GGML_TYPE_Q4_0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows( 96, 2, 8, 2048, 1000, 40, 1, GGML_TYPE_Q8_0, false));
 
     // Prefill with key splits, sinks, multiple sequences and partial tiles
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
@@ -19511,6 +19515,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int64_t batch : { 1, 17 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 259, batch, 2, 1, GGML_TYPE_F32, false, 2));
+    }
+
+    // prefill over per-sequence row lists of a large unified cache
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 4096, 512, 1, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 4096, 128, 4, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 16384, 512, 1, type_KV));
+        for (int64_t kv : { 4096, 16384 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+        }
     }
 
     // qwen4exp QSA attention chain: dense mask + flash attention, or the SYCL gather mode

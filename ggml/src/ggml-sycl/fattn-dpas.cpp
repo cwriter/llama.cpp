@@ -732,7 +732,14 @@ template <int D> static constexpr int fa_pf_nsg() {
 static constexpr float FA_PF_LOG2E = 1.4426950408889634f;
 static constexpr float FA_PF_LN2   = 0.6931471805599453f;
 
-template <int D, bool KR>
+// How the prefill kernel finds the K/V row of key j
+enum fa_pf_rows {
+    FA_PF_DENSE    = 0, // row j of the sequence's K/V
+    FA_PF_LISTED   = 1, // row kv_rows[j] of the shared cache
+    FA_PF_GATHERED = 2, // row j of the sequence's gathered copy, if kv_rows[j] is a valid row
+};
+
+template <int D, int KR>
 static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int NC  = D / 16;           // 16-dim chunks
     constexpr int NSG = fa_pf_nsg<D>();
@@ -772,9 +779,9 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
                 if (j >= k_end) {
                     return -1;
                 }
-                if constexpr (KR) {
+                if constexpr (KR != FA_PF_DENSE) {
                     const int r = rows[j];
-                    return r >= 0 && r < p.n_cells ? r : -1;
+                    return r >= 0 && r < p.n_cells ? (KR == FA_PF_LISTED ? r : j) : -1;
                 } else {
                     return j;
                 }
@@ -994,6 +1001,51 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
     });
 }
 
+// Dequantize the listed rows of a q4_0 / q8_0 cache to f16 as [D, n_kv, n_head, n_slices].
+// Rows outside the cache and padding become zeros.
+template <bool Q8>
+static void fattn_dpas_gather_f16(const ggml_tensor * src, sycl::half * dst, const int32_t * rows, const int64_t n_kv,
+                                  const int64_t n_slices, dpct::queue_ptr stream) {
+    const int64_t n_head  = src->ne[2];
+    const int64_t n_cells = src->ne[1];
+    const int     nblk    = src->ne[0] / 32;
+    const size_t  nb1     = src->nb[1];
+    const size_t  nb2     = src->nb[2];
+    const char *  data    = (const char *) src->data;
+
+    stream->parallel_for(sycl::range<3>((size_t) (n_slices * n_head), (size_t) n_kv, (size_t) nblk), [=](sycl::id<3> id) {
+        const int64_t sh   = id[0];
+        const int64_t slot = id[1];
+        const int     b    = id[2];
+        const int32_t r    = rows[(sh / n_head) * n_kv + slot];
+
+        sycl::vec<sycl::half, 16> lo(0.0f), hi(0.0f);
+        if (r >= 0 && r < n_cells) {
+            const char * blk = data + (size_t) r * nb1 + (size_t) (sh % n_head) * nb2;
+            if constexpr (Q8) {
+                const block_q8_0 * x = (const block_q8_0 *) blk + b;
+                const float        d = x->d;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    lo[i] = d * x->qs[i];
+                    hi[i] = d * x->qs[i + 16];
+                }
+            } else {
+                const block_q4_0 * x = (const block_q4_0 *) blk + b;
+                const float        d = x->d;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    lo[i] = d * ((x->qs[i] & 0xF) - 8);
+                    hi[i] = d * ((x->qs[i] >> 4) - 8);
+                }
+            }
+        }
+        auto * out = (sycl::vec<sycl::half, 16> *) (dst + ((sh * n_kv + slot) * nblk + b) * 32);
+        out[0] = lo;
+        out[1] = hi;
+    });
+}
+
 template <int D>
 static void fattn_dpas_prefill_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     constexpr int RWG = fa_pf_nsg<D>() * 8;
@@ -1079,21 +1131,43 @@ static void fattn_dpas_prefill_case(ggml_backend_sycl_context & ctx, ggml_tensor
         }
         return (const char *) out;
     };
-    p.K = prepare(K, extra.K_buffer_ptr, p.nb11, p.nb12, p.nb13);
+    // With row lists, convert only the listed rows when they are fewer than the cache rows.
+    // The gathered copy then fits in the scratch reserved for the whole cache.
+    const int64_t n_slices = kv_rows ? kv_rows->ne[1] : 0;
+    const bool    gather   = kv_rows && K->type != GGML_TYPE_F16 && (int64_t) ne11 * n_slices < K->ne[1];
+    auto gather_rows = [&](const ggml_tensor * src, uintptr_t buffer, int64_t & nb1, int64_t & nb2, int64_t & nb3) -> const char * {
+        GGML_ASSERT(buffer);
+        auto * out = (sycl::half *) buffer;
+        if (src->type == GGML_TYPE_Q8_0) {
+            fattn_dpas_gather_f16<true>(src, out, p.kv_rows, ne11, n_slices, stream);
+        } else {
+            fattn_dpas_gather_f16<false>(src, out, p.kv_rows, ne11, n_slices, stream);
+        }
+        nb1 = D * sizeof(sycl::half);
+        nb2 = ne11 * nb1;
+        nb3 = src->ne[2] * nb2;
+        return (const char *) out;
+    };
+
+    p.K = gather ? gather_rows(K, extra.K_buffer_ptr, p.nb11, p.nb12, p.nb13)
+                 : prepare(K, extra.K_buffer_ptr, p.nb11, p.nb12, p.nb13);
     if (V->data == K->data && ggml_are_same_stride(K, V)) {
         p.V    = p.K;
         p.nb21 = p.nb11;
         p.nb22 = p.nb12;
         p.nb23 = p.nb13;
     } else {
-        p.V = prepare(V, extra.V_buffer_ptr, p.nb21, p.nb22, p.nb23);
+        p.V = gather ? gather_rows(V, extra.V_buffer_ptr, p.nb21, p.nb22, p.nb23)
+                     : prepare(V, extra.V_buffer_ptr, p.nb21, p.nb22, p.nb23);
     }
 
-    if (kv_rows) {
+    if (gather) {
+        fattn_dpas_prefill_kernel<D, FA_PF_GATHERED>(p, nkvh, ne03, stream);
+    } else if (kv_rows) {
         p.nb13 = p.nb23 = 0;
-        fattn_dpas_prefill_kernel<D, true>(p, nkvh, ne03, stream);
+        fattn_dpas_prefill_kernel<D, FA_PF_LISTED>(p, nkvh, ne03, stream);
     } else {
-        fattn_dpas_prefill_kernel<D, false>(p, nkvh, ne03, stream);
+        fattn_dpas_prefill_kernel<D, FA_PF_DENSE>(p, nkvh, ne03, stream);
     }
 
     if (nsplit > 1) {
