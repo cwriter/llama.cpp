@@ -41,8 +41,9 @@ bool ggml_sycl_gate_up_esimd(const char * gate, const char * up, size_t expert_s
 // call (decide before packing B); the GEMM then launches.
 // k values per B scale the int8 GEMM wants packed: 32 (GGML_SYCL_MMID_INT8=1) or 256 (=2, deferred rescale)
 int ggml_sycl_grouped_gemm_int8_span();
-// GGML_SYCL_MMID_INT8=3: the two-part split, B as two int8 planes (the second right after the first, in every int8 B
-// and in the paired kernel's int8 output) and scales of d / 254; planes() is 2 then, else 1
+// GGML_SYCL_MMID_INT8=3: the two-part split, B as two int8 planes and scales of d / 254; planes() is 2 then, else 1.
+// A packed B interleaves them per k step (8 rows of each in turn); rows quantized per token keep the second plane
+// right after the first. With bmap the grouped GEMM reads B from such rows (bq, bd hold xrows rows), else packed.
 bool ggml_sycl_grouped_gemm_int8_split();
 int  ggml_sycl_grouped_gemm_int8_planes();
 bool ggml_sycl_grouped_gemm_int8_ok(ggml_type type, const char * src0_dd, size_t expert_stride, int M, int K,
@@ -50,15 +51,18 @@ bool ggml_sycl_grouped_gemm_int8_ok(ggml_type type, const char * src0_dd, size_t
 bool ggml_sycl_grouped_gemm_int8(ggml_type type, const char * src0_dd, size_t expert_stride,
                                  const ggml_sycl_gg_tile * tiles, const uint32_t * bq, const float * bd, float * dst,
                                  int M, int Npad, int K, bool tight, const ggml_sycl_gg_rows & dst_rows, bool reordered,
-                                 int64_t n_tiles, dpct::queue_ptr stream);
+                                 int64_t n_tiles, dpct::queue_ptr stream, const mmid_row_mapping * bmap = nullptr,
+                                 int64_t bne1 = 1, int64_t xrows = 0);
 
 // The paired gate/up GEMM of the MoE chain on the int8 path: silu(gate) * up of F rows from the int8 B of
 // ggml_sycl_grouped_gemm_int8, stored as the down GEMM's B: int8 ([F/4][Npad] dwords at out_q, [F/32][Npad] scales
 // at out_d) or, with out_d null, f16 pairs [F/2][Npad][2] at out_q. False when not covered (nothing launched).
+// bmap (required): B read straight from x quantized once per token (fg_q8_quantize_rows: bq, bd hold xrows rows),
+// column n of the batch taking row (i1 % bne1) + i2 * bne1 of its route bmap[n]; no packed copy.
 bool ggml_sycl_gate_up_int8(ggml_type type, const char * gate, const char * up, size_t expert_stride,
                             const ggml_sycl_gg_tile * tiles, const uint32_t * bq, const float * bd, void * out_q,
                             float * out_d, int F, int K, int Npad, bool merged, bool reordered, int64_t n_tiles,
-                            dpct::queue_ptr stream);
+                            dpct::queue_ptr stream, const mmid_row_mapping * bmap, int64_t bne1, int64_t xrows);
 
 // GGML_SYCL_MMID_ESIMD: 1 (default) takes the ESIMD kernels above where they apply, 0 never does
 bool ggml_sycl_grouped_gemm_esimd_enabled();

@@ -1521,10 +1521,77 @@ GGML_SYCL_FG_ESIMD_TYPES(GG_DENSE_TYPES)
 // integer and folds into an int32 sum, S += p * (ls - 32), and its d is per superblock, so the f32 rescale runs once
 // a superblock: acc += S * d[row] * db[col]. iq4_nl: d is per k step, so T += p * d[row] in f32 each step and the
 // column scale once a span: acc += T * db[col]. |S| <= 127 * 127 * 32 * 8 < 2^31.
+// Where an int8 GEMM reads its B (GGML_SYCL_MMID_INT8, 32-value scales), for the NT column tiles of a thread:
+//  packed (GATHER false): [K/4][Npad] dwords of 4 int8 along k and [K/32][Npad] scales, as the q8 packs write them;
+//      with the two-part split each k step's 8 rows of the first plane are followed by its 8 rows of the second, so
+//      one 16-row 2D load brings both
+//  gathered (GATHER true): no packed copy; column n reads row (i1 % ne1) + i2 * ne1 of its route (map[n]) from rows
+//      quantized once per token ([xrows][K/4] dwords, the second plane right after the first, [xrows][K/32] scales).
+//      One gather a tile, its 16 columns x 8 consecutive dwords, comes back as [8 dwords][16 columns], the dpas
+//      operand layout.
+template <typename HW, int NW, int NT, bool SPLIT, bool GATHER> struct gg_i8_b {
+    using u32v = sycl::ext::intel::esimd::simd<uint32_t, NW>;
+    const uint32_t * q;
+    const float *    d;
+    int              Npad;
+    int              K;
+    int              b0;
+    int64_t          xrows;
+    u32v             qoff[GATHER ? NT : 1]; // byte offsets of the columns' rows
+    u32v             doff[GATHER ? NT : 1];
+
+    ESIMD_INLINE gg_i8_b(const uint32_t * q_, const float * d_, int Npad_, int K_, int b0_, const mmid_row_mapping * map,
+                         int64_t ne1, int64_t xrows_, int ncols)
+        : q(q_), d(d_), Npad(Npad_), K(K_), b0(b0_), xrows(xrows_) {
+        using namespace sycl::ext::intel::esimd;
+        if constexpr (GATHER) {
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                simd<uint32_t, NW>     c(nt * NW, 1);
+                simd_mask<NW>          in = simd<int32_t, NW>(c) < ncols;
+                simd<uint32_t, NW>     mo = (simd<uint32_t, NW>(b0) + c) * (uint32_t) sizeof(mmid_row_mapping);
+                simd<int32_t, NW>      i1 = gather<int32_t, NW>((const int32_t *) map, mo, in);
+                simd<int32_t, NW>      i2 = gather<int32_t, NW>((const int32_t *) map + 1, mo, in);
+                simd<uint32_t, NW>     row = simd<uint32_t, NW>(i1 % simd<int32_t, NW>((int32_t) ne1)) +
+                                         simd<uint32_t, NW>(i2) * (uint32_t) ne1;
+                row.merge(simd<uint32_t, NW>(0u), !in);
+                qoff[nt] = row * (uint32_t) K;          // K int8 a row
+                doff[nt] = row * (uint32_t) (K / 32 * 4);
+            }
+        }
+    }
+
+    // k step kb: tile nt's first plane, second plane (SPLIT) and the columns' scales
+    ESIMD_INLINE void load(int kb, int nt, sycl::ext::intel::esimd::simd<uint32_t, 8 * NW> & b,
+                           sycl::ext::intel::esimd::simd<uint32_t, 8 * NW> & bl,
+                           sycl::ext::intel::esimd::simd<float, NW> & db) const {
+        using namespace sycl::ext::intel::esimd;
+        namespace xmx = ggml_sycl_xmx::esimd;
+        if constexpr (GATHER) {
+            b = gather<uint32_t, 8 * NW, 8>(q, qoff[nt] + (uint32_t) (kb * 32));
+            if constexpr (SPLIT) {
+                bl = gather<uint32_t, 8 * NW, 8>(q + (size_t) xrows * (K / 4), qoff[nt] + (uint32_t) (kb * 32));
+            }
+            db = gather<float, NW>(d, doff[nt] + (uint32_t) (kb * 4));
+        } else {
+            const unsigned bw = (unsigned) Npad * 4;
+            if constexpr (SPLIT) {
+                simd<uint32_t, 16 * NW> t = xmx::load_2d<HW, uint32_t, NW, 16>(q, bw - 1, K / 2 - 1, bw - 1, b0 + nt * NW,
+                                                                               kb * 16);
+                b  = t.template select<8 * NW, 1>(0);
+                bl = t.template select<8 * NW, 1>(8 * NW);
+            } else {
+                b = xmx::load_2d<HW, uint32_t, NW, 8>(q, bw - 1, K / 4 - 1, bw - 1, b0 + nt * NW, kb * 8);
+            }
+            db = block_load<float, NW>(d + (size_t) kb * Npad + b0 + nt * NW, overaligned_tag<64>{});
+        }
+    }
+};
+
 // SPLIT (GGML_SYCL_MMID_INT8=3, SPAN 32): B carries a second int8 plane, the remainder of each value after its first
 // int8 code at 1/254 of its step (fg_q8_bytes), right after the first plane; p = 254 p_hi + p_lo, and the stored
 // scale is d / 254. |p| <= 127 * 127 * 32 * 255 < 2^31.
-template <typename block_q_t, bool AOS, int SPAN = 32, bool SPLIT = false> struct grouped_gemm_int8_esimd_kernel {
+template <typename block_q_t, bool AOS, int SPAN = 32, bool SPLIT = false, bool GATHER = false> struct grouped_gemm_int8_esimd_kernel {
     using A = gg_xe2;
     using F = gg_esimd_a<block_q_t, A::MR>;
 
@@ -1539,6 +1606,9 @@ template <typename block_q_t, bool AOS, int SPAN = 32, bool SPLIT = false> struc
     int                       K;
     bool                      tight;
     ggml_sycl_gg_rows         dst_rows;
+    const mmid_row_mapping *  bmap  = nullptr; // GATHER: the batch columns' routes
+    int64_t                   bne1  = 1;
+    int64_t                   xrows = 0;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         if constexpr (fg_built<A::NW>()) {
@@ -1616,6 +1686,8 @@ template <typename block_q_t, bool AOS, int SPAN = 32, bool SPLIT = false> struc
         using part_t = std::conditional_t<XS, int32_t, float>;
         simd<part_t, RC * NW> part[SPAN > GG_QK ? RG : 1][SPAN > GG_QK ? NT : 1];
 
+        static_assert(!GATHER || SPAN == GG_QK, "the deferred rescale reads packed B");
+        const gg_i8_b<typename A::HW, NW, NT, SPLIT, GATHER> bsrc(bq, bd, Npad, K, b0, bmap, bne1, xrows, ncols);
         typename F::sb_t sb;
         for (int kb = 0; kb < nstep; ++kb) {
             const int j = kb % KPB;
@@ -1627,22 +1699,14 @@ template <typename block_q_t, bool AOS, int SPAN = 32, bool SPLIT = false> struc
 
             // B: 8 dword rows (32 k) x NW columns per tile
             simd<uint32_t, 8 * NW> b[NT];
-            simd<uint32_t, 8 * NW> bl[SPLIT ? NT : 1];
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                b[nt] = xmx::load_2d<typename A::HW, uint32_t, NW, 8>(bq, bw - 1, K / 4 - 1, bw - 1, b0 + nt * NW, kb * 8);
-                if constexpr (SPLIT) {
-                    bl[nt] = xmx::load_2d<typename A::HW, uint32_t, NW, 8>(bq + (size_t) K / 4 * Npad, bw - 1, K / 4 - 1,
-                                                                          bw - 1, b0 + nt * NW, kb * 8);
-                }
-            }
+            simd<uint32_t, 8 * NW> bl[NT];
             const int js = kb % KPS;
 
             if constexpr (SPAN == GG_QK) {
                 simd<float, NW> db[NT];
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
-                    db[nt] = block_load<float, NW>(bd + (size_t) kb * Npad + b0 + nt * NW, overaligned_tag<64>{});
+                    bsrc.load(kb, nt, b[nt], bl[nt], db[nt]);
                 }
                 simd<float, MR> da = F::scale_i8(r);
                 auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
@@ -1663,6 +1727,10 @@ template <typename block_q_t, bool AOS, int SPAN = 32, bool SPLIT = false> struc
                 };
                 gg_esimd::static_for<0, RG>::run(row_group);
             } else {
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    b[nt] = xmx::load_2d<typename A::HW, uint32_t, NW, 8>(bq, bw - 1, K / 4 - 1, bw - 1, b0 + nt * NW, kb * 8);
+                }
                 if (js == 0) {
 #pragma unroll
                     for (int g = 0; g < RG; ++g) {
@@ -1759,7 +1827,7 @@ template <typename block_q_t, bool AOS, int SPAN = 32, bool SPLIT = false> struc
 //   !Q8: f16 [F/2][Npad][2], gate_up_esimd_kernel's output, for an f16 down GEMM
 // Columns past the tile's routes are 0.
 // SPLIT: the input B and an int8 output carry the second plane of the two-part split (grouped_gemm_int8_esimd_kernel)
-template <typename block_q_t, bool AOS, bool Q8, bool SPLIT = false> struct gate_up_int8_esimd_kernel {
+template <typename block_q_t, bool AOS, bool Q8, bool SPLIT = false, bool GATHER = false> struct gate_up_int8_esimd_kernel {
     using A = gg_xe2;
     using F = gg_esimd_a<block_q_t, A::MR>;
     static constexpr int SLM_X  = (F::slm_bytes + 63) / 64 * 64; // the exchange, past the format's table
@@ -1777,6 +1845,9 @@ template <typename block_q_t, bool AOS, bool Q8, bool SPLIT = false> struct gate
     int                       K;
     int                       Npad;
     bool                      merged;
+    const mmid_row_mapping *  bmap  = nullptr; // GATHER: the batch columns' routes
+    int64_t                   bne1  = 1;
+    int64_t                   xrows = 0;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         if constexpr (fg_built<A::NW>()) {
@@ -1830,6 +1901,8 @@ template <typename block_q_t, bool AOS, bool Q8, bool SPLIT = false> struct gate
                 acc[g][nt] = 0.0f;
             }
         }
+        const gg_i8_b<typename A::HW, NW, NT, SPLIT, GATHER> bsrc(bq, bd, Npad, K, b0, bmap, bne1, xrows,
+                                                                  tile.n1 - tile.n0);
         typename F::sb_t sb;
         for (int kb = 0; kb < nstep; ++kb) {
             const int j = kb % KPB;
@@ -1839,16 +1912,11 @@ template <typename block_q_t, bool AOS, bool Q8, bool SPLIT = false> struct gate
             typename F::raw r;
             F::load(r, sb, sl, kb, j);
             simd<uint32_t, 8 * NW> b[NT];
-            simd<uint32_t, 8 * NW> bl[SPLIT ? NT : 1];
+            simd<uint32_t, 8 * NW> bl[NT];
             simd<float, NW>        db[NT];
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
-                b[nt]  = xmx::load_2d<typename A::HW, uint32_t, NW, 8>(bq, bw - 1, K / 4 - 1, bw - 1, b0 + nt * NW, kb * 8);
-                if constexpr (SPLIT) {
-                    bl[nt] = xmx::load_2d<typename A::HW, uint32_t, NW, 8>(bq + (size_t) K / 4 * Npad, bw - 1, K / 4 - 1,
-                                                                          bw - 1, b0 + nt * NW, kb * 8);
-                }
-                db[nt] = block_load<float, NW>(bd + (size_t) kb * Npad + b0 + nt * NW, overaligned_tag<64>{});
+                bsrc.load(kb, nt, b[nt], bl[nt], db[nt]);
             }
             simd<float, MR> da = F::scale_i8(r);
             auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
@@ -1940,10 +2008,11 @@ template <typename block_q_t, bool AOS, bool Q8, bool SPLIT = false> struct gate
                         dl |= (simd<uint32_t, BN>(ql) & 0xffu) << (8 * bb);
                     }
                 }
-                block_store<uint32_t, BN>(oq + ((size_t) kq * 8 + wd) * Npad + b0, dw, overaligned_tag<16>{});
+                // with the split, the k step's 8 rows of each plane in turn (gg_i8_b, packed)
+                const size_t row = SPLIT ? (size_t) kq * 16 + wd : (size_t) kq * 8 + wd;
+                block_store<uint32_t, BN>(oq + row * Npad + b0, dw, overaligned_tag<16>{});
                 if constexpr (SPLIT) {
-                    block_store<uint32_t, BN>(oq + ((size_t) FR / 4 + (size_t) kq * 8 + wd) * Npad + b0, dl,
-                                              overaligned_tag<16>{});
+                    block_store<uint32_t, BN>(oq + (row + 8) * Npad + b0, dl, overaligned_tag<16>{});
                 }
             }
             simd<float, BN> ds = d;
@@ -2025,7 +2094,7 @@ bool ggml_sycl_grouped_gemm_int8_ok(ggml_type type, const char * src0_dd, size_t
 bool ggml_sycl_gate_up_int8(ggml_type type, const char * gate, const char * up, size_t expert_stride,
                             const ggml_sycl_gg_tile * tiles, const uint32_t * bq, const float * bd, void * out_q,
                             float * out_d, int F, int K, int Npad, bool merged, bool reordered, int64_t n_tiles,
-                            dpct::queue_ptr stream) {
+                            dpct::queue_ptr stream, const mmid_row_mapping * bmap, int64_t bne1, int64_t xrows) {
 #if GGML_SYCL_FG_BUILD_SG(16)
     if (F % GG_MR != 0 || (uintptr_t) bq % 64 != 0 || (uintptr_t) bd % 64 != 0 || (uintptr_t) out_q % 64 != 0 ||
         (out_d && (uintptr_t) out_d % 64 != 0)) {
@@ -2040,15 +2109,19 @@ bool ggml_sycl_gate_up_int8(ggml_type type, const char * gate, const char * up, 
         const sycl::nd_range<1> range((size_t) n_tiles * (F / GG_MR) * 2, 2);
         launched = fg_visit_layout<block_q_t>(reordered, [&](auto tag) {
             constexpr bool aos = !decltype(tag)::reordered;
-            auto go = [&](auto q8c, auto splitc) {
-                stream->parallel_for(range, gate_up_int8_esimd_kernel<block_q_t, aos, decltype(q8c)::value, decltype(splitc)::value>{
-                                                gate, up, expert_stride, tiles, bq, bd, out_q, out_d, F, K, Npad, merged });
+            auto go = [&](auto q8c, auto splitc, auto gatherc) {
+                stream->parallel_for(range, gate_up_int8_esimd_kernel<block_q_t, aos, decltype(q8c)::value,
+                                                                      decltype(splitc)::value, decltype(gatherc)::value>{
+                                                gate, up, expert_stride, tiles, bq, bd, out_q, out_d, F, K, Npad, merged,
+                                                bmap, bne1, xrows });
             };
             const bool split = ggml_sycl_grouped_gemm_int8_split();
+            // the paired kernel reads x per token in the MoE chain: only the gathered variants are built
+            GGML_ASSERT(bmap);
             if (out_d) {
-                split ? go(std::true_type{}, std::true_type{}) : go(std::true_type{}, std::false_type{});
+                split ? go(std::true_type{}, std::true_type{}, std::true_type{}) : go(std::true_type{}, std::false_type{}, std::true_type{});
             } else {
-                split ? go(std::false_type{}, std::true_type{}) : go(std::false_type{}, std::false_type{});
+                split ? go(std::false_type{}, std::true_type{}, std::true_type{}) : go(std::false_type{}, std::false_type{}, std::true_type{});
             }
         });
     });
@@ -2056,6 +2129,7 @@ bool ggml_sycl_gate_up_int8(ggml_type type, const char * gate, const char * up, 
 #else
     (void) type; (void) gate; (void) up; (void) expert_stride; (void) tiles; (void) bq; (void) bd; (void) out_q;
     (void) out_d; (void) F; (void) K; (void) Npad; (void) merged; (void) reordered; (void) n_tiles; (void) stream;
+    (void) bmap; (void) bne1; (void) xrows;
     return false;
 #endif
 }
@@ -2063,7 +2137,8 @@ bool ggml_sycl_gate_up_int8(ggml_type type, const char * gate, const char * up, 
 bool ggml_sycl_grouped_gemm_int8(ggml_type type, const char * src0_dd, size_t expert_stride,
                                  const ggml_sycl_gg_tile * tiles, const uint32_t * bq, const float * bd, float * dst,
                                  int M, int Npad, int K, bool tight, const ggml_sycl_gg_rows & dst_rows, bool reordered,
-                                 int64_t n_tiles, dpct::queue_ptr stream) {
+                                 int64_t n_tiles, dpct::queue_ptr stream, const mmid_row_mapping * bmap, int64_t bne1,
+                                 int64_t xrows) {
 #if GGML_SYCL_FG_BUILD_SG(16)
     if ((uintptr_t) bq % 64 != 0 || (uintptr_t) bd % 64 != 0) {
         return false;
@@ -2083,12 +2158,17 @@ bool ggml_sycl_grouped_gemm_int8(ggml_type type, const char * src0_dd, size_t ex
                     return;
                 }
             }
-            if (ggml_sycl_grouped_gemm_int8_split()) {
-                stream->parallel_for(range, grouped_gemm_int8_esimd_kernel<block_q_t, aos, 32, true>{
-                                                src0_dd, expert_stride, tiles, bq, bd, dst, M, Npad, K, tight, dst_rows });
+            auto go = [&](auto splitc, auto gatherc) {
+                stream->parallel_for(range, grouped_gemm_int8_esimd_kernel<block_q_t, aos, 32, decltype(splitc)::value,
+                                                                           decltype(gatherc)::value>{
+                                                src0_dd, expert_stride, tiles, bq, bd, dst, M, Npad, K, tight, dst_rows,
+                                                bmap, bne1, xrows });
+            };
+            const bool split = ggml_sycl_grouped_gemm_int8_split();
+            if (bmap) {
+                split ? go(std::true_type{}, std::true_type{}) : go(std::false_type{}, std::true_type{});
             } else {
-                stream->parallel_for(range, grouped_gemm_int8_esimd_kernel<block_q_t, aos, 32>{
-                                                src0_dd, expert_stride, tiles, bq, bd, dst, M, Npad, K, tight, dst_rows });
+                split ? go(std::true_type{}, std::false_type{}) : go(std::false_type{}, std::false_type{});
             }
         });
     });
@@ -2096,6 +2176,7 @@ bool ggml_sycl_grouped_gemm_int8(ggml_type type, const char * src0_dd, size_t ex
 #else
     (void) type; (void) src0_dd; (void) expert_stride; (void) tiles; (void) bq; (void) bd; (void) dst; (void) M;
     (void) Npad; (void) K; (void) tight; (void) dst_rows; (void) reordered; (void) n_tiles; (void) stream;
+    (void) bmap; (void) bne1; (void) xrows;
     return false;
 #endif
 }
