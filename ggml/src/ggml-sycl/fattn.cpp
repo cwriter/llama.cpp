@@ -102,7 +102,7 @@ static void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_t
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE     =   0,
     BEST_FATTN_KERNEL_VEC      = 100,
-    BEST_FATTN_KERNEL_DPAS     = 120, // q4_0 / q8_0 K/V decode on Xe2 XMX
+    BEST_FATTN_KERNEL_DPAS     = 120, // Xe2 XMX decode and prefill
     BEST_FATTN_KERNEL_ONEDNN   = 150, // oneDNN SDPA: native F16 (PR #25222)
     BEST_FATTN_KERNEL_TILE     = 200,
     BEST_FATTN_KERNEL_MKL      = 300,
@@ -269,8 +269,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         }
     }
 
-    // DPAS reads the listed rows directly, even when staging the entire cache would exceed the budget.
-    if (kv_rows && ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
+    // DPAS handles row lists directly and takes opt-in prefill before oneDNN and oneMKL.
+    if ((kv_rows || (Q->ne[1] >= 32 && g_ggml_sycl_fa_dpas == 2)) && ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
         return BEST_FATTN_KERNEL_DPAS;
     }
 

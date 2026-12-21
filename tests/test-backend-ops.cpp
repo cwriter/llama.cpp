@@ -18638,8 +18638,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
     // Muse-Glimmer prefill with an interleaved cache and a partial final tile
-    for (ggml_type type_KV : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 513, 33, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 2048, 513, 33, 3, type_KV, true));
+    }
+
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 4, 1024, 513, 33, 2, GGML_TYPE_Q8_0, true, true));
+
+    // Prefill with key splits, sinks, multiple sequences and partial tiles
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        for (int hs : {64, 96, 128, 256}) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {4, 1}, 1024, 64, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 1025, 40, true, true, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 113, 300, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {3, 1}, 4100, 77, false, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 2048, 1000, 200, 3, type_KV, true));
     }
 
     // flash attention over a list of K/V rows per slice (unified KV cache)
