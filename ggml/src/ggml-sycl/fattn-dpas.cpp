@@ -1083,11 +1083,27 @@ static void fattn_dpas_prefill_case(ggml_backend_sycl_context & ctx, ggml_tensor
     p.nb31    = mask ? mask->nb[1] : 0;
     p.nb33    = mask ? mask->nb[3] : 0;
 
-    // Split the keys only when the row chunks cannot fill one wave.
+    // Split the keys when the row chunks cannot fill one wave.
     const int wave     = std::max(1, ggml_sycl_info().devices[ctx.device].nsm * 2);
     constexpr int TK   = fa_pf_tk<D>();
     const int ntiles   = (ne11 + TK - 1) / TK;
-    int nsplit = std::max(1, std::min(wave / (nkvh * ne03 * p.nqc), ntiles));
+    const int blocks   = nkvh * ne03 * p.nqc;
+    int nsplit = std::max(1, std::min(wave / blocks, ntiles));
+    if (blocks >= wave) {
+        // An Xe2 core holds 32 sub-groups at 256 GRF, so a partial last wave leaves cores idle.
+        // Split the keys to fill it while every split keeps enough tiles to pay for the combine.
+        constexpr int min_tiles = 32;
+        const int     resident  = wave * (32 / fa_pf_nsg<D>());
+        double        best      = 0.0;
+        for (int s = 1; s <= 8 && (s == 1 || ntiles / s >= min_tiles); ++s) {
+            const int    n   = blocks * s;
+            const double eff = (double) n / (double) (((n + resident - 1) / resident) * resident);
+            if (eff > best + 0.02) {
+                best   = eff;
+                nsplit = s;
+            }
+        }
+    }
     p.chunk    = ((ntiles + nsplit - 1) / nsplit) * TK;
     nsplit     = (ne11 + p.chunk - 1) / p.chunk;
     p.nsplit   = nsplit;
