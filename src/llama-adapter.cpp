@@ -148,6 +148,17 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
     return nullptr;
 }
 
+static bool buft_dev_has_extra(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    auto get_extra_bufts = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+    for (auto * extra = get_extra_bufts ? get_extra_bufts(dev) : nullptr; extra && *extra; ++extra) {
+        if (*extra == buft) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter) {
     ggml_context * ctx_init;
     gguf_init_params meta_gguf_params = {
@@ -355,6 +366,12 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
                 break;
             }
+        }
+
+        // an extra buffer type of a GPU only takes the weights of the model, its default one takes any tensor
+        auto * buft_dev = ggml_backend_buft_get_device(buft);
+        if (buft_dev && ggml_backend_dev_type(buft_dev) != GGML_BACKEND_DEVICE_TYPE_CPU && buft_dev_has_extra(buft_dev, buft)) {
+            buft = ggml_backend_dev_buffer_type(buft_dev);
         }
 
         LLAMA_LOG_DEBUG("%s: lora for '%s' -> '%s'\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));

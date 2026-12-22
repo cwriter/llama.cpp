@@ -214,6 +214,8 @@ int g_ggml_sycl_float_commutative = 1;
 int g_ggml_sycl_kv_soa = 0;
 int g_ggml_sycl_kq_mask_bits = GGML_SYCL_KQ_MASK_DEFAULT;
 int g_ggml_sycl_usm_system = 0;
+static int g_ggml_sycl_usm_system_place_on_gpu_device = 1;
+static int g_ggml_sycl_reorder_on_load = 1;
 int g_ggml_sycl_mem_save = GGML_SYCL_MEM_SAVE_DEFAULT;
 size_t g_ggml_sycl_reorder_chunk_bytes = 32ull << 20;
 int g_ggml_sycl_vram_check = 1;
@@ -618,6 +620,8 @@ static void ggml_check_sycl() try {
 #endif
 
         g_ggml_sycl_usm_system = ggml_sycl_get_env("GGML_SYCL_USM_SYSTEM", 0);
+        g_ggml_sycl_usm_system_place_on_gpu_device = ggml_sycl_get_env("GGML_SYCL_USM_SYSTEM_PLACE_ON_GPU_DEVICE", 1);
+        g_ggml_sycl_reorder_on_load = ggml_sycl_get_env("GGML_SYCL_REORDER_ON_LOAD", 1);
         g_ggml_sycl_mem_save = ggml_sycl_get_env("GGML_SYCL_MEM_SAVE", GGML_SYCL_MEM_SAVE_DEFAULT);
         g_ggml_sycl_reorder_chunk_bytes = (size_t) std::max(1, ggml_sycl_get_env("GGML_SYCL_REORDER_CHUNK_KIB", 32 * 1024)) << 10;
         // GGML_SYCL_BMG_VRAM_CHECK is the former name
@@ -835,6 +839,8 @@ static void ggml_check_sycl() try {
                       g_ggml_sycl_usm_system,
                       (g_ggml_sycl_usm_system & GGML_SYCL_USM_SYSTEM_ALLOC)          != 0,
                       (g_ggml_sycl_usm_system & GGML_SYCL_USM_SYSTEM_MAPPED_WEIGHTS) != 0);
+        GGML_LOG_INFO("  GGML_SYCL_USM_SYSTEM_PLACE_ON_GPU_DEVICE: %d\n", g_ggml_sycl_usm_system_place_on_gpu_device);
+        GGML_LOG_INFO("  GGML_SYCL_REORDER_ON_LOAD: %d\n", g_ggml_sycl_reorder_on_load);
         GGML_LOG_INFO("  GGML_SYCL_MEM_SAVE: 0x%x\n", g_ggml_sycl_mem_save);
         GGML_LOG_INFO("  GGML_SYCL_VRAM_CHECK: %d\n", g_ggml_sycl_vram_check);
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_HOST_PINNED_MEM: %d\n", g_ggml_sycl_enable_host_pinned_mem);
@@ -1044,10 +1050,56 @@ struct ggml_backend_sycl_buffer_context {
     }
 };
 
+struct ggml_backend_sycl_buffer_type_context {
+    int device;
+    std::string name;
+
+    // each buffer type has its own stream
+    queue_ptr stream = nullptr;
+
+    // weights are written in the reordered layout, see ggml_sycl_reorders_on_load()
+    bool reorder = false;
+};
+
 static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_type_t buft);
 
 static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
     return buffer->buft->iface.get_name == ggml_backend_sycl_buffer_type_get_name;
+}
+
+static bool ggml_backend_sycl_buft_is_reorder(ggml_backend_buffer_type_t buft) {
+    return buft->iface.get_name == ggml_backend_sycl_buffer_type_get_name &&
+           static_cast<const ggml_backend_sycl_buffer_type_context *>(buft->context)->reorder;
+}
+
+inline bool ggml_sycl_supports_reorder_mul_mat_sycl(enum ggml_type type);
+inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type);
+static bool ggml_sycl_has_reorder_planes(ggml_type type);
+
+// The weights a reorder buffer holds in the reordered layout: 2D, and of a type whose reordered layout every mat-mul
+// path reads.
+static bool ggml_sycl_reorders_on_load(int device, const ggml_tensor * t) {
+    return g_ggml_sycl_enable_optimize && ggml_sycl_info().devices[device].opt_feature.reorder &&
+           ggml_sycl_has_reorder_planes(t->type) && ggml_sycl_supports_reorder_mmvq(t->type) &&
+           (!g_ggml_sycl_prioritize_dmmv || ggml_sycl_supports_reorder_mul_mat_sycl(t->type)) && t->view_src == nullptr &&
+           t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+}
+
+// Pages of a system allocation that a copy wrote stay in host memory. The GPU then reads them over PCIe for each
+// token, or takes slow page faults on the first one.
+static void ggml_sycl_place_on_gpu_device(const ggml_tensor * weight, dpct::queue_ptr stream) {
+    const ggml_backend_buffer_t buffer = weight->view_src ? weight->view_src->buffer : weight->buffer;
+    if (!g_ggml_sycl_usm_system_place_on_gpu_device || !buffer || !ggml_backend_buffer_is_sycl(buffer) ||
+        !static_cast<const ggml_backend_sycl_buffer_context *>(buffer->context)->is_usm_system) {
+        return;
+    }
+    // the driver moves blocks of 2 MiB, the first and last one can be shared with other tensors
+    const uintptr_t base  = (uintptr_t) ggml_backend_buffer_get_base(buffer);
+    const uintptr_t end   = base + ggml_backend_buffer_get_size(buffer);
+    const uintptr_t first = std::max(base, (uintptr_t) weight->data / MEM_SIZE_2M * MEM_SIZE_2M);
+    const uintptr_t last  = std::min(end, GGML_PAD((uintptr_t) weight->data + ggml_nbytes(weight), (uintptr_t) MEM_SIZE_2M));
+    // the runtime starts the prefetch with the next command on this queue
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->prefetch((const void *) first, last - first)));
 }
 
 static void ggml_sycl_upload_join_all();
@@ -1136,6 +1188,9 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
                 ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
                 tensor->extra                 = extra;
                 ctx->tensor_extras.push_back(extra);
+                if (ggml_backend_sycl_buft_is_reorder(buffer->buft) && ggml_sycl_reorders_on_load(ctx->device, tensor)) {
+                    extra->optimized_feature.set_reordered(tensor->type);
+                }
                 // llama.cpp names the KV cache tensors cache_k_l* / cache_v_l*; nothing else in
                 // a non-weight buffer carries that prefix. The QSA indexer cache (cache_idx_*) is
                 // written and read in half rows (raw | pooled key), less than a span, so it stays canonical
@@ -1219,6 +1274,89 @@ static bool ggml_sycl_moe_restorable_type(ggml_type type) {
     return ggml_sycl_moe_planes(type, planes, true) > 0;
 }
 
+// The planes of every reordered weight layout, dense or MoE. A dense weight is laid out like one expert slice
+static int ggml_sycl_reorder_planes(ggml_type type, ggml_sycl_moe_plane * p) {
+    if (type == GGML_TYPE_Q4_0) {
+        // not in fg_soa_layout, the fused GEMM reads only the canonical blocks of this type
+        p[0] = { 1, { offsetof(block_q4_0, qs), 0 }, { sizeof(block_q4_0::qs), 0 } };
+        p[1] = { 1, { offsetof(block_q4_0, d), 0 }, { sizeof(block_q4_0::d), 0 } };
+        return 2;
+    }
+    int count = 0;
+    fg_visit_type(type, true, [&](auto tag) {
+        using layout = fg_soa_layout<typename decltype(tag)::type>;
+        count = layout::nstreams;
+        std::copy_n(layout::planes, count, p);
+    });
+    return count;
+}
+
+static bool ggml_sycl_has_reorder_planes(ggml_type type) {
+    ggml_sycl_moe_plane planes[4];
+    return ggml_sycl_reorder_planes(type, planes) > 0;
+}
+
+// Copy one plane field of n blocks between the canonical blocks and the plane. N: bytes of the field, 0 if not constant
+template <bool TO_PLANE, size_t N>
+static void ggml_sycl_copy_plane_fields(char * plane, char * blocks, size_t stride, const ggml_sycl_moe_plane & p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        char * block = blocks + i * stride;
+        for (int s = 0; s < p.n_seg; ++s) {
+            const size_t size = N ? N : p.size[s];
+            memcpy(TO_PLANE ? plane : block + p.aos[s], TO_PLANE ? block + p.aos[s] : plane, size);
+            plane += size;
+        }
+    }
+}
+
+template <bool TO_PLANE>
+static void ggml_sycl_copy_plane(char * plane, char * blocks, size_t stride, const ggml_sycl_moe_plane & p, size_t n) {
+    switch (p.n_seg == 1 ? p.size[0] : 0) {
+        case 2:   return ggml_sycl_copy_plane_fields<TO_PLANE, 2>  (plane, blocks, stride, p, n);
+        case 4:   return ggml_sycl_copy_plane_fields<TO_PLANE, 4>  (plane, blocks, stride, p, n);
+        case 12:  return ggml_sycl_copy_plane_fields<TO_PLANE, 12> (plane, blocks, stride, p, n);
+        case 16:  return ggml_sycl_copy_plane_fields<TO_PLANE, 16> (plane, blocks, stride, p, n);
+        case 32:  return ggml_sycl_copy_plane_fields<TO_PLANE, 32> (plane, blocks, stride, p, n);
+        case 64:  return ggml_sycl_copy_plane_fields<TO_PLANE, 64> (plane, blocks, stride, p, n);
+        case 128: return ggml_sycl_copy_plane_fields<TO_PLANE, 128>(plane, blocks, stride, p, n);
+        default:  return ggml_sycl_copy_plane_fields<TO_PLANE, 0>  (plane, blocks, stride, p, n);
+    }
+}
+
+// Write bytes [begin, begin + size) of the reordered layout of a dense weight, read from its canonical blocks
+static void ggml_sycl_reorder_fill(char * dst, const char * canonical, ggml_type type, size_t nblocks, size_t begin, size_t size) {
+    ggml_sycl_moe_plane planes[4];
+    const int    n_planes = ggml_sycl_reorder_planes(type, planes);
+    const size_t stride   = ggml_type_size(type);
+    const size_t end      = begin + size;
+    char *       blocks   = const_cast<char *>(canonical);  // only read
+    size_t start = 0;
+    for (int f = 0; f < n_planes; ++f) {
+        const size_t n    = planes[f].size[0] + planes[f].size[1];
+        const size_t stop = std::min(end, start + nblocks * n);
+        size_t       pos  = std::max(begin, start);
+        while (pos < stop) {
+            const size_t ib   = (pos - start) / n;
+            const size_t skip = (pos - start) % n;
+            const size_t full = skip == 0 ? (stop - pos) / n : 0;
+            if (full > 0) {
+                ggml_sycl_copy_plane<true>(dst + (pos - begin), blocks + ib * stride, stride, planes[f], full);
+                pos += full * n;
+            } else {
+                // a field that a chunk border cuts
+                char field[QK_K];
+                GGML_ASSERT(n <= sizeof(field));
+                ggml_sycl_copy_plane<true>(field, blocks + ib * stride, stride, planes[f], 1);
+                const size_t part = std::min(n - skip, stop - pos);
+                memcpy(dst + (pos - begin), field + skip, part);
+                pos += part;
+            }
+        }
+        start += nblocks * n;
+    }
+    GGML_ASSERT(start == nblocks * stride);
+}
+
 // The weight a view of whole expert slices reads, the view itself if it is not a view, nullptr for any other
 // view. The MoE cache gives the matmuls such views of its banks, so the view shares the layout of the bank
 static const ggml_tensor * ggml_sycl_moe_slice_root(const ggml_tensor * t) {
@@ -1238,7 +1376,7 @@ static const ggml_tensor * ggml_sycl_moe_reordered_owner(const ggml_tensor * ten
     while (tensor->view_src) {
         tensor = tensor->view_src;
     }
-    if (!ggml_sycl_moe_restorable_type(tensor->type) || !tensor->buffer || !ggml_backend_buffer_is_sycl(tensor->buffer)) {
+    if (!ggml_sycl_has_reorder_planes(tensor->type) || !tensor->buffer || !ggml_backend_buffer_is_sycl(tensor->buffer)) {
         return nullptr;
     }
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(tensor->extra);
@@ -1259,22 +1397,24 @@ static void ggml_sycl_moe_weight_transfer(const ggml_tensor * tensor, void * dat
     const size_t block_bytes = ggml_type_size(owner->type);
     GGML_ASSERT(slice_bytes > 0 && slice_bytes % block_bytes == 0);
     const size_t nblocks = slice_bytes / block_bytes;
-    ggml_sycl_moe_stream streams[4];
-    const int n_streams = ggml_sycl_moe_streams(owner->type, streams);
-    GGML_ASSERT(n_streams > 0);
+    ggml_sycl_moe_plane planes[4];
+    const int n_planes = ggml_sycl_reorder_planes(owner->type, planes);
+    GGML_ASSERT(n_planes > 0);
     auto * ctx = static_cast<ggml_backend_sycl_buffer_context *>(owner->buffer->context);
     ggml_sycl_set_device(ctx->device);
     std::vector<uint8_t> packed(slice_bytes);
     std::vector<uint8_t> canonical(slice_bytes);
     auto permute = [&](bool to_soa) {
         size_t plane = 0;
-        for (int f = 0; f < n_streams; ++f) {
-            for (size_t b = 0; b < nblocks; ++b) {
-                auto * soa = packed.data() + plane + b * streams[f].size;
-                auto * block = canonical.data() + b * block_bytes + streams[f].aos;
-                memcpy(to_soa ? soa : block, to_soa ? block : soa, streams[f].size);
+        for (int f = 0; f < n_planes; ++f) {
+            char * soa    = (char *) packed.data() + plane;
+            char * blocks = (char *) canonical.data();
+            if (to_soa) {
+                ggml_sycl_copy_plane<true>(soa, blocks, block_bytes, planes[f], nblocks);
+            } else {
+                ggml_sycl_copy_plane<false>(soa, blocks, block_bytes, planes[f], nblocks);
             }
-            plane += nblocks * streams[f].size;
+            plane += nblocks * (planes[f].size[0] + planes[f].size[1]);
         }
         GGML_ASSERT(plane == slice_bytes);
     };
@@ -1370,10 +1510,14 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
-    if (ggml_sycl_moe_reordered_owner(tensor)) {
+    // a whole weight of a reorder buffer goes through the staging below, which writes it in the reordered layout
+    const bool reorder = ggml_backend_sycl_buft_is_reorder(buffer->buft) && ggml_sycl_moe_reordered_owner(tensor) == tensor &&
+                         offset == 0 && size == ggml_nbytes(tensor);
+    if (!reorder && ggml_sycl_moe_reordered_owner(tensor)) {
         ggml_sycl_moe_weight_transfer(tensor, const_cast<void *>(data), offset, size, true);
         return;
     }
+    const size_t nblocks = reorder ? size / ggml_type_size(tensor->type) : 0;
     // A caller always hands over canonical bytes (a session file has to be readable by any build),
     // so permute into span order here rather than making every writer aware of the layout. The
     // staging loop below memcpy()s out of this buffer on the host, so the local outlives the copy.
@@ -1499,6 +1643,8 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
             char * stage = stg.data + stg.head;
             if (soa) {
                 ggml_sycl_kv_soa_canonical_to_span(stage, src, chunk);
+            } else if (reorder) {
+                ggml_sycl_reorder_fill(stage, (const char *) data, tensor->type, nblocks, size - remaining, chunk);
             } else {
                 memcpy(stage, src, chunk);
             }
@@ -1510,6 +1656,10 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
             dst       += chunk;
             remaining -= chunk;
         }
+        if (ctx->is_usm_system && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !stg.used.empty()) {
+            stg.used.back().ev.wait_and_throw();
+            ggml_sycl_place_on_gpu_device(tensor, stream);
+        }
         return;
     }
 
@@ -1519,6 +1669,8 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     char * host_buf = (char *) malloc(size);
     if (soa) {
         ggml_sycl_kv_soa_canonical_to_span(host_buf, data, size);
+    } else if (reorder) {
+        ggml_sycl_reorder_fill(host_buf, (const char *) data, tensor->type, nblocks, 0, size);
     } else {
         memcpy(host_buf, data, size);
     }
@@ -2035,13 +2187,6 @@ static const ggml_backend_buffer_i ggml_backend_sycl_buffer_interface = {
 };
 
 // sycl buffer type
-struct ggml_backend_sycl_buffer_type_context {
-    int device;
-    std::string name;
-
-    // each buffer type has its own stream
-    queue_ptr stream = nullptr;
-};
 
 static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
     ggml_backend_sycl_buffer_type_context * ctx = (ggml_backend_sycl_buffer_type_context *)buft->context;
@@ -2208,8 +2353,7 @@ static size_t ggml_backend_sycl_buffer_type_get_max_alloc_size(ggml_backend_buff
 // expert weight reordered (init_tensor), so their bytes in memory are not the ones they were given. Any other
 // quantized tensor is stored as given: init_tensor attaches no layout to it, and to nothing in a compute buffer
 static bool ggml_backend_sycl_buffer_type_set_tensor_is_copy(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    GGML_UNUSED(buft);
-    if (ggml_sycl_kq_mask_eligible(tensor)) {
+    if (ggml_sycl_kq_mask_eligible(tensor) || ggml_backend_sycl_buft_is_reorder(buft)) {
         return false;
     }
     return !ggml_is_quantized(tensor->type) || (strncmp(tensor->name, "cache_", 6) != 0 && tensor->ne[2] <= 1);
@@ -6213,6 +6357,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
 
     if (reorder_qw(src0, ctx->stream())) {
         extra->optimized_feature.set_reordered(src0->type);  // and so it is not reordered twice
+        ggml_sycl_place_on_gpu_device(src0, ctx->stream());
     }
 }
 
@@ -6276,6 +6421,7 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
     if (reorder_qw(src0, ctx->stream())) {
         extra->optimized_feature.set_reordered(src0->type);
+        ggml_sycl_place_on_gpu_device(src0, ctx->stream());
     }
 }
 
@@ -8507,7 +8653,8 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
     ggml_sycl_upload_join(sycl_ctx->device);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT((buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) || ggml_backend_sycl_buft_is_reorder(buf->buft)) &&
+                "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     if (ggml_sycl_moe_fill_reordered(sycl_ctx, tensor, data, offset, size)) {
         return;
@@ -8591,7 +8738,8 @@ static void ggml_backend_sycl_get_tensor_async(ggml_backend_t backend,
     ggml_sycl_upload_join(sycl_ctx->device);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT((buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) || ggml_backend_sycl_buft_is_reorder(buf->buft)) &&
+                "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     if (ggml_sycl_kq_mask_is_bits(tensor) || ggml_sycl_kv_is_soa(tensor) || ggml_sycl_moe_reordered_owner(tensor)) {
         // unpacking and unpermuting need the bytes in hand, so this one copy has to be synchronous
@@ -10189,7 +10337,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             if (node->src[j] != nullptr) {
-                assert(node->src[j]->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
+                assert(node->src[j]->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) ||
+                       ggml_backend_sycl_buft_is_reorder(node->src[j]->buffer->buft));
             }
         }
 #endif
@@ -12327,12 +12476,35 @@ static bool ggml_backend_sycl_op_reads_mapped_weight(const ggml_tensor * op) {
     return false;
 }
 
+// only a mat-mul reads a tensor of a reorder buffer, and only as its weight
+static bool ggml_backend_sycl_op_misreads_reordered(const ggml_tensor * op) {
+    if (ggml_sycl_is_view_or_noop(op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        const ggml_tensor * src = op->src[i];
+        if (src == nullptr) {
+            continue;
+        }
+        const ggml_backend_buffer_t buffer = src->view_src ? src->view_src->buffer : src->buffer;
+        if (buffer == nullptr || !ggml_backend_sycl_buft_is_reorder(buffer->buft)) {
+            continue;
+        }
+        const int device = static_cast<const ggml_backend_sycl_buffer_type_context *>(buffer->buft->context)->device;
+        if (op->op != GGML_OP_MUL_MAT || i != 0 || !ggml_sycl_reorders_on_load(device, src)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     bool res = do_ggml_backend_sycl_device_supports_op(dev, op);
     if (res && op->op != GGML_OP_GET_ROWS && (g_ggml_sycl_usm_system & GGML_SYCL_USM_SYSTEM_MAPPED_WEIGHTS) &&
         ggml_backend_sycl_op_reads_mapped_weight(op)) {
         res = false;
     }
+    res = res && !ggml_backend_sycl_op_misreads_reordered(op);
     GGML_SYCL_DEBUG("[SYCL] call %s op->op=%s op->type=%s -> %s\n", __func__, ggml_op_name(op->op),
                     ggml_type_name(op->type), res ? "true" : "false");
     return res;
@@ -12775,11 +12947,37 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 catch (const sycl::exception &) { return false; }
 catch (...)                     { return false; }
 
+// Weights of mat-muls, converted to the reordered layout on the host while they are uploaded. The model loader takes it
+// before the default buffer type for each weight that supports_op accepts. NULL-terminated, empty when off.
+static ggml_backend_buffer_type_t * ggml_backend_sycl_device_get_extra_bufts(ggml_backend_dev_t dev) {
+    static std::mutex mutex;
+    static ggml_backend_buffer_type   types[GGML_SYCL_MAX_DEVICES];
+    static ggml_backend_buffer_type_t lists[GGML_SYCL_MAX_DEVICES][2] = {};
+
+    const int device = static_cast<const ggml_backend_sycl_device_context *>(dev->context)->device;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (g_ggml_sycl_reorder_on_load && g_ggml_sycl_enable_optimize && lists[device][0] == nullptr &&
+        ggml_sycl_info().devices[device].opt_feature.reorder) {
+        queue_ptr stream = &dpct::dev_mgr::instance().get_device(device).default_queue();
+        types[device] = {
+            /* .iface    = */ ggml_backend_sycl_buffer_type_interface,
+            /* .device   = */ dev,
+            /* .context  = */ new ggml_backend_sycl_buffer_type_context{device, GGML_SYCL_NAME + std::to_string(device) + "_Reorder", stream, true},
+        };
+        lists[device][0] = &types[device];
+    }
+    return lists[device];
+}
+
 static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, const char *name) {
     GGML_UNUSED(reg);
 
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *)ggml_backend_sycl_split_buffer_type;
+    }
+
+    if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
+        return (void *)ggml_backend_sycl_device_get_extra_bufts;
     }
 
     // Tensor parallelism (--split-mode tensor) entry points.
