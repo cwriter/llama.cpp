@@ -1093,6 +1093,16 @@ static bool ggml_sycl_reorders_on_load(int device, const ggml_tensor * t) {
            (!g_ggml_sycl_prioritize_dmmv || ggml_sycl_supports_reorder_mul_mat_sycl(t->type));
 }
 
+// Xe2 reads a weight about 1.4% slower if a copy from the host wrote it last than after any write on the device, even
+// with the same bytes. So write it once more in place.
+static void ggml_sycl_rewrite_on_device(const ggml_tensor * weight, dpct::queue_ptr stream) {
+    uint64_t * x = (uint64_t *) weight->data;
+    stream->parallel_for(sycl::range<1>(ggml_nbytes(weight) / sizeof(uint64_t)), [=](sycl::id<1> i) {
+        volatile uint64_t * p = x + i[0]; // volatile: keep the store
+        *p = *p;
+    });
+}
+
 // Pages of a system allocation that a copy wrote stay in host memory. The GPU then reads them over PCIe for each
 // token, or takes slow page faults on the first one.
 static void ggml_sycl_place_on_gpu_device(const ggml_tensor * weight, dpct::queue_ptr stream) {
@@ -1691,6 +1701,9 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
         if (ctx->is_usm_system && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !stg.used.empty()) {
             stg.used.back().ev.wait_and_throw();
             ggml_sycl_place_on_gpu_device(tensor, stream);
+        } else if (reorder && ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[ctx->device].hw_info.arch)) {
+            ggml_sycl_upload_join(ctx->device);
+            ggml_sycl_rewrite_on_device(tensor, stream);
         }
         return;
     }
