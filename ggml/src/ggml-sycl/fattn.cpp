@@ -22,6 +22,7 @@
 #include "fattn-onednn.hpp"
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
+#include "fattn-xmx.hpp"
 
 extern int g_ggml_sycl_fattn_prefer_vec;
 
@@ -102,6 +103,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE     =   0,
     BEST_FATTN_KERNEL_VEC      = 100,
     BEST_FATTN_KERNEL_DPAS     = 120, // q4_0 / q8_0 K/V decode on Xe2 XMX
+    BEST_FATTN_KERNEL_XMX      = 130, // prefill on Xe2 XMX, reads a packed mask
     BEST_FATTN_KERNEL_ONEDNN   = 150, // oneDNN SDPA: native F16 (PR #25222)
     BEST_FATTN_KERNEL_TILE     = 200,
     BEST_FATTN_KERNEL_MKL      = 300,
@@ -260,6 +262,12 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
+    // only the types that TILE takes too, so that decode does not leave the device
+    if (ggml_sycl_fattn_kv_type_supported(K->type) && ggml_sycl_fattn_kv_type_supported(V->type) &&
+        ggml_sycl_flash_attn_ext_xmx_supported(device, dst)) {
+        return BEST_FATTN_KERNEL_XMX;
+    }
+
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
     // calling _supported() on every decode FA call.
@@ -397,6 +405,8 @@ bool ggml_sycl_fattn_reads_mask_bits(const ggml_tensor * dst) {
     switch (ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst)) {
         case BEST_FATTN_KERNEL_TILE:
             return ggml_sycl_fattn_tile_reads_mask_bits(dst);
+        case BEST_FATTN_KERNEL_XMX:
+            return true;
         case BEST_FATTN_KERNEL_MKL:
             // the chunked oneMKL kernel already takes a one-bit-per-cell selection map, added for
             // the QSA mask fusion; its SEL=2 mode folds the mask into the bit and never reads a
@@ -492,6 +502,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         if (k == BEST_FATTN_KERNEL_ONEDNN)  kname = "ONEDNN";
         if (k == BEST_FATTN_KERNEL_VEC)  kname = "VEC";
         if (k == BEST_FATTN_KERNEL_DPAS) kname = "DPAS";
+        if (k == BEST_FATTN_KERNEL_XMX)  kname = "XMX";
         int64_t delta = 0;
         if (Dk == 256) {
             delta = cur_nkv - last_nkv_d256;
@@ -526,6 +537,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
             break;
         case BEST_FATTN_KERNEL_DPAS:
             ggml_sycl_flash_attn_ext_dpas(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_XMX:
+            ggml_sycl_flash_attn_ext_xmx(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MKL:
             if (mkl_takes_bits) {
@@ -562,6 +576,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
             if (kb == BEST_FATTN_KERNEL_TILE) kname = "TILE";
             if (kb == BEST_FATTN_KERNEL_VEC) kname = "VEC";
             if (kb == BEST_FATTN_KERNEL_DPAS) kname = "DPAS";
+            if (kb == BEST_FATTN_KERNEL_XMX) kname = "XMX";
             GGML_LOG_INFO("[FA-DIAG] #%d %s D=%d n_kv=%lld n_q=%lld "
                     "n_qh=%lld n_kvh=%lld K=%s V=%s "
                     "nb1=%zu nb2=%zu first 64 floats:\n",
@@ -589,11 +604,13 @@ bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_sycl_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
 
-// Mirrors the oneDNN-then-MKL order of ggml_sycl_get_best_fattn_kernel() for a prefill batch. The
-// device only enters the VEC/TILE choice below MKL, so the answer does not depend on it. A capped
+// Mirrors the XMX-oneDNN-MKL order of ggml_sycl_get_best_fattn_kernel() for a prefill batch. A capped
 // node also runs a long short batch on oneMKL; that is not reported here.
 bool ggml_sycl_fattn_picks_mkl(const ggml_tensor * dst) {
     if (!g_ggml_sycl_enable_flash_attention || dst->op != GGML_OP_FLASH_ATTN_EXT || !dst->src[0]) {
+        return false;
+    }
+    if (ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst) == BEST_FATTN_KERNEL_XMX) {
         return false;
     }
     const bool stage_capped = ggml_sycl_fattn_stage_capped(dst);
