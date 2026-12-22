@@ -252,7 +252,7 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
     const ggml_tensor * mask = dst->src[3];
 
     // a node with K/V row lists (src[5]) attends to its listed cells already
-    if (!Q || !K || !V || !mask || dst->src[5] != nullptr) {
+    if (!Q || !K || !V || !mask || dst->src[5] != nullptr || ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
 

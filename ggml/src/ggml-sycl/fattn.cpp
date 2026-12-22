@@ -258,6 +258,13 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * V       = dst->src[2];
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * kv_rows = dst->src[5];
+    const bool has_bias     = ggml_flash_attn_ext_has_bias(dst);
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+
+    // only the tile kernel implements the bias, and not over K/V row lists
+    if (has_bias && (kv_rows || !bias_indexed)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
 
     if (kv_rows) {
         // one list of cache rows per sequence over a single K/V stream (ggml_flash_attn_ext_rows)
@@ -292,7 +299,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
     // calling _supported() on every decode FA call.
     const bool stage_capped = ggml_sycl_fattn_stage_capped(dst);
-    if (stage_capped && !ggml_sycl_fattn_capped_tile(dst) && kv_rows_gather_ok) {
+    if (stage_capped && !bias_indexed && !ggml_sycl_fattn_capped_tile(dst) && kv_rows_gather_ok) {
         return BEST_FATTN_KERNEL_MKL;
     }
 
@@ -316,7 +323,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // Set GGML_SYCL_ENABLE_MKL_FA=0 to force TILE/VEC path for A/B testing.
     // Example: GGML_SYCL_ENABLE_MKL_FA=0 llama-cli -m model.gguf -fa -ngl 99 ...
     // Note: MKL GEMM calls are incompatible with SYCL graph capture replay.
-    if (kv_rows_gather_ok && ggml_sycl_fattn_mkl_supported(dst)) {
+    if (!bias_indexed && kv_rows_gather_ok && ggml_sycl_fattn_mkl_supported(dst)) {
         return BEST_FATTN_KERNEL_MKL;
     }
     for (const ggml_tensor * t : {Q, K, V, mask}) {
@@ -358,6 +365,16 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_NONE;
     }
 
+    // TILE and VEC implement softcap only for head sizes 128 and 256; for other sizes the kernel returns early.
+    if (logit_softcap != 0.0f && V->ne[0] != 128 && V->ne[0] != 256) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    // The indexed bias is supported for head size 128, and 64 without softcap, as in CUDA's kernel selection.
+    if (bias_indexed && (K->ne[0] != V->ne[0] || !(K->ne[0] == 128 || (K->ne[0] == 64 && logit_softcap == 0.0f)))) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
 #ifndef GGML_SYCL_FA_ALL_QUANTS
     if (K->type != V->type) {
         return BEST_FATTN_KERNEL_NONE;
@@ -371,6 +388,11 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // q4_0 / q8_0 K/V decode and small batches on Xe2: read the cache directly, no F16 copy of K and V
     if (ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
         return BEST_FATTN_KERNEL_DPAS;
+    }
+
+    // only the tile kernel implements the indexed bias
+    if (bias_indexed) {
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes.

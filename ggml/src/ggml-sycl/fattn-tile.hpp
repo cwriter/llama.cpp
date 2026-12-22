@@ -558,6 +558,7 @@ template <int  warp_size,
           bool kv_q8_0,
           bool mask_bits,
           bool use_rows,
+          bool bias_indexed,
           typename T_vec_dot,
           typename T_KQ,
           typename T_acc>
@@ -583,7 +584,8 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
                                                  const int         k_VKQ_max,
                                                  const int         col_Q_0,
                                                  float *           KQ_max_new_shared,
-                                                 const int32_t * const __restrict__ rows, const int n_cells) {
+                                                 const int32_t * const __restrict__ rows, const int n_cells,
+                                                 const fattn_bias_indexed bias) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int cpy_nb   = ggml_sycl_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
@@ -644,21 +646,26 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
             }
 
             if (!oob_check || i_KQ < k_VKQ_sup) {
-                float mask_val = 0.0f;
-                if (ncols2 > 1 || mask) {
-                    if constexpr (mask_bits) {
-                        // stride_mask is the packed row stride in 32-bit words; bits carry no
-                        // magnitude, so no slope applies (the caller only picks this at max_bias 0)
-                        const int        c  = k_VKQ_0 + i_KQ;
-                        const uint32_t * mb = (const uint32_t *) mask;
-                        mask_val = ((mb[j * stride_mask + (c >> 5)] >> (c & 31)) & 1u)
-                                       ? 0.0f : -INFINITY;
-                    } else {
-                        mask_val = slope * sycl::vec<sycl::half, 1>(mask[j * stride_mask + k_VKQ_0 + i_KQ])
-                                               .convert<float, sycl::rounding_mode::automatic>()[0];
+                if (bias_indexed || ncols2 > 1 || mask) {
+                    const int k = k_VKQ_0 + i_KQ;
+                    float mask_val = 0.0f;
+                    if (mask) {
+                        if constexpr (mask_bits) {
+                            // stride_mask is the packed row stride in 32-bit words; bits carry no
+                            // magnitude, so no slope applies (the caller only picks this at max_bias 0)
+                            const uint32_t * mb = (const uint32_t *) mask;
+                            mask_val = ((mb[int64_t(j) * stride_mask + (k >> 5)] >> (k & 31)) & 1u) ? 0.0f : -INFINITY;
+                        } else {
+                            mask_val = slope * sycl::vec<sycl::half, 1>(mask[int64_t(j) * stride_mask + k])
+                                                   .convert<float, sycl::rounding_mode::automatic>()[0];
+                        }
                     }
+                    if constexpr (bias_indexed) {
+                        // the mask is already scaled by the slope, the bias is scaled here
+                        mask_val = slope * bias.add(0.0f, j, k) + mask_val;
+                    }
+                    KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] += mask_val;
                 }
-                KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] += mask_val;
 
                 KQ_max_new[jc0] =
                     sycl::fmax((float) KQ_max_new[jc0],
@@ -829,7 +836,7 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
 
 // use_kv_rows: K/V rows are read through KV_rows (src[5]); a separate variant so that the kernels without it are
 // unchanged. It reads f16 K/V and a dense mask (the dispatcher gives it both).
-template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool kv_q8_0, bool mask_bits, int warp_size, bool use_kv_rows = false>  // D == head size
+template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool kv_q8_0, bool mask_bits, int warp_size, bool use_kv_rows = false, bool bias_indexed = false>  // D == head size
 /*
 The total declared local variable size in device function flash_attn_tile exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure.
 */
@@ -870,7 +877,9 @@ static void flash_attn_tile(const char *  Q,
                             const int32_t        ne33,
                             const int32_t        nb31,
                             const int32_t        nb32,
-                            const int64_t        nb33) {
+                            const int64_t        nb33,
+                            const fattn_bias_indexed bias) {
+    GGML_UNUSED(bias);
 #ifdef SYCL_FLASH_ATTN
     // Skip unused kernel variants for faster compilation:
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -902,6 +911,7 @@ static void flash_attn_tile(const char *  Q,
 
     const int           sequence  = item_ct1.get_group(0) / (ne02 / ncols2);
     const int           head0     = item_ct1.get_group(0) * ncols2 - sequence * ne02;  // == item_ct1.get_group(0) % (ne02/ncols2)
+    const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence) * int64_t(ne01.z()), head0) : bias;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     const float * Q_f  = (const float *) (Q + nb03*sequence + nb02* head0);
     const char * K_data = K + nb13 * sequence + nb12 * (head0 / gqa_ratio);
@@ -1044,17 +1054,17 @@ static void flash_attn_tile(const char *  Q,
         while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
-                                 oob_check, kv_q8_0, mask_bits, use_kv_rows>(Q_tmp, K_data, V_data, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
+                                 oob_check, kv_q8_0, mask_bits, use_kv_rows, bias_indexed>(Q_tmp, K_data, V_data, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
                                             stride_V, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared, rows, n_cells);
+                                            KQ_max_new_shared, rows, n_cells, head_bias);
             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
             constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
-                                 oob_check, kv_q8_0, mask_bits, use_kv_rows>(Q_tmp, K_data, V_data, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
+                                 oob_check, kv_q8_0, mask_bits, use_kv_rows, bias_indexed>(Q_tmp, K_data, V_data, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
                                             stride_V, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared, rows, n_cells);
+                                            KQ_max_new_shared, rows, n_cells, head_bias);
         }
     } else {
         // Branch without out-of-bounds checks.
@@ -1063,9 +1073,9 @@ static void flash_attn_tile(const char *  Q,
 
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
-                                 oob_check, kv_q8_0, mask_bits, use_kv_rows>(Q_tmp, K_data, V_data, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
+                                 oob_check, kv_q8_0, mask_bits, use_kv_rows, bias_indexed>(Q_tmp, K_data, V_data, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
                                             stride_V, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared, rows, n_cells);
+                                            KQ_max_new_shared, rows, n_cells, head_bias);
         }
     }
 
@@ -1323,11 +1333,45 @@ static void launch_fattn_tile_case(ggml_backend_sycl_context & ctx, ggml_tensor 
     }
 }
 
-template <int DKQ, int DV, int ncols2, bool use_logit_softcap, bool use_kv_rows>
+template <int DKQ, int DV, int ncols2, bool use_logit_softcap, bool use_kv_rows, bool bias_indexed = false>
 static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
 
     constexpr int warp_size = WARP_32_SIZE; //can't support WARP_16_SIZE
+
+    if constexpr (bias_indexed) {
+        static_assert(ncols2 == 1, "bias_indexed requires ncols2 == 1");
+        static_assert(!use_kv_rows, "the bias is not read through K/V row lists");
+        const int  cc    = ggml_sycl_info().devices[ggml_sycl_get_device()].cc;
+        const bool mbits = ggml_sycl_fattn_tile_reads_mask_bits(dst);
+        const auto launch = [&](auto cols) {
+            constexpr int    cols_per_block = decltype(cols)::value;
+            constexpr size_t nbytes_shared  = 0;
+            const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+            const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+            if (mbits) {
+                launch_fattn<DV, cols_per_block, 1,
+                    flash_attn_tile<DKQ, DV, cols_per_block, 1, use_logit_softcap, false, true, warp_size, false, true>, warp_size, true>
+                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+            } else {
+                launch_fattn<DV, cols_per_block, 1,
+                    flash_attn_tile<DKQ, DV, cols_per_block, 1, use_logit_softcap, false, false, warp_size, false, true>, warp_size, true>
+                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+            }
+        };
+        if constexpr (DV < 512) {
+            if (Q->ne[1] > 4) {
+                launch(std::integral_constant<int, 8>{});
+                return;
+            }
+        }
+        if (Q->ne[1] > 2) {
+            launch(std::integral_constant<int, 4>{});
+        } else {
+            launch(std::integral_constant<int, 2>{});
+        }
+        return;
+    }
 
     if (DV < 512 && Q->ne[1] < 32) {
         if constexpr (ncols2 <= 32) {
@@ -1396,6 +1440,14 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggm
     // with kv_rows the kernel walks the n_kv entries of the list; the GQA tiles have no tail iteration
     const int64_t n_kv = dst->src[5] ? dst->src[5]->ne[0] : K->ne[1];
     const bool use_gqa_opt = mask && max_bias == 0.0f && Q->ne[1] <= gqa_limit && n_kv % FATTN_KQ_STRIDE == 0;
+
+    if constexpr (DKQ == DV && ((DV == 64 && !use_logit_softcap) || DV == 128)) {
+        if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+            launch_fattn_tile_switch_ncols1<DKQ, DV, 1, use_logit_softcap, false, true>(ctx, dst);
+            return;
+        }
+    }
+    GGML_ASSERT(!ggml_flash_attn_ext_bias_is_indexed(dst));
 
     if constexpr (DV == 512) {
         if (use_gqa_opt && gqa_ratio % 16 == 0) {

@@ -1275,10 +1275,6 @@ mul_mat_q(const void *__restrict__ vx, const void *__restrict__ vy,
                 }
             }
 
-            /*
-            DPCT1118:9: SYCL group functions and algorithms must be encountered
-            in converged control flow. You may need to adjust the code.
-            */
             sycl::group_barrier(item_ct1.get_group());
 
 // #pragma unroll // unrolling this loop causes too much register pressure
@@ -1295,10 +1291,6 @@ mul_mat_q(const void *__restrict__ vx, const void *__restrict__ vy,
                 }
             }
 
-            /*
-            DPCT1118:10: SYCL group functions and algorithms must be encountered
-            in converged control flow. You may need to adjust the code.
-            */
             sycl::group_barrier(item_ct1.get_group());
         }
     }

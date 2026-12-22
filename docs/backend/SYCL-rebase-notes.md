@@ -181,3 +181,43 @@ A merge commit, not a rebase: mega keeps its history and gets upstream as of ef6
 - **DPAS FA for quantized KV (#31125) vs the sparse FA gather:** mega's sparse path gathers `n_kv_max` rows into pool buffers and re-dispatches over all `n_kv_g` rows, but zeroed only up to `GGML_PAD(count, 256)`. The older kernels tolerated the stale tail. Upstream's DPAS kernel computes masked cells (`s + -inf`, `0 * V`), so a stale q8_0 scale decoding to NaN poisoned the output (9 FA failures, q8_0/q4_0 with `n_kv_max`). All rows past the count are now zeroed. FLASH_ATTN_EXT: 4397/4397 twice.
 - **Conv window fusion vs #31443:** upstream copies the conv state tail from the strided view directly (no `cont`). Mega's `ggml_sycl_match_conv_window` required `view -> cont -> cpy` and stopped firing: every GDN layer ran concat + ssm_conv + cpy again, +25 launches and ~105 us per token per card (-1.5% decode). The matcher now accepts both shapes and records each slot's tail view (`tail[]`, `cont[]` may be null).
 - Follow-up: one new `ggml_sycl_kq_mask_to_f16` per token per card (2.4 us) since the merge: some reader of the packed mask is no longer taught. Small; not investigated.
+
+# Master merge 2026-12-22 (origin/master 06a0bf671)
+
+Merged into `performance_uplift_mega_branch` (`062f4811e`) as a merge commit, like every update since October: no history rewrite. Backup ref: `backup/mega-before-master-merge-20261222`. 38 files conflicted.
+
+## Kept from mega, upstream's version not taken
+
+Upstream merged several SYCL PRs whose mega versions are further along. Mega's files are kept whole:
+
+- `grouped-gemm-core.hpp`, `fused-gemm*.{cpp,hpp}` (#32733): mega's ESIMD grouped GEMM has the int8 GEMMs, every weight format and the 8-TU split. Upstream's `fused-gemm-esimd-xe2.cpp` (#34190, one device image per dpas width, built by including `fused-gemm-esimd.cpp` with `GGML_SYCL_GROUPED_GEMM_ESIMD_NW=16`) is deleted: it would compile mega's file a second time (duplicate symbols), and mega builds AOT per architecture. Upstream's `layout.hpp` (a `ggml_sycl_layout` template) is not on mega; mega's `common.hpp` has a `struct ggml_sycl_layout` of the same name.
+- `lightning-indexer.cpp` (#31313 rework not taken). Upstream's `GGML_SYCL_LIGHTNING_INDEXER` (default 0) and `_XMX_TYPES`/`_XMX_SHAPES` globals, env reads and log lines came in auto-merged and redefined mega's `g_ggml_sycl_lightning_indexer` (default 2); upstream's copies are removed. Benchmark upstream's LI against mega's before the next merge.
+- `mmvq.cpp`/`mmvq.hpp` (#33903): mega's MoE mat-vec. Note the stride argument order differs from upstream's (mega: dst_row, src1_row, ids_token, dst_token, src1_token, route_order).
+- `topk-radix.cpp`.
+
+## Ported into mega's code
+
+- Indexed flash-attention bias (#34061, `src[6]` bias, `src[7]` bias_idxs): into mega's tile kernel (`bias_indexed` template flag, `fattn_bias_indexed` passed through `launch_fattn`). Bias with K/V row lists, or a non-indexed bias, is refused; the MKL, oneDNN and sparse paths refuse indexed bias.
+- `GGML_SYCL_VRAM_CHECK` (upstream's rename, BMG and PVC) is read first, `GGML_SYCL_BMG_VRAM_CHECK` still works.
+- `ggml_internal_top_k_rows` on SYCL (#34569): dispatch and supports_op added next to mega's TOP_K_MASK; `SYCL_TOP_K_MASK_BLOCK_SIZE` restored for its kernels.
+- Scheduler: upstream now grows the scheduler in place (`ggml_backend_sched_set_graph_size`, #34398). Mega's per-node arrays (`hv_tensor_user`, `hv_copies_used`, `fusion_absorbed`) are reallocated there too.
+- ggml-alloc: mega's plan cache sits next to upstream's shared buffer pool (#34202); the free path frees both.
+- qwen4exp: upstream's model-owned `create_memory`/`get_memory_layers` (#35070) carry mega's MTP indexer filter (an index pool only when the nextn layers use QSA); the kpool input keeps mega's `check_reuse`. `n_embd_out` became `n_embd_nextn` (#34462) in mega's nextn buffer.
+- qwen4exp `build_attn_qsa`: #34174 (`--kv-offload-dir`) expands the QSA selection before the K/V store so the store and the CPU row gather share one split. That put the indexer chain between the K rotation and the K-cache SET_ROWS and unhooked the SYCL norm+rope+rotation+q8_0 store fusion (one extra dispatch per QSA layer, decode and prefill; found by the fusion census). The early expand now runs only with `kv_offload_dir` set.
+- QSA attention through K/V row lists: the probe for it used to fail on SYCL because `ggml_internal_top_k_rows` ran on the CPU (device mismatch); upstream's SYCL top_k_rows (#34569) makes it pass, so every QSA ubatch took the row lists. The row-list DPAS FA kernel costs 8.7 ms per prefill attention against ~1 ms for the masked kernels (unitrace, pp2048: +1040 ms device time, pp2048 3140 vs 4226 t/s). `sel_group` now gives prompts the n_kv-wide mask again (`LLAMA_QSA_PROMPT_ROWS=1` restores the lists); decode keeps the per-token lists. Prefill device time is back to parity (7207 vs 7206 ms). Open: a row-list prefill kernel that beats the mask path, then drop this.
+- #35118 drops the gate `cont` and reshapes the attention output per head: the gate MUL still fuses (the census shows it unnamed after the reshape).
+- KV cache: mega's shared rotation matrices (one per buffer type) with upstream's buffer-type choice.
+- SSM_CONV: upstream's BF16 result type (#34215) and mega's mixed sx/weight types; CPU supports any float pair, the result is sx's type or F32.
+
+## Tests (upstream split test-backend-ops.cpp into tests/test-backend-ops/, #35075)
+
+Mega's changes were merged into the last unsplit upstream file first, then moved into the split files hunk by hunk, by context, and checked struct by struct against upstream's split. Things found on the way:
+
+- Earlier merges had silently dropped upstream test code on mega: `test_ssm_conv_concat_fusion` (struct and cases), the BF16-src1 MUL_MAT/MUL_MAT_ID cases (#32533), and the `scale_storage`/`scale_gran == 3` init of `test_mul_mat_id`. All restored.
+- `test_mul_mat_fusion` takes upstream's (post-split) version; mega's copy carried stale lane-scale code that upstream had since replaced. Mega keeps only `perf_whole_graph()`.
+- `init_mul_mat_id_tensors(ctx, n_mats, skip)` keeps upstream's signature; mega's `amax` variant is `init_mul_mat_id_tensors_amax`. A middle `amax` parameter silently turned upstream's `skip` into `amax` before (see the 10-27 notes); `test_mul_mat_id`'s constructor still has mega's `amax`/`b_off` in the middle, and every upstream call site with more than 8 arguments was rewritten (`1.0f, m_v, 0, ...`). Check new upstream call sites at every merge.
+- Constructor drift handled the same way: `test_argmax` (mega `ties` before upstream `non_cont`), `test_lightning_indexer` (`pool, fill` before upstream `pad`), `test_gated_delta_net` (mega `K, gather, rms_l2, out_norm` before upstream `type_qkv`), `test_ssm_conv[_bias_silu]` (upstream's BF16 cases pass F32 weights explicitly).
+- Every case is registered from the file of its group (`--check-groups` passes, 36906 cases). Mega-only fused tests whose cases sit in loops with the plain op's cases (matmul siblings/stream/gate view/q8 rows/fusion guard/reused weight, fill consumers, ssm_conv window, indexer gather) stay next to them with a `group()` override; so do `test_gated_delta_net` and `test_lightning_indexer`, whose mega cases (gather/norms, fill) run the whole graph. `test_dsv4_hc_pre_up` derives from `test_dsv4_hc` and stays in other.cpp with an override. F16/BF16 and MTP top_k cases moved to other.cpp. `GGML_OP_COUNT` is 103 with mega's SEND/RECV.
+- Upstream added test cases (for other backends) that SYCL claimed and aborted on, master too: non-contiguous CROSS_ENTROPY_LOSS(_BACK) (#34591, kernel asserts contiguity) and BF16-result IM2COL (#34283, kernel writes F16/F32). supports_op now says what the kernels do; both fixes belong upstream.
+- Per-op suite (`-o <op>` per process, f8_e4m3 filtered), merged vs the pre-merge build: no new failures. ADD (base aborted on add_cast), SIGMOID, HARDSIGMOID and GROUP_NORM now pass from upstream fixes. Still failing on both: LEAKY_RELU v=1 (plus a new bf16 v=0 case at 1.29e-7 vs 1e-7), MUL_MAT_PREC_SRC1_*, PAD_REFLECT_1D, TIMESTEP_EMBEDDING, XIELU.
+- Auto-merged code that did not compile: `build_qsa_mask` (upstream split mega's QSA selection into `build_qsa_sel` + `build_qsa_mask`) used mega's `n_list` local, which is `n_pool` there; `common_params` got upstream's `moe_cache_*` fields twice.
