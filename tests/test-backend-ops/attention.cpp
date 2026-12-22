@@ -656,11 +656,12 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const bool empty_slice;
     const bool v_is_view_of_k;
     const bool widening;    // query j of a slice sees only the first (j+1)/nb of its list
+    const bool binary_mask; // only 0 and -inf, a backend may pack it
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
-        return VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening);
+        return VARS_TO_STR12(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, binary_mask);
     }
 
     double max_nmse_err() override {
@@ -669,9 +670,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false,
-                                bool widening = false)
+                                bool widening = false, bool binary_mask = false)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k),
-          widening(widening) {}
+          widening(widening), binary_mask(binary_mask) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -691,6 +692,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_slices);
         ggml_set_name(m, "m");
+        if (binary_mask) {
+            ggml_set_binary_mask(m);
+        }
 
         ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_slices);
         ggml_set_name(r, "r");
@@ -733,7 +737,7 @@ struct test_flash_attn_ext_kv_rows : public test_case {
                         for (int64_t i = 0; i < kv; ++i) {
                             const bool pad = rows[s*kv + i] < 0;
                             const bool drop = (i + 3*j + 5*s) % 11 == 0 || (widening && i >= kv*(j + 1)/nb);
-                            f[(s*nb + j)*kv + i] = pad || drop ? -INFINITY : dis(gen);
+                            f[(s*nb + j)*kv + i] = pad || drop ? -INFINITY : binary_mask ? 0.0f : dis(gen);
                         }
                     }
                 }
@@ -1939,6 +1943,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // later queries need K/V blocks that the first ones mask out
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(40, 2, 2, 8192, 4608, 8, 4, GGML_TYPE_F16, false, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4, GGML_TYPE_F16, false, false, true));
+    // prefill over long lists, with a dense and a packed mask
+    for (bool binary_mask : {false, true}) {
+        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_1}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 8192, 2304, 200, 3, type_KV, true, false, false, binary_mask));
+        }
+        for (int64_t hs : {64, 256}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(hs, 4, 2, 6000, 5120, 70, 2, GGML_TYPE_Q8_0, false, false, true, binary_mask));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 4, 3000, 1040, 512, 1, GGML_TYPE_Q8_0, false, true, false, binary_mask));
+    }
     // decode: one token per slice, non-f16 K/V take the vec kernel
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t n_slices : {1, 3, 8}) {
@@ -2635,6 +2649,7 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // prefill over per-sequence row lists of a large unified cache
     for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 4096, 512, 1, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 4096, 512, 1, type_KV, false, false, false, true));
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 4096, 128, 4, type_KV));
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 16384, 512, 1, type_KV));
         for (int64_t kv : { 4096, 16384 }) {

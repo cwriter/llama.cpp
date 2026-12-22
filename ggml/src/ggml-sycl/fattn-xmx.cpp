@@ -27,8 +27,6 @@ constexpr int    FA_XMX_MIN_Q    = 64;              // smaller batches leave row
 constexpr int    FA_XMX_MIN_KV   = 1024;
 constexpr size_t FA_XMX_KV_BYTES = 8 * 1024 * 1024; // f16 K + V unpacked at once, must stay in L2
 
-enum fa_xmx_mask { FA_XMX_MASK_NONE, FA_XMX_MASK_BITS, FA_XMX_MASK_F16 };
-
 // K/V types: the ggml type and the block its gg_esimd_a decoder takes
 #define FA_XMX_KV_TYPES(X)    \
     X(F32,  float)            \
@@ -73,6 +71,7 @@ struct fa_xmx_params {
     const char * K;
     const char * V;
     const char * mask;
+    const int *  rows; // cache row of each key, < 0 for padding; null: key i is row i
     float *      dst;
     size_t       nbq1, nbq2, nbk1, nbk2, nbv1, nbv2, nbm1;
     float        scale;
@@ -116,19 +115,29 @@ template <typename block_t, int SPAN, int D, bool IS_V> void fa_xmx_unpack_kv(sy
         const int       h    = it[0], g = it[1];
         const uintptr_t base = (uintptr_t) (IS_V ? p.V + h * p.nbv2 : p.K + h * p.nbk2);
         half *          out  = (IS_V ? p.v : p.k) + ((size_t) h * p.kg_stride + g) * 16 * D;
-        const gg_esimd::kv_slice<16, SPAN> sl = { (const uint8_t *) (base & ~(uintptr_t) 3), IS_V ? p.nbv1 : p.nbk1, c1, c0 + g * 16, bs, (int) (base & 3) };
+        const size_t    nb1  = IS_V ? p.nbv1 : p.nbk1;
+        // keys from c1 on repeat the last one, so nothing past the cache is read
+        simd<uint32_t, 16> r(0, 1);
+        r = min<uint32_t>(r + (c0 + g * 16), c1 - 1);
+        if (p.rows) {
+            // the mask hides the padding keys, any row will do for them
+            simd<int, 16> row = gather<int, 16>(p.rows, simd<uint32_t, 16>(r * (uint32_t) sizeof(int)));
+            r = max<int>(row, 0);
+        }
+        r *= (uint32_t) nb1;
+        const gg_esimd::kv_slice<16, SPAN> sl = { (const uint8_t *) (base & ~(uintptr_t) 3), r, nb1, bs, (int) (base & 3) };
         typename F::sb_t sb;
 #pragma unroll
         for (int kb = 0; kb < D / GG_QK; ++kb) {
-            typename F::raw r;
-            gg_esimd_load<F>(r, sb, sl, kb);
+            typename F::raw raw;
+            gg_esimd_load<F>(raw, sb, sl, kb);
             simd<half, 256> m[2]; // [16 dims][key][dim]
             auto keep = [&](auto gc, gg_esimd::a_vals<half> & v) SYCL_ESIMD_FUNCTION {
                 constexpr int rg = decltype(gc)::value;
                 m[0].template select<128, 1>(rg * 128) = v.template select<128, 1>(0);
                 m[1].template select<128, 1>(rg * 128) = v.template select<128, 1>(128);
             };
-            gg_esimd_row_groups<F, half, 16>(r, keep);
+            gg_esimd_row_groups<F, half, 16>(raw, keep);
 #pragma unroll
             for (int d = 0; d < 2; ++d) {
                 simd<half, 256> o;
@@ -149,7 +158,7 @@ template <typename block_t, int SPAN, int D, bool IS_V> void fa_xmx_unpack_kv(sy
 
 // One work-group = R rows of one head. Per step each thread scores 16 keys, the group agrees on the row maxima, and
 // each thread then accumulates its own 16 dims of P V over the keys of all threads. O stays in registers.
-template <int D, fa_xmx_mask MASK> void fa_xmx_attend(sycl::queue & q, const fa_xmx_params p, const int c0, const int c1) {
+template <int D, bool MASK> void fa_xmx_attend(sycl::queue & q, const fa_xmx_params p, const int c0, const int c1) {
     constexpr int R   = FA_XMX_R;
     constexpr int T   = D / 16;
     constexpr int S_P = 0;                          // P f16 [thread][row][key]
@@ -196,7 +205,7 @@ template <int D, fa_xmx_mask MASK> void fa_xmx_attend(sycl::queue & q, const fa_
                 simd<uint32_t, R>     bits = 0;
                 if (g < ng) {
                     bits = 0xFFFF;
-                    if constexpr (MASK == FA_XMX_MASK_BITS) {
+                    if constexpr (MASK) {
                         simd<uint32_t, R> off = tok * (uint32_t) p.nbm1 + (k0 >> 5) * 4;
 #pragma unroll
                         for (int i = 0; i < R; i += 32) {
@@ -224,14 +233,6 @@ template <int D, fa_xmx_mask MASK> void fa_xmx_attend(sycl::queue & q, const fa_
                                 simd<half, 128>  au  = a.template select<128, 1>(u * 128);
                                 S.template select<128, 1>((t + u) * 128) = xmx::dpas<8, 8, float, float>(acc, b, au);
                             }
-                        }
-                    }
-                    if constexpr (MASK == FA_XMX_MASK_F16) {
-#pragma unroll
-                        for (int r = 0; r < R; ++r) {
-                            simd<half, 16> m;
-                            m.copy_from((const half *) (p.mask + (size_t) (t0 + r < p.nq ? t0 + r : p.nq - 1) * p.nbm1) + k0, element_aligned);
-                            S.template select<16, 1>(r * 16) += convert<float>(m);
                         }
                     }
                     if ((bits != 0xFFFF).any()) {
@@ -369,12 +370,12 @@ template <int D> void fa_xmx_run(ggml_backend_sycl_context & ctx, ggml_tensor * 
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
-    const bool          bits = mask && ggml_sycl_kq_mask_is_bits(mask);
+    const ggml_tensor * rows = dst->src[5];
     constexpr int       STEP = FA_XMX_KT * (D / 16);
 
     fa_xmx_params p;
     p.nq   = Q->ne[1];
-    p.nkv  = K->ne[1];
+    p.nkv  = rows ? rows->ne[0] : K->ne[1];
     p.nkvh = K->ne[2];
     p.G    = Q->ne[2] / K->ne[2];
     p.nwq  = (p.nq + FA_XMX_R - 1) / FA_XMX_R;
@@ -392,22 +393,24 @@ template <int D> void fa_xmx_run(ggml_backend_sycl_context & ctx, ggml_tensor * 
     p.chunk           = std::min<int64_t>(GGML_PAD(p.nkv, STEP), std::max<int64_t>(fit, 4 * STEP));
     p.kg_stride       = p.chunk / 16;
 
-    const size_t rows = (size_t) p.nkvh * p.nwg * FA_XMX_R;
+    const size_t nr   = (size_t) p.nkvh * p.nwg * FA_XMX_R;
     const size_t nk   = (size_t) p.nkvh * p.chunk * D;
     // whole cache lines: fa_xmx_load() needs 64-byte alignment
-    ggml_sycl_pool_alloc<half>  qkv(ctx.pool(), rows * D + 2 * nk + 32);
-    ggml_sycl_pool_alloc<float> acc(ctx.pool(), rows * D + rows * 2 + 16);
+    ggml_sycl_pool_alloc<half>  qkv(ctx.pool(), nr * D + 2 * nk + 32);
+    ggml_sycl_pool_alloc<float> acc(ctx.pool(), nr * D + nr * 2 + 16);
     p.q  = (half *) GGML_PAD((uintptr_t) qkv.get(), 64);
-    p.k  = p.q + rows * D;
+    p.k  = p.q + nr * D;
     p.v  = p.k + nk;
     p.o  = (float *) GGML_PAD((uintptr_t) acc.get(), 64);
-    p.ml = p.o + rows * D;
+    p.ml = p.o + nr * D;
 
     sycl::queue & q = *ctx.stream();
     for (int64_t s = 0; s < Q->ne[3]; ++s) {
         p.Q    = (const char *) Q->data + s * Q->nb[3];
-        p.K    = (const char *) K->data + s * K->nb[3];
-        p.V    = (const char *) V->data + s * V->nb[3];
+        // with row lists, all slices share one K/V stream
+        p.K    = (const char *) K->data + (rows ? 0 : s * K->nb[3]);
+        p.V    = (const char *) V->data + (rows ? 0 : s * V->nb[3]);
+        p.rows = rows ? (const int *) rows->data + s * rows->ne[0] : nullptr;
         p.mask = mask ? (const char *) mask->data + (s % mask->ne[3]) * mask->nb[3] : nullptr;
         p.dst  = (float *) ((char *) dst->data + s * dst->nb[3]);
 
@@ -416,12 +419,10 @@ template <int D> void fa_xmx_run(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const int c1 = std::min(p.nkv, c0 + p.chunk);
             fa_xmx_unpack_dispatch<D, false>(K, q, p, c0, c1);
             fa_xmx_unpack_dispatch<D, true>(V, q, p, c0, c1);
-            if (!mask) {
-                fa_xmx_attend<D, FA_XMX_MASK_NONE>(q, p, c0, c1);
-            } else if (bits) {
-                fa_xmx_attend<D, FA_XMX_MASK_BITS>(q, p, c0, c1);
+            if (mask) {
+                fa_xmx_attend<D, true>(q, p, c0, c1);
             } else {
-                fa_xmx_attend<D, FA_XMX_MASK_F16>(q, p, c0, c1);
+                fa_xmx_attend<D, false>(q, p, c0, c1);
             }
         }
         fa_xmx_finish<D>(q, p);
@@ -442,18 +443,24 @@ bool ggml_sycl_flash_attn_ext_xmx_supported(int device, const ggml_tensor * dst)
     if (dst->src[4] || Q->type != GGML_TYPE_F32 || !fa_xmx_type_ok(K->type) || !fa_xmx_type_ok(V->type)) {
         return false;
     }
-    // K/V row lists (src[5]) and the attention bias (#34061) are not read here
-    if (dst->src[5] || ggml_flash_attn_ext_has_bias(dst)) {
+    // the attention bias (#34061) is not read here
+    if (ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
+    const ggml_tensor * rows = dst->src[5];
+    if (rows && (!mask || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || rows->ne[1] != Q->ne[3])) {
+        return false;
+    }
+    const int64_t nkv  = rows ? rows->ne[0] : K->ne[1];
+    const int64_t n_st = rows ? 1 : Q->ne[3];
     const int64_t D = Q->ne[0];
     if ((D != 64 && D != 128 && D != 256) || K->ne[0] != D || V->ne[0] != D) {
         return false;
     }
-    if (Q->ne[1] < FA_XMX_MIN_Q || K->ne[1] < FA_XMX_MIN_KV || V->ne[1] != K->ne[1]) {
+    if (Q->ne[1] < FA_XMX_MIN_Q || nkv < FA_XMX_MIN_KV || V->ne[1] != K->ne[1]) {
         return false;
     }
-    if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
+    if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || K->ne[3] != n_st || V->ne[3] != n_st) {
         return false;
     }
     // the slots past the live cells of a gathered node hold stale data
@@ -474,9 +481,9 @@ bool ggml_sycl_flash_attn_ext_xmx_supported(int device, const ggml_tensor * dst)
             return false;
         }
     }
-    // the dense mask is read 16 keys at a time
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(sycl::half) || mask->ne[0] < K->ne[1] ||
-                 mask->ne[1] < Q->ne[1] || Q->ne[3] % mask->ne[3] != 0 || mask->ne[0] % 16 != 0)) {
+    // the other kernels are faster with a dense mask
+    if (mask && (!ggml_sycl_kq_mask_is_bits(mask) || mask->ne[2] != 1 || mask->ne[0] < nkv || mask->ne[1] < Q->ne[1] ||
+                 Q->ne[3] % mask->ne[3] != 0)) {
         return false;
     }
     return Q->nb[0] == sizeof(float);

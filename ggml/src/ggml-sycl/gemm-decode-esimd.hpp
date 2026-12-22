@@ -149,26 +149,22 @@ template <int MR, typename HW> struct slice {
     }
 };
 
-// Rows of one head of a KV cache: `stride` bytes apart, blocks of `bs` bytes. Rows from M on repeat the last one, so
-// a tile never reads past the cache. SPAN > 0: the fields of each SPAN blocks are stored as streams (kv-soa.hpp).
+// Rows of one head of a KV cache, blocks of `bs` bytes. SPAN > 0: the fields of each SPAN blocks are stored as streams (kv-soa.hpp).
 template <int MR, int SPAN = 0> struct kv_slice {
-    const uint8_t * x;
-    size_t          stride;
-    int             M;
-    int             m0;
-    int             bs;
-    int             x0; // of the first row from x, which is dword aligned
+    const uint8_t *    x;
+    simd<uint32_t, MR> r;      // byte offset of each row
+    size_t             stride; // the offsets are multiples of it
+    int                bs;
+    int                x0;     // of row 0 from x, which is dword aligned
 
     ESIMD_INLINE simd<uint32_t, MR> at(const field & f, const int ib, const int inner) const {
-        simd<uint32_t, MR> r(0, 1);
-        r = min<uint32_t>(r + m0, M - 1);
         int b;
         if constexpr (SPAN > 0) {
             b = ib / SPAN * SPAN * bs + SPAN * f.pre + ib % SPAN * f.size;
         } else {
             b = ib * bs + f.aos;
         }
-        return r * (uint32_t) stride + (uint32_t) (x0 + b + inner);
+        return r + (uint32_t) (x0 + b + inner);
     }
     ESIMD_INLINE bool dword_aligned(const field & f, const int inner) const {
         const int b = SPAN > 0 ? SPAN * f.pre + inner : f.aos + inner;
