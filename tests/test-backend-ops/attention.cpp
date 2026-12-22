@@ -531,6 +531,41 @@ struct test_flash_attn_ext_q8_signed_values : public test_flash_attn_ext {
     }
 };
 
+// mask flagged as holding only 0 / -inf, so a backend that packs it to bits tests that path
+struct test_flash_attn_ext_binary_mask : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",binary_mask=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        ggml_set_binary_mask(ggml_get_tensor(ctx, "m"));
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") != 0) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            // causal, with an unused block of cells and scattered holes
+            std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
+            for (int64_t r = 0; r < ggml_nelements(t)/t->ne[0]; ++r) {
+                const int64_t iq = r % t->ne[1];
+                for (int64_t ik = 0; ik < t->ne[0] - nb + iq + 1; ++ik) {
+                    if ((ik < 256 || ik >= 512) && (ik + 3*iq) % 7 != 0) {
+                        data[r*t->ne[0] + ik] = ggml_fp32_to_fp16(0.0f);
+                    }
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+        }
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -1643,6 +1678,19 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    for (int kv : { 1040, 5120, }) {
+        for (int nb : { 64, 70, 256, }) {
+            for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+                test_cases.emplace_back(new test_flash_attn_ext_binary_mask(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+            }
+        }
+    }
+    for (int hs : { 64, 256, }) {
+        test_cases.emplace_back(new test_flash_attn_ext_binary_mask(hs, hs, 8, {1, 1}, 1040, 70, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_flash_attn_ext_binary_mask(hs, hs, 2, {4, 3}, 1040, 70, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 1040, 70, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
         for (int nh : { 1, 2, 6, }) {
@@ -2303,6 +2351,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // long KV prefill and decode
+    for (int kv : { 8192, 61440, }) {
+        for (int nb : { 1, 32, 64, 256, 1024, }) {
+            test_cases.emplace_back(new test_flash_attn_ext_binary_mask(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));

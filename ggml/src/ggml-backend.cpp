@@ -1200,6 +1200,7 @@ static struct ggml_tensor * ggml_dup_tensor_layout(struct ggml_context * ctx, co
     for (int i = 0; i < GGML_MAX_DIMS; i++) {
         dup->nb[i] = tensor->nb[i];
     }
+    dup->flags |= tensor->flags & GGML_TENSOR_FLAG_BINARY_MASK; // describes the values, so it holds for a copy
     return dup;
 }
 

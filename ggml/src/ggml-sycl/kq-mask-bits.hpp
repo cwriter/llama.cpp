@@ -45,7 +45,7 @@ void ggml_sycl_kq_mask_compact_veto(const char * why, const char * name);
 // true when t was allocated at the packed size
 bool ggml_sycl_kq_mask_is_compact(const ggml_tensor * t);
 
-// Shape/type/name eligibility of a tensor that owns its bytes.
+// Shape/type/flag eligibility of a tensor that owns its bytes.
 bool ggml_sycl_kq_mask_eligible(const ggml_tensor * t);
 
 // True only when this tensor's bytes are packed. Keyed on the tensor that OWNS the bytes, never

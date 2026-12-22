@@ -3719,7 +3719,7 @@ struct test_fill_consumers : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         outputs.clear();
-        // 6: the scatter read by an ADD, 7: the same with a 0/-inf mask named like the causal mask
+        // 6: the scatter read by an ADD, 7: the same with a mask flagged as holding only 0/-inf
         const bool    dsa = mode == 2 || mode == 7;
         const int64_t cols = dsa ? 1 : 3;
         const int64_t count = 259;
@@ -3750,6 +3750,9 @@ struct test_fill_consumers : public test_case {
         if (mode >= 6) {
             auto * addend = ggml_new_tensor_2d(ctx, type, cols * rows, 4);
             ggml_set_name(addend, mode == 7 ? "kq_mask" : "addend");
+            if (mode == 7) {
+                ggml_set_binary_mask(addend);
+            }
             out = ggml_add(ctx, ggml_reshape_2d(ctx, out, cols * rows, 4), addend);
         }
         outputs.push_back(out);

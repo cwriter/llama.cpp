@@ -1071,6 +1071,7 @@ static ggml_tensor * dsv4_build_raw_kq_mask(
     ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
     ggml_set_input(res);
     ggml_set_name(res, "attn_inp_kq_mask");
+    ggml_set_binary_mask(res);
 
     return res;
 }
@@ -1230,6 +1231,7 @@ static void dsv4_build_comp_inputs(
         inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") == 0 || cparams.flash_attn) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
         ggml_set_input(inp.kq_mask);
         ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
+        ggml_set_binary_mask(inp.kq_mask); // dsv4_set_kq_mask writes 0 and -inf only
     }
 }
 

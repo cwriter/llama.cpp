@@ -2766,6 +2766,9 @@ struct test_topk_qsa : public test_case {
         ggml_set_name(cell_blk, "cell_blk");
         ggml_tensor * kq_mask = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_kv, n_tps, n_stream);
         ggml_set_name(kq_mask, "kq_mask");
+        if (tied) {
+            ggml_set_binary_mask(kq_mask);
+        }
 
         ggml_tensor * a = ggml_cont(ctx, ggml_permute(ctx, score, 1, 0, 2, 3));
         ggml_tensor * e = ggml_get_rows(ctx, a, cell_blk);
@@ -2871,6 +2874,9 @@ struct test_qsa_sparse_fa : public test_case {
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tps, 1, n_stream);
         ggml_set_name(kq_mask, "kq_mask");
+        if (plain) {
+            ggml_set_binary_mask(kq_mask);
+        }
         ggml_tensor * top_k = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, width, n_tps, 1, n_stream);
         ggml_set_name(top_k, "top_k");
 

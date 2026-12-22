@@ -221,3 +221,20 @@ Mega's changes were merged into the last unsplit upstream file first, then moved
 - Upstream added test cases (for other backends) that SYCL claimed and aborted on, master too: non-contiguous CROSS_ENTROPY_LOSS(_BACK) (#34591, kernel asserts contiguity) and BF16-result IM2COL (#34283, kernel writes F16/F32). supports_op now says what the kernels do; both fixes belong upstream.
 - Per-op suite (`-o <op>` per process, f8_e4m3 filtered), merged vs the pre-merge build: no new failures. ADD (base aborted on add_cast), SIGMOID, HARDSIGMOID and GROUP_NORM now pass from upstream fixes. Still failing on both: LEAKY_RELU v=1 (plus a new bf16 v=0 case at 1.29e-7 vs 1e-7), MUL_MAT_PREC_SRC1_*, PAD_REFLECT_1D, TIMESTEP_EMBEDDING, XIELU.
 - Auto-merged code that did not compile: `build_qsa_mask` (upstream split mega's QSA selection into `build_qsa_sel` + `build_qsa_mask`) used mega's `n_list` local, which is `n_pool` there; `common_params` got upstream's `moe_cache_*` fields twice.
+
+## Fork commits merged on top (fork/performance_uplift_mega_branch 1f98e3243)
+
+The master merge was made on local mega `062f4811e` (feef5ee30 + 19 unpushed commits); the fork meanwhile got 4 commits on
+feef5ee30. Merged after the master merge:
+
+- `e29b9aaf0` moves the ESIMD dequant decoders from `fused-gemm-esimd.cpp` into `gemm-decode-esimd.hpp`, built from the
+  feef5ee30 decoders. Mega's decoder changes since (IQ4 bit logic via `iq4nl-bits.hpp`, the int8 decoders, the paired
+  formats) were applied to the header hunk by hunk; checked struct by struct (every format equals mega's, or the fork's
+  where only the fork changed it). The fork folded q4_0/q4_1/q5_0/q5_1 into `gg_esimd_nibble<MR, HI, MIN>`; mega's q5_0
+  int8 decoder lives there with `int8 = HI && !MIN`, so only q5_0 has the int8 path, as before.
+- `5edc61eb6` XMX prefill FA (`GGML_SYCL_FA_XMX`, default on) next to mega's DPAS kernel: DPAS still takes K/V row lists
+  and its opt-in prefill (`GGML_SYCL_FA_DPAS=2`) first. The XMX kernel now refuses row lists (`src[5]`) and the
+  attention bias, which came with the master merge after it was written.
+- `e083e01cd` packs masks by `GGML_TENSOR_FLAG_BINARY_MASK` instead of by name; upstream and mega flag every mask the
+  models build (llama-graph, clef, qwen4exp pool mask). Its test changes were ported into the split test files.
+- `1f98e3243` backports Glimmer 1.5 (#35153, #35170, #35195), all already in the master merged here: upstream's files kept.

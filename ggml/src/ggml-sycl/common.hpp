@@ -339,6 +339,7 @@ extern int g_ggml_sycl_fa_onednn_max_kv;
 extern int g_ggml_sycl_enable_mkl_fa;
 extern int g_ggml_sycl_fa_max_mem_mib;
 extern int g_ggml_sycl_fa_dpas;
+extern int g_ggml_sycl_fa_xmx;
 extern int g_ggml_sycl_memtrace;
 extern int g_ggml_sycl_memtrace_step;
 extern int g_ggml_sycl_graph_eviction_timeout;
