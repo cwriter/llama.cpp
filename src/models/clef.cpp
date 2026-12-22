@@ -375,6 +375,7 @@ llm_graph_input_attn_no_cache * llama_clef_head::build_attn_inp_causal(const llm
 
     inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx.ctx0, type_mask, GGML_PAD(ctx.n_tokens, 256), ctx.n_tokens, 1, 1);
     ggml_set_input(inp->self_attn_mask.raw);
+    ggml_set_binary_mask(inp->self_attn_mask.raw);
     ctx.cb(inp->self_attn_mask.raw, "self_kq_mask", -1);
 
     return (llm_graph_input_attn_no_cache *) ctx.res->add_input(std::move(inp));

@@ -6,7 +6,6 @@
 #include <cstring>
 #include <atomic>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,11 +36,8 @@ bool ggml_sycl_kq_mask_eligible(const ggml_tensor * t) {
     if ((g_ggml_sycl_kq_mask_bits & GGML_SYCL_KQ_MASK_COMPACT) && !ggml_sycl_kq_mask_compact_on()) {
         return false;  // COMPACT was vetoed: the mask stays dense f16
     }
-    // the scheduler names its copy "<backend>#<src name>#<n>", so match anywhere in the name.
-    // The QSA indexer's pool mask (0/-inf per pool and token) packs the same way; it is only
-    // compacted, never lent out as tail scratch, which assumes one mask per graph
-    const bool pool = strstr(t->name, "pool_mask") != nullptr;
-    if (strstr(t->name, "kq_mask") == nullptr && !(pool && (g_ggml_sycl_kq_mask_bits & GGML_SYCL_KQ_MASK_COMPACT))) {
+    // the model says which inputs hold only 0 and -inf; the scheduler keeps the flag on its copies
+    if (!(t->flags & GGML_TENSOR_FLAG_BINARY_MASK)) {
         return false;
     }
     // a packed row must fit inside the f16 row it replaces
@@ -368,26 +364,12 @@ void ggml_sycl_kq_mask_compact_veto(const char * why, const char * name) {
     }
 }
 
-// Masks graph_optimize has approved for COMPACT, by the name the model gave them. The scheduler's
-// per-backend and per-copy duplicates ("<backend>#<name>#<copy>") share it, including the copies a
-// pipelined graph never shows graph_optimize. Nothing else is ever compacted: a mask built outside
-// the scheduler, as in test-backend-ops, stays f16-sized and packs only when its values allow.
-static std::mutex            g_kq_mask_approved_mtx;
-static std::set<std::string> g_kq_mask_approved;
-
-static std::string kq_mask_base_name(const ggml_tensor * t) {
-    const char * n = t->name;
-    const char * a = strchr(n, '#');
-    const char * b = strrchr(n, '#');
-    return a && b > a ? std::string(a + 1, b) : std::string(n);
-}
+// Set once graph_optimize has seen a mask and found every reader taught. Until then nothing is compacted: a mask
+// built outside the scheduler, as in test-backend-ops, stays f16-sized and packs only when its values allow.
+static std::atomic<bool> g_kq_mask_compact_checked{ false };
 
 static bool kq_mask_compact_applies(const ggml_tensor * t) {
-    if (!ggml_sycl_kq_mask_compact_on() || !ggml_sycl_kq_mask_eligible(t)) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(g_kq_mask_approved_mtx);
-    return g_kq_mask_approved.count(kq_mask_base_name(t)) != 0;
+    return g_kq_mask_compact_checked.load() && ggml_sycl_kq_mask_compact_on() && ggml_sycl_kq_mask_eligible(t);
 }
 
 bool ggml_sycl_kq_mask_is_compact(const ggml_tensor * t) {
@@ -601,9 +583,8 @@ void ggml_sycl_kq_mask_compact_check(const ggml_cgraph * cgraph) {
             return;
         }
     }
-    std::lock_guard<std::mutex> lock(g_kq_mask_approved_mtx);
-    for (const ggml_tensor * owner : masks) {
-        g_kq_mask_approved.insert(kq_mask_base_name(owner));
+    if (!masks.empty()) {
+        g_kq_mask_compact_checked = true;
     }
 }
 
