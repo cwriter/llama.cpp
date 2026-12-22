@@ -1,4 +1,5 @@
 #include "convert.hpp"
+#include "dense-mv.hpp"
 #include "dequantize.hpp"
 #include "presets.hpp"
 
@@ -920,6 +921,10 @@ bool ggml_sycl_dequant_rows_to_f16(ggml_tensor * dst, const void * src0_dd, int6
         if (nr > 0) {
             to_fp16((const char *) src0_dd + r0 * ggml_row_size(src0->type, ne00), y, nr * ne00, stream);
         }
+        return true;
+    }
+    if (src0_dd == src0->data && src0->ne[2] == 1 && src0->ne[3] == 1 && g_ggml_sycl_enable_esimd &&
+        ggml_sycl_dense_dequant_rows_esimd(src0->type, src0_dd, ne00, src0->ne[1], r0, nr, y, stream)) {
         return true;
     }
     if (src0_dd != src0->data || (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q6_K)) {

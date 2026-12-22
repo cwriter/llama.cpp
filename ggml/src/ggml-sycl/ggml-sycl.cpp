@@ -4709,13 +4709,18 @@ inline void ggml_sycl_op_mul_mat_sycl(
         if (src0->type != GGML_TYPE_F16) {
             src0_as_f16.alloc(std::min(slice_rows, row_diff) * ne00);
         }
+        // the ESIMD decoders of these types are also the faster ones for a whole weight
+        const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        const bool dequant_rows = slice_rows < row_diff ||
+                                  (ggml_sycl_dense_mv_supports_type(src0->type) && src0_extra && src0_extra->optimized_feature.is_reordered() &&
+                                   ggml_sycl_dequant_rows_to_f16(dst, src0_dd_i, 0, 0, nullptr, stream));
         for (int64_t r0 = 0; r0 < row_diff; r0 += slice_rows) {
             const int64_t nr = std::min(slice_rows, row_diff - r0);
             const sycl::half * src0_ptr = (const sycl::half *) src0_dd_i + r0 * ne00;
             if (src0->type != GGML_TYPE_F16) {
                 scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
                                                      " : converting src0 to fp16");
-                if (nr == row_diff) {
+                if (!dequant_rows) {
                     const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src0->type, dst);
                     GGML_ASSERT(to_fp16_sycl != nullptr);
                     to_fp16_sycl(src0_dd_i, src0_as_f16.get(), row_diff * ne00, stream);
@@ -6562,7 +6567,8 @@ static void ggml_sycl_op_mul_mat_dense_mv(ggml_backend_sycl_context & ctx, const
                                           ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
                                           const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high,
                                           const int64_t src1_ncols, const int64_t src1_padded_row_size, const queue_ptr & stream) {
-    static const int max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_MV_MAX_COLS", 8);
+    static const int max_cols_env = ggml_sycl_get_env("GGML_SYCL_DENSE_MV_MAX_COLS", 0);
+    const int        max_cols     = max_cols_env > 0 ? max_cols_env : ggml_sycl_dense_mv_max_cols(src0->type);
     if (src1_ncols <= max_cols && src1->type == GGML_TYPE_F32 &&
         ggml_sycl_dense_mv_esimd(src0->type, src0_dd_i, src1_ddf_i, dst_dd_i, src0->ne[0], row_high - row_low, src1_ncols,
                                  src1->ne[0], dst->ne[0], stream)) {

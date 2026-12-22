@@ -286,7 +286,57 @@ static void run(const void * w, const float * y, float * dst, int k, int m, int 
     }
 }
 
+// 256 values of the weight to f16, in their own order
+template <typename F> struct dequant_kernel {
+    const uint8_t * w;
+    sycl::half *    out;
+    size_t          nb, ib0;
+
+    void operator()(sycl::id<1> id) const SYCL_ESIMD_KERNEL {
+        step v;
+        F::load(w, nb, ib0 + id[0] * (256 / F::QK), v);
+        simd<sycl::half, 256> t = esimd::convert<sycl::half>(v);
+        simd<sycl::half, 256> h;
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            h.template select<16, 1>(group_offset<F::SPLIT>(g)) = t.template select<16, 1>(16 * g);
+        }
+        esimd::block_store<sycl::half, 256>(out + id[0] * 256, h, esimd::element_aligned_tag{});
+    }
+};
+
+template <typename F>
+static void dequant_rows(const void * w, int64_t k, int64_t m, int64_t r0, int64_t nr, sycl::half * out, dpct::queue_ptr stream) {
+    stream->parallel_for(sycl::range<1>(nr * k / 256), dequant_kernel<F>{ (const uint8_t *) w, out, (size_t) (m * k / F::QK), (size_t) (r0 * k / F::QK) });
+}
+
 } // namespace ggml_sycl_dense_mv
+
+#define DENSE_MV_TYPES(X) \
+    X(Q4_1,   q4_1)       \
+    X(Q5_0,   q5_0)       \
+    X(Q5_1,   q5_1)       \
+    X(IQ4_NL, iq4_nl)     \
+    X(IQ4_XS, iq4_xs)     \
+    X(IQ2_S,  iq2_s)      \
+    X(IQ2_XS, iq2_xs)
+
+bool ggml_sycl_dense_dequant_rows_esimd(ggml_type type, const void * w, int64_t k, int64_t m, int64_t r0, int64_t nr, sycl::half * out,
+                                        dpct::queue_ptr stream) {
+    if (k <= 0 || k % 256 != 0 || !ggml_sycl_dense_mv_supports_type(type)) {
+        return false;
+    }
+    if (nr == 0) {
+        return true;
+    }
+    switch (type) {
+#define DENSE_DEQUANT_CASE(T, F) \
+        case GGML_TYPE_##T: ggml_sycl_dense_mv::dequant_rows<ggml_sycl_dense_mv::F>(w, k, m, r0, nr, out, stream); return true;
+        DENSE_MV_TYPES(DENSE_DEQUANT_CASE)
+#undef DENSE_DEQUANT_CASE
+        default: return false;
+    }
+}
 
 bool ggml_sycl_dense_mv_esimd(ggml_type type, const void * w, const float * y, float * dst, int64_t k, int64_t m, int64_t ncols,
                               int64_t stride_y, int64_t stride_dst, dpct::queue_ptr stream) {
@@ -296,13 +346,7 @@ bool ggml_sycl_dense_mv_esimd(ggml_type type, const void * w, const float * y, f
     switch (type) {
 #define DENSE_MV_CASE(T, F) \
         case GGML_TYPE_##T: ggml_sycl_dense_mv::run<ggml_sycl_dense_mv::F>(w, y, dst, (int) k, (int) m, (int) ncols, stride_y, stride_dst, stream); return true;
-        DENSE_MV_CASE(Q4_1,   q4_1)
-        DENSE_MV_CASE(Q5_0,   q5_0)
-        DENSE_MV_CASE(Q5_1,   q5_1)
-        DENSE_MV_CASE(IQ4_NL, iq4_nl)
-        DENSE_MV_CASE(IQ4_XS, iq4_xs)
-        DENSE_MV_CASE(IQ2_S,  iq2_s)
-        DENSE_MV_CASE(IQ2_XS, iq2_xs)
+        DENSE_MV_TYPES(DENSE_MV_CASE)
 #undef DENSE_MV_CASE
         default: return false;
     }
@@ -312,6 +356,10 @@ bool ggml_sycl_dense_mv_esimd(ggml_type type, const void * w, const float * y, f
 
 bool ggml_sycl_dense_mv_esimd(ggml_type, const void *, const float *, float *, int64_t, int64_t, int64_t, int64_t, int64_t,
                               dpct::queue_ptr) {
+    return false;
+}
+
+bool ggml_sycl_dense_dequant_rows_esimd(ggml_type, const void *, int64_t, int64_t, int64_t, int64_t, sycl::half *, dpct::queue_ptr) {
     return false;
 }
 

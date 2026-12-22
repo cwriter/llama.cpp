@@ -28,9 +28,19 @@ static inline bool ggml_sycl_dense_mv_supports_type(ggml_type type) {
 #endif
 }
 
+// most columns for which the mat-vec kernel is faster than the GEMM path (B70, 16384 rows of 4096)
+static inline int ggml_sycl_dense_mv_max_cols(ggml_type type) {
+    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ2_S ? 12 : 16;
+}
+
 // dst = w * y for a reordered 2D weight of m rows of k values, k % 256 == 0. Strides are in floats.
 // Returns false if the kernel does not take it; nothing is launched then.
 bool ggml_sycl_dense_mv_esimd(ggml_type type, const void * w, const float * y, float * dst, int64_t k, int64_t m, int64_t ncols,
                               int64_t stride_y, int64_t stride_dst, dpct::queue_ptr stream);
+
+// rows [r0, r0 + nr) of a reordered 2D weight of m rows of k values, to f16. Returns false for a weight it does not take,
+// nr == 0 only asks.
+bool ggml_sycl_dense_dequant_rows_esimd(ggml_type type, const void * w, int64_t k, int64_t m, int64_t r0, int64_t nr, sycl::half * out,
+                                        dpct::queue_ptr stream);
 
 #endif // GGML_SYCL_DENSE_MV_HPP
