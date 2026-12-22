@@ -9779,6 +9779,10 @@ static int ggml_sycl_mul_mat_multi_mmvq_fused(ggml_backend_sycl_context & ctx, g
         if (!extra || !extra->optimized_feature.is_reordered()) {
             return 0;
         }
+        // for several columns the ESIMD and XMX kernels of the unfused path are the faster ones
+        if (act->ne[1] > 1 && (can_use_esimd_ncols(ctx, group[k]->src[0], act, group[k]) || can_use_xmx_batch(ctx.device, group[k]->src[0], act))) {
+            return 0;
+        }
     }
 
     scope_op_debug_print scope_dbg_print(__func__, first, /*num_src=*/2, " : fused mat-vec group");

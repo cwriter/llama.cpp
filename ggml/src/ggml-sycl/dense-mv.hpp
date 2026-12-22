@@ -30,7 +30,15 @@ static inline bool ggml_sycl_dense_mv_supports_type(ggml_type type) {
 
 // most columns for which the mat-vec kernel is faster than the GEMM path (B70, 16384 rows of 4096)
 static inline int ggml_sycl_dense_mv_max_cols(ggml_type type) {
-    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ2_S ? 12 : 16;
+    switch (type) {
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+            return 10;
+        case GGML_TYPE_Q5_0:
+            return 12;
+        default:
+            return 16;
+    }
 }
 
 // dst = w * y for a reordered 2D weight of m rows of k values, k % 256 == 0. Strides are in floats.

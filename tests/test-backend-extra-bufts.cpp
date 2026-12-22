@@ -120,7 +120,7 @@ int main() {
                     const std::vector<float> imatrix(k, 1.0f);
                     std::vector<uint8_t> weight(ggml_row_size(type, k) * m);
                     ggml_quantize_chunk(type, random_floats(k * m, 1).data(), weight.data(), 0, m, k, imatrix.data());
-                    for (int64_t n : { 1, 2, 4, 5, 8, 9, 16, 31, 32, 64, 100, 512 }) {
+                    for (int64_t n : { 1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 31, 32, 64, 100, 512 }) {
                         for (int64_t n_batch : { 1, 3 }) {
                             const mul_mat_case c = { type, k, m, n, n_batch };
                             const auto x = random_floats(k * n * n_batch, 2);

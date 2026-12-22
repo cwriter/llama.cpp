@@ -271,17 +271,21 @@ static void launch(const void * w, const float * y, float * dst, int k, int m, i
 template <typename F>
 static void run(const void * w, const float * y, float * dst, int k, int m, int ncols, int64_t stride_y, int64_t stride_dst,
          dpct::queue_ptr stream) {
-    // 4 columns cost about as much as one, 8 at once are not faster than 4 + 4
-    for (int c = 0; c < ncols; c += 4) {
-        const int     n  = std::min(4, ncols - c);
+    // 4 columns cost about as much as one, and 8 at once less than 4 + 4
+    for (int c = 0; c < ncols; c += 8) {
+        const int     n  = std::min(8, ncols - c);
         const float * yc = y + c * stride_y;
         float *       dc = dst + c * stride_dst;
         if (n == 1) {
             launch<F, 1, 2, false>(w, yc, dc, k, m, n, stride_y, stride_dst, stream);
         } else if (n == 2) {
             launch<F, 2, 1, false>(w, yc, dc, k, m, n, stride_y, stride_dst, stream);
-        } else {
+        } else if (n <= 4) {
             launch<F, 4, 2, true>(w, yc, dc, k, m, n, stride_y, stride_dst, stream);
+        } else if (n <= 6) {
+            launch<F, 6, 2, true>(w, yc, dc, k, m, n, stride_y, stride_dst, stream);
+        } else {
+            launch<F, 8, 2, true>(w, yc, dc, k, m, n, stride_y, stride_dst, stream);
         }
     }
 }
