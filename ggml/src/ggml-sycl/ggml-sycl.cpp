@@ -68,6 +68,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include "ggml-sycl/dense-mv.hpp"
 #include "ggml-sycl/add-id.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
@@ -1079,10 +1080,17 @@ static bool ggml_sycl_has_reorder_planes(ggml_type type);
 // The weights a reorder buffer holds in the reordered layout: 2D, and of a type whose reordered layout every mat-mul
 // path reads.
 static bool ggml_sycl_reorders_on_load(int device, const ggml_tensor * t) {
-    return g_ggml_sycl_enable_optimize && ggml_sycl_info().devices[device].opt_feature.reorder &&
-           ggml_sycl_has_reorder_planes(t->type) && ggml_sycl_supports_reorder_mmvq(t->type) &&
-           (!g_ggml_sycl_prioritize_dmmv || ggml_sycl_supports_reorder_mul_mat_sycl(t->type)) && t->view_src == nullptr &&
-           t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+    if (!g_ggml_sycl_enable_optimize || !ggml_sycl_info().devices[device].opt_feature.reorder || t->view_src != nullptr ||
+        t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t) || !ggml_sycl_has_reorder_planes(t->type)) {
+        return false;
+    }
+    if (ggml_sycl_dense_mv_supports_type(t->type)) {
+        // measured on Xe2 only
+        return g_ggml_sycl_enable_esimd && t->ne[0] % 256 == 0 &&
+               ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[device].hw_info.arch);
+    }
+    return ggml_sycl_supports_reorder_mmvq(t->type) &&
+           (!g_ggml_sycl_prioritize_dmmv || ggml_sycl_supports_reorder_mul_mat_sycl(t->type));
 }
 
 // Pages of a system allocation that a copy wrote stay in host memory. The GPU then reads them over PCIe for each
@@ -1132,6 +1140,14 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
 
     if (tensor->view_src != NULL) {
         assert(tensor->view_src->buffer->buft == buffer->buft);
+        return GGML_STATUS_SUCCESS;
+    }
+
+    if (ggml_backend_sycl_buft_is_reorder(buffer->buft) && ggml_sycl_reorders_on_load(ctx->device, tensor)) {
+        ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
+        extra->optimized_feature.set_reordered(tensor->type);
+        tensor->extra = extra;
+        ctx->tensor_extras.push_back(extra);
         return GGML_STATUS_SUCCESS;
     }
 
@@ -1188,9 +1204,6 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
                 ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
                 tensor->extra                 = extra;
                 ctx->tensor_extras.push_back(extra);
-                if (ggml_backend_sycl_buft_is_reorder(buffer->buft) && ggml_sycl_reorders_on_load(ctx->device, tensor)) {
-                    extra->optimized_feature.set_reordered(tensor->type);
-                }
                 // llama.cpp names the KV cache tensors cache_k_l* / cache_v_l*; nothing else in
                 // a non-weight buffer carries that prefix. The QSA indexer cache (cache_idx_*) is
                 // written and read in half rows (raw | pooled key), less than a span, so it stays canonical
@@ -1276,12 +1289,31 @@ static bool ggml_sycl_moe_restorable_type(ggml_type type) {
 
 // The planes of every reordered weight layout, dense or MoE. A dense weight is laid out like one expert slice
 static int ggml_sycl_reorder_planes(ggml_type type, ggml_sycl_moe_plane * p) {
-    if (type == GGML_TYPE_Q4_0) {
-        // not in fg_soa_layout, the fused GEMM reads only the canonical blocks of this type
-        p[0] = { 1, { offsetof(block_q4_0, qs), 0 }, { sizeof(block_q4_0::qs), 0 } };
-        p[1] = { 1, { offsetof(block_q4_0, d), 0 }, { sizeof(block_q4_0::d), 0 } };
-        return 2;
+    // the types below are not in fg_soa_layout, the fused GEMM reads only their canonical blocks
+#define PLANE(block, member) { 1, { offsetof(block, member), 0 }, { sizeof(block::member), 0 } }
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+            p[0] = PLANE(block_q4_0, qs);
+            p[1] = PLANE(block_q4_0, d);
+            return 2;
+        case GGML_TYPE_Q4_1:
+            p[0] = PLANE(block_q4_1, qs);
+            p[1] = PLANE(block_q4_1, dm);
+            return 2;
+        case GGML_TYPE_Q5_1:
+            p[0] = PLANE(block_q5_1, qs);
+            p[1] = PLANE(block_q5_1, qh);
+            p[2] = PLANE(block_q5_1, dm);
+            return 3;
+        case GGML_TYPE_IQ2_XS:
+            p[0] = PLANE(block_iq2_xs, qs);
+            p[1] = PLANE(block_iq2_xs, scales);
+            p[2] = PLANE(block_iq2_xs, d);
+            return 3;
+        default:
+            break;
     }
+#undef PLANE
     int count = 0;
     fg_visit_type(type, true, [&](auto tag) {
         using layout = fg_soa_layout<typename decltype(tag)::type>;
@@ -6526,6 +6558,20 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
     return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 }
 
+static void ggml_sycl_op_mul_mat_dense_mv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                          ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
+                                          const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high,
+                                          const int64_t src1_ncols, const int64_t src1_padded_row_size, const queue_ptr & stream) {
+    static const int max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_MV_MAX_COLS", 8);
+    if (src1_ncols <= max_cols && src1->type == GGML_TYPE_F32 &&
+        ggml_sycl_dense_mv_esimd(src0->type, src0_dd_i, src1_ddf_i, dst_dd_i, src0->ne[0], row_high - row_low, src1_ncols,
+                                 src1->ne[0], dst->ne[0], stream)) {
+        return;
+    }
+    ggml_sycl_op_mul_mat_sycl(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i, src1_ddq_i, dst_dd_i, row_low, row_high, src1_ncols,
+                              src1_padded_row_size, stream);
+}
+
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
@@ -6556,6 +6602,11 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
                                                ctx.pool(), ctx.stream())) {
             return;
         }
+    }
+
+    if (src0->buffer && ggml_backend_sycl_buft_is_reorder(src0->buffer->buft) && ggml_sycl_dense_mv_supports_type(src0->type)) {
+        ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_dense_mv);
+        return;
     }
 
     // One 2D weight against a contiguous activation with batch dims (the MTP eh_proj, [K, 4 streams,

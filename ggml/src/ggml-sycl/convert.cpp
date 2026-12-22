@@ -503,6 +503,22 @@ static void dequantize_row_q5_0_sycl_reorder(const void * vx, dst_t * y, const i
                          [=](sycl::nd_item<3> item_ct1) { dequantize_block_q5_0_reorder(vx, y, k, item_ct1); });
 }
 
+template <typename Block, typename dst_t>
+static void dequantize_row_q45_1_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    GGML_ASSERT(k % QK4_1 == 0);
+    const int64_t n_wg = ceil_div(k / QK4_1, (int64_t) WARP_SIZE);
+    stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, n_wg * WARP_SIZE), sycl::range<3>(1, 1, WARP_SIZE)),
+                         [=](sycl::nd_item<3> item_ct1) { dequantize_block_q45_1_reorder<Block>(vx, y, k, item_ct1); });
+}
+
+template <typename dst_t>
+static void dequantize_row_iq2_xs_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    GGML_ASSERT(k % QK_K == 0);
+    const int64_t n_wg = ceil_div(k / QK_K * (QK_K / 32), (int64_t) WARP_SIZE);
+    stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, n_wg * WARP_SIZE), sycl::range<3>(1, 1, WARP_SIZE)),
+                         [=](sycl::nd_item<3> item_ct1) { dequantize_block_iq2_xs_reorder(vx, y, k, item_ct1); });
+}
+
 template <typename dst_t>
 static void dequantize_row_iq2_s_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
     GGML_ASSERT(k % QK_K == 0);
@@ -765,6 +781,9 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
                 return dequantize_block_sycl<QK4_0, QR4_0, dequantize_q4_0, dst_t>;
             }
         case GGML_TYPE_Q4_1:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_q45_1_sycl_reorder<block_q4_1>;
+            }
             if constexpr (std::is_same_v<dst_t, float>) {
                 return dequantize_row_q4_1_sycl;
             } else {
@@ -776,6 +795,9 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
             }
             return dequantize_block_sycl<QK5_0, QR5_0, dequantize_q5_0, dst_t>;
         case GGML_TYPE_Q5_1:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_q45_1_sycl_reorder<block_q5_1>;
+            }
             return dequantize_block_sycl<QK5_1, QR5_1, dequantize_q5_1, dst_t>;
         case GGML_TYPE_Q8_0:
             if (is_reordered_src0(dst)) {
@@ -820,6 +842,9 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_sycl;
         case GGML_TYPE_IQ2_XS:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_iq2_xs_sycl_reorder;
+            }
             return dequantize_row_iq2_xs_sycl;
         case GGML_TYPE_IQ2_S:
             if (is_reordered_src0(dst)) {

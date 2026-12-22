@@ -115,10 +115,11 @@ int main() {
         }
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
         for (; *bufts; ++bufts) {
-            for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_1, GGML_TYPE_F16 }) {
+            for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_F16 }) {
                 for (const auto & [k, m] : { std::pair<int64_t, int64_t>{ 256, 64 }, { 768, 33 }, { 1024, 512 }, { 2560, 100 }, { 6656, 256 } }) {
+                    const std::vector<float> imatrix(k, 1.0f);
                     std::vector<uint8_t> weight(ggml_row_size(type, k) * m);
-                    ggml_quantize_chunk(type, random_floats(k * m, 1).data(), weight.data(), 0, m, k, nullptr);
+                    ggml_quantize_chunk(type, random_floats(k * m, 1).data(), weight.data(), 0, m, k, imatrix.data());
                     for (int64_t n : { 1, 2, 4, 5, 8, 9, 16, 31, 32, 64, 100, 512 }) {
                         for (int64_t n_batch : { 1, 3 }) {
                             const mul_mat_case c = { type, k, m, n, n_batch };

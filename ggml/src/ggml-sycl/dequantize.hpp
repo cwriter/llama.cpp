@@ -1821,6 +1821,58 @@ static void dequantize_block_q5_0_reorder(const void * __restrict__ vx, dst_t * 
     }
 }
 
+// q4_1 [qs 16][dm 4] and q5_1 [qs 16][qh 4][dm 4] in the reorder layout, one block per work-item
+template <typename Block, typename dst_t>
+static void dequantize_block_q45_1_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t k,
+                                           const sycl::nd_item<3> & item_ct1) {
+    constexpr bool high_bit = std::is_same_v<Block, block_q5_1>;
+    const int64_t  nb       = k / QK4_1;
+    const int64_t  ib       = (int64_t) item_ct1.get_group(2) * WARP_SIZE + item_ct1.get_local_id(2);
+    if (ib >= nb) {
+        return;
+    }
+    const uint8_t *    base = (const uint8_t *) vx;
+    const uint8_t *    qs   = base + ib * (QK4_1 / 2);
+    const uint32_t     qh   = high_bit ? *(const uint32_t *) (base + nb * (QK4_1 / 2) + ib * sizeof(uint32_t)) : 0;
+    const sycl::half * dm   = (const sycl::half *) (base + nb * (QK4_1 / 2 + (high_bit ? sizeof(uint32_t) : 0))) + 2 * ib;
+    const float        d    = dm[0];
+    const float        m    = dm[1];
+    dst_t *            y    = yy + ib * QK4_1;
+#pragma unroll
+    for (int j = 0; j < QK4_1 / 2; ++j) {
+        y[j]             = d * ((qs[j] & 0xf) | (((qh >> j) << 4) & 0x10)) + m;
+        y[j + QK4_1 / 2] = d * ((qs[j] >> 4) | ((qh >> (j + 12)) & 0x10)) + m;
+    }
+}
+
+// iq2_xs in the reorder layout [qs 64][scales 8][d 2], one 32-value sub-block per work-item
+template <typename dst_t>
+static void dequantize_block_iq2_xs_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t k,
+                                            const sycl::nd_item<3> & item_ct1) {
+    const int64_t nb = k / QK_K;
+    const int64_t t  = (int64_t) item_ct1.get_group(2) * WARP_SIZE + item_ct1.get_local_id(2);
+    if (t >= nb * (QK_K / 32)) {
+        return;
+    }
+    const int64_t    ib   = t / (QK_K / 32);
+    const int        ib32 = t % (QK_K / 32);
+    const uint8_t *  base = (const uint8_t *) vx;
+    const uint16_t * qs   = (const uint16_t *) (base + ib * (QK_K / 4)) + 4 * ib32;
+    const uint8_t    sc   = base[nb * (QK_K / 4) + ib * (QK_K / 32) + ib32];
+    const float      d    = *(const sycl::half *) (base + nb * (QK_K / 4 + QK_K / 32) + ib * sizeof(sycl::half));
+    dst_t *          y    = yy + ib * QK_K + ib32 * 32;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t * grid  = (const uint8_t *) (iq2xs_grid + (qs[l] & 511));
+        const float     dl    = d * (0.5f + ((sc >> (4 * (l / 2))) & 0xf)) * 0.25f;
+        const uint8_t   signs = ksigns_iq2xs[qs[l] >> 9];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            y[8 * l + j] = dl * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+        }
+    }
+}
+
 // iq2_s in the reorder layout [qs 64][qh 8][scales 8][d 2], one 32-value sub-block per work-item
 template <typename dst_t>
 static void dequantize_block_iq2_s_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t k,
