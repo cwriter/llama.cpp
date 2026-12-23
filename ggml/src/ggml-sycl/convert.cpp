@@ -927,13 +927,21 @@ bool ggml_sycl_dequant_rows_to_f16(ggml_tensor * dst, const void * src0_dd, int6
         ggml_sycl_dense_dequant_rows_esimd(src0->type, src0_dd, ne00, src0->ne[1], r0, nr, y, stream)) {
         return true;
     }
-    if (src0_dd != src0->data || (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q6_K)) {
+    if (src0_dd != src0->data || (src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q6_K)) {
         return false;
     }
     if (nr == 0) {
         return true;
     }
     switch (src0->type) {
+        case GGML_TYPE_Q4_0: {
+            const int64_t k  = ggml_nelements(src0);
+            const int64_t i0 = r0 * ne00;
+            stream->parallel_for(sycl::range<1>(nr * ne00 / 8), [=](sycl::id<1> i) {
+                dequantize_block_q4_0_reorder_wide(src0_dd, y - i0, k, i + i0 / 8);
+            });
+            return true;
+        }
         case GGML_TYPE_Q8_0: {
             const int64_t   n_blocks = ggml_nelements(src0) / QK8_0;
             const int64_t   ib0      = r0 * ne00 / QK8_0;
