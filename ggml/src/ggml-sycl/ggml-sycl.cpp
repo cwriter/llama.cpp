@@ -1076,13 +1076,30 @@ static bool ggml_backend_sycl_buft_is_reorder(ggml_backend_buffer_type_t buft) {
 inline bool ggml_sycl_supports_reorder_mul_mat_sycl(enum ggml_type type);
 inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type);
 static bool ggml_sycl_has_reorder_planes(ggml_type type);
+static inline bool ggml_sycl_mul_mat_id_reorders_type(enum ggml_type type);
 
-// The weights a reorder buffer holds in the reordered layout: 2D, and of a type whose reordered layout every mat-mul
-// path reads.
+// the shape and alignment the kernels need to read reordered expert slices
+static bool ggml_sycl_expert_slices_fit_reorder(const ggml_tensor * t) {
+    // The MXFP4 reorder kernels use 8-byte vector loads, so every expert slice must stay aligned.
+    if (t->type == GGML_TYPE_MXFP4 && (t->nb[2] % 16 != 0 || (uintptr_t) t->data % 16 != 0)) {
+        return false;
+    }
+    // The grouped GEMM loads reordered Q3_K qs and hmask as 16-byte vectors.
+    if (t->type == GGML_TYPE_Q3_K && ((t->nb[2] / sizeof(block_q3_K)) % 16 != 0 || (uintptr_t) t->data % 16 != 0)) {
+        return false;
+    }
+    return ggml_is_contiguous(t) && t->ne[3] == 1 && t->nb[2] <= INT_MAX;
+}
+
+// The weights a reorder buffer holds in the reordered layout: 2D (MUL_MAT) or 3D (MUL_MAT_ID, each expert slice on its
+// own), and of a type whose reordered layout every path of that op reads.
 static bool ggml_sycl_reorders_on_load(int device, const ggml_tensor * t) {
     if (!g_ggml_sycl_enable_optimize || !ggml_sycl_info().devices[device].opt_feature.reorder || t->view_src != nullptr ||
-        t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t) || !ggml_sycl_has_reorder_planes(t->type)) {
+        t->ne[3] != 1 || !ggml_is_contiguous(t) || !ggml_sycl_has_reorder_planes(t->type)) {
         return false;
+    }
+    if (t->ne[2] > 1) {
+        return ggml_sycl_mul_mat_id_reorders_type(t->type) && ggml_sycl_expert_slices_fit_reorder(t);
     }
     if (ggml_sycl_dense_mv_supports_type(t->type)) {
         // measured on Xe2 only
@@ -1365,7 +1382,7 @@ static void ggml_sycl_copy_plane(char * plane, char * blocks, size_t stride, con
     }
 }
 
-// Write bytes [begin, begin + size) of the reordered layout of a dense weight, read from its canonical blocks
+// Write bytes [begin, begin + size) of the reordered layout of one slice, read from its canonical blocks
 static void ggml_sycl_reorder_fill(char * dst, const char * canonical, ggml_type type, size_t nblocks, size_t begin, size_t size) {
     ggml_sycl_moe_plane planes[4];
     const int    n_planes = ggml_sycl_reorder_planes(type, planes);
@@ -1401,6 +1418,19 @@ static void ggml_sycl_reorder_fill(char * dst, const char * canonical, ggml_type
 
 // The weight a view of whole expert slices reads, the view itself if it is not a view, nullptr for any other
 // view. The MoE cache gives the matmuls such views of its banks, so the view shares the layout of the bank
+// the same for a whole weight, where each expert slice has its own planes
+static void ggml_sycl_reorder_fill(char * dst, const char * canonical, const ggml_tensor * weight, size_t begin, size_t size) {
+    const size_t slice   = weight->ne[2] > 1 ? weight->nb[2] : ggml_nbytes(weight);
+    const size_t nblocks = slice / ggml_type_size(weight->type);
+    const size_t end     = begin + size;
+    for (size_t pos = begin; pos < end;) {
+        const size_t start = pos / slice * slice;
+        const size_t n     = std::min(end, start + slice) - pos;
+        ggml_sycl_reorder_fill(dst + (pos - begin), canonical + start, weight->type, nblocks, pos - start, n);
+        pos += n;
+    }
+}
+
 static const ggml_tensor * ggml_sycl_moe_slice_root(const ggml_tensor * t) {
     const ggml_tensor * r = t->view_src;
     if (r == nullptr) {
@@ -1559,7 +1589,6 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
         ggml_sycl_moe_weight_transfer(tensor, const_cast<void *>(data), offset, size, true);
         return;
     }
-    const size_t nblocks = reorder ? size / ggml_type_size(tensor->type) : 0;
     // A caller always hands over canonical bytes (a session file has to be readable by any build),
     // so permute into span order here rather than making every writer aware of the layout. The
     // staging loop below memcpy()s out of this buffer on the host, so the local outlives the copy.
@@ -1686,7 +1715,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
             if (soa) {
                 ggml_sycl_kv_soa_canonical_to_span(stage, src, chunk);
             } else if (reorder) {
-                ggml_sycl_reorder_fill(stage, (const char *) data, tensor->type, nblocks, size - remaining, chunk);
+                ggml_sycl_reorder_fill(stage, (const char *) data, tensor, size - remaining, chunk);
             } else {
                 memcpy(stage, src, chunk);
             }
@@ -1715,7 +1744,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     if (soa) {
         ggml_sycl_kv_soa_canonical_to_span(host_buf, data, size);
     } else if (reorder) {
-        ggml_sycl_reorder_fill(host_buf, (const char *) data, tensor->type, nblocks, 0, size);
+        ggml_sycl_reorder_fill(host_buf, (const char *) data, tensor, 0, size);
     } else {
         memcpy(host_buf, data, size);
     }
@@ -6444,17 +6473,11 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         }
         const_cast<ggml_tensor *>(w)->extra = src0->extra;
     }
-    // The MXFP4 reorder kernels use 8-byte vector loads, so every expert slice must stay aligned.
-    if (src0->type == GGML_TYPE_MXFP4 && (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
+    if (!ggml_sycl_expert_slices_fit_reorder(src0)) {
         return;
     }
     if (ggml_sycl_moe_restorable_type(src0->type) &&
-        (src0->view_src || !ggml_is_contiguous(src0) || src0->ne[3] != 1 ||
-         src0->nb[2] > INT_MAX || ggml_backend_buffer_is_sycl_split(src0->buffer))) {
-        return;
-    }
-    // The grouped GEMM loads reordered Q3_K qs and hmask as 16-byte vectors.
-    if (src0->type == GGML_TYPE_Q3_K && ((src0->nb[2] / sizeof(block_q3_K)) % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
+        (src0->view_src || ggml_backend_buffer_is_sycl_split(src0->buffer))) {
         return;
     }
     // The reordered IQ2_XXS mat-vec and dequantizer load each sub-block's sign/scale word as 4 bytes; a slice
@@ -6623,7 +6646,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         }
     }
 
-    if (src0->buffer && ggml_backend_sycl_buft_is_reorder(src0->buffer->buft) && ggml_sycl_dense_mv_supports_type(src0->type)) {
+    // not for one expert of a MUL_MAT_ID: its row length can be one the dense kernel does not take
+    if (dst->op == GGML_OP_MUL_MAT && src0->buffer && ggml_backend_sycl_buft_is_reorder(src0->buffer->buft) &&
+        ggml_sycl_dense_mv_supports_type(src0->type)) {
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_dense_mv);
         return;
     }
@@ -12551,7 +12576,7 @@ static bool ggml_backend_sycl_op_reads_mapped_weight(const ggml_tensor * op) {
     return false;
 }
 
-// only a mat-mul reads a tensor of a reorder buffer, and only as its weight
+// only MUL_MAT (2D) and MUL_MAT_ID (3D) read a tensor of a reorder buffer, and only as their weight
 static bool ggml_backend_sycl_op_misreads_reordered(const ggml_tensor * op) {
     if (ggml_sycl_is_view_or_noop(op)) {
         return false;
@@ -12566,7 +12591,7 @@ static bool ggml_backend_sycl_op_misreads_reordered(const ggml_tensor * op) {
             continue;
         }
         const int device = static_cast<const ggml_backend_sycl_buffer_type_context *>(buffer->buft->context)->device;
-        if (op->op != GGML_OP_MUL_MAT || i != 0 || !ggml_sycl_reorders_on_load(device, src)) {
+        if (op->op != (src->ne[2] > 1 ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) || i != 0 || !ggml_sycl_reorders_on_load(device, src)) {
             return true;
         }
     }
