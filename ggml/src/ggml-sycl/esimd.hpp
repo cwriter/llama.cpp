@@ -68,7 +68,7 @@ static ESIMD_INLINE void unpack_scale_min_k4(
 }
 
 // ---------------------------------------------------------------------------
-// Q2_K, SOA reorder layout produced by reorder_qw_q2_k:
+// Q2_K, SOA reorder layout of ggml_sycl_reorder_planes():
 //   [qs: nb*(QK_K/4)] [scales: nb*(QK_K/16)] [dm: nb*sizeof(half2)]
 // with nb = nrows*num_blocks_per_row.
 //
@@ -155,7 +155,7 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q2_K> {
 };
 
 // ---------------------------------------------------------------------------
-// Q3_K, SOA reorder layout produced by reorder_qw_q3_k:
+// Q3_K, SOA reorder layout of ggml_sycl_reorder_planes():
 //   [qs: nb*(QK_K/4)] [hmask: nb*(QK_K/8)] [scales: nb*12] [d: nb*sizeof(half)]
 // with nb = nrows*num_blocks_per_row. Single super-block scale d, no dmin.
 //
@@ -284,7 +284,7 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q3_K> {
 };
 
 // ---------------------------------------------------------------------------
-// Q4_K, SOA reorder layout produced by reorder_qw_q4_k:
+// Q4_K, SOA reorder layout of ggml_sycl_reorder_planes():
 //   [qs: nb*(QK_K/2)] [scales: nb*K_SCALE_SIZE] [dm: nb*sizeof(half2)]
 // with nb = nrows*num_blocks_per_row.
 // ---------------------------------------------------------------------------
@@ -369,7 +369,7 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q4_K> {
 };
 
 // ---------------------------------------------------------------------------
-// Q5_K, SOA reorder layout produced by reorder_qw_q5_k:
+// Q5_K, SOA reorder layout of ggml_sycl_reorder_planes():
 //   [qs: nb*(QK_K/2)] [qh: nb*(QK_K/8)] [scales: nb*K_SCALE_SIZE] [dm: nb*sizeof(half2)]
 // with nb = nrows*num_blocks_per_row.
 //

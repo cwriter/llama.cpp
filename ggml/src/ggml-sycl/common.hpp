@@ -251,18 +251,15 @@ enum ggml_sycl_usm_system_bit {
 };
 extern int g_ggml_sycl_usm_system;
 
-// Ways to lower the peak device memory of a process. All on by default (7); GGML_SYCL_MEM_SAVE=0
+// Ways to lower the peak device memory of a process. All on by default (6); GGML_SYCL_MEM_SAVE=0
 // turns them off. POOL_RELEASE does nothing while SYCL graphs are enabled.
 enum ggml_sycl_mem_save_bit {
-    GGML_SYCL_MEM_SAVE_REORDER_CHUNK = 1 << 0, // reorder large weights in chunks, with a small temp buffer
     GGML_SYCL_MEM_SAVE_POOL_RELEASE  = 1 << 1, // before the pool grows, it frees cached buffers smaller than the request
     GGML_SYCL_MEM_SAVE_PACKB_EXACT   = 1 << 2, // device-scheduled grouped GEMM: packed B at its size, not the next power of 2
 };
 static constexpr int GGML_SYCL_MEM_SAVE_DEFAULT =
-    GGML_SYCL_MEM_SAVE_REORDER_CHUNK | GGML_SYCL_MEM_SAVE_POOL_RELEASE | GGML_SYCL_MEM_SAVE_PACKB_EXACT;
+    GGML_SYCL_MEM_SAVE_POOL_RELEASE | GGML_SYCL_MEM_SAVE_PACKB_EXACT;
 extern int g_ggml_sycl_mem_save;
-// the most a chunked reorder copies into its temp buffer at once; GGML_SYCL_REORDER_CHUNK_KIB, for tests
-extern size_t g_ggml_sycl_reorder_chunk_bytes;
 
 extern int g_ggml_sycl_enable_flash_attention;
 extern int g_ggml_sycl_dev2dev_memcpy;
@@ -599,9 +596,8 @@ struct ggml_sycl_layout {
 // same idea at different spans, so they share one descriptor rather than a bool beside it.
 struct optimize_feature {
     ggml_sycl_layout layout;
-    bool reorder_allowed = true;
 
-    // the whole-tensor SoA that reorder_qw() produces
+    // a weight (or each of its expert slices) of a reorder buffer
     bool is_reordered() const { return layout.kind == GGML_SYCL_LAYOUT_SOA_WHOLE; }
 
     void set_reordered(ggml_type t) {
@@ -772,9 +768,8 @@ struct ggml_sycl_graph {
     uint64_t uid             = 0;
     int64_t  last_used_time  = 0;
 
-    // result of check_graph_compatibility() and graph_needs_reorder(), and the uid they were made for
+    // result of check_graph_compatibility(), and the uid it was made for
     bool     compatible     = false;
-    bool     needs_reorder  = true;
     uint64_t compatible_uid = 0;
 };
 
@@ -918,11 +913,6 @@ struct ggml_backend_sycl_context {
     ggml_sycl_pool & pool() {
         return pool(device);
     }
-
-    // uid of the last graph whose MoE weight consumers were checked: the same graph has the same consumers
-    // the last graphs checked: several reused graphs can alternate, e.g. one per sequence in a staggered decode
-    uint64_t moe_consumers_checked_uid[8] = {};
-    int      moe_consumers_checked_pos    = 0;
 
 #ifdef GGML_SYCL_GRAPH
     // Map from first node pointer to graph - allows multiple graphs per context when the

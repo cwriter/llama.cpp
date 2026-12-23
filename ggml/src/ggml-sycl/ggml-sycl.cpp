@@ -218,7 +218,6 @@ int g_ggml_sycl_usm_system = 0;
 static int g_ggml_sycl_usm_system_place_on_gpu_device = 1;
 static int g_ggml_sycl_reorder_on_load = 1;
 int g_ggml_sycl_mem_save = GGML_SYCL_MEM_SAVE_DEFAULT;
-size_t g_ggml_sycl_reorder_chunk_bytes = 32ull << 20;
 int g_ggml_sycl_vram_check = 1;
 int g_ggml_sycl_enable_host_pinned_mem = 1;
 int g_ggml_sycl_host_pinned_mem_2g = 0;
@@ -624,7 +623,6 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_usm_system_place_on_gpu_device = ggml_sycl_get_env("GGML_SYCL_USM_SYSTEM_PLACE_ON_GPU_DEVICE", 1);
         g_ggml_sycl_reorder_on_load = ggml_sycl_get_env("GGML_SYCL_REORDER_ON_LOAD", 1);
         g_ggml_sycl_mem_save = ggml_sycl_get_env("GGML_SYCL_MEM_SAVE", GGML_SYCL_MEM_SAVE_DEFAULT);
-        g_ggml_sycl_reorder_chunk_bytes = (size_t) std::max(1, ggml_sycl_get_env("GGML_SYCL_REORDER_CHUNK_KIB", 32 * 1024)) << 10;
         // GGML_SYCL_BMG_VRAM_CHECK is the former name
         g_ggml_sycl_vram_check =
             ggml_sycl_get_env("GGML_SYCL_VRAM_CHECK", ggml_sycl_get_env("GGML_SYCL_BMG_VRAM_CHECK", 1));
@@ -869,9 +867,7 @@ static void ggml_check_sycl() try {
             }
         }
 
-        // Async USM allocation/free is also useful outside the graph path: it avoids the host waits in the reorder
-        // staging path while preserving queue ordering semantics. Graph support still depends on the extension being
-        // available, but it no longer needs to control the non-graph fast path.
+        // graphs with matmuls need the extension
 #if SYCL_EXT_ONEAPI_ASYNC_MEMORY_ALLOC
         g_ggml_sycl_use_async_mem_op = g_ggml_sycl_use_async_mem_op_requested || g_ggml_sycl_enable_graph;
         if (g_ggml_sycl_use_async_mem_op) {
@@ -1183,76 +1179,20 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
         return GGML_STATUS_SUCCESS;
     }
 
-    // a compute buffer copy of a host weight (e.g. -ncmoe experts offloaded for prompt processing) is
-    // refilled in the normal layout before every run, so reordering it is wasted work
-    if (g_ggml_sycl_enable_optimize && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-        // set reorder extra buffer based on supported type
-        switch (tensor->type) {
-            case GGML_TYPE_IQ3_XXS:
-                if (!(g_ggml_sycl_reorder_types & GGML_SYCL_REORDER_IQ3_S) &&
-                    !(tensor->ne[2] > 1 && (g_ggml_sycl_reorder_types & GGML_SYCL_REORDER_IQ3_XXS))) {
-                    break;
-                }
-                [[fallthrough]];
-            case GGML_TYPE_IQ3_S:
-                if (tensor->type == GGML_TYPE_IQ3_S && !(g_ggml_sycl_reorder_types & GGML_SYCL_REORDER_IQ3_S)) {
-                    break;
-                }
-                [[fallthrough]];
-            case GGML_TYPE_IQ4_NL:
-                if (tensor->type == GGML_TYPE_IQ4_NL && !(g_ggml_sycl_reorder_types & GGML_SYCL_REORDER_IQ4_NL)) {
-                    break;
-                }
-                [[fallthrough]];
-            case GGML_TYPE_Q5_0:
-            case GGML_TYPE_IQ2_S:
-                // MoE expert weights only, like iq4_xs below
-                if ((tensor->type == GGML_TYPE_Q5_0 || tensor->type == GGML_TYPE_IQ2_S) &&
-                    (tensor->ne[2] <= 1 ||
-                     !(g_ggml_sycl_reorder_types &
-                       (tensor->type == GGML_TYPE_Q5_0 ? GGML_SYCL_REORDER_Q5_0 : GGML_SYCL_REORDER_IQ2_S)))) {
-                    break;
-                }
-                [[fallthrough]];
-            case GGML_TYPE_IQ4_XS:
-                if (tensor->type == GGML_TYPE_IQ4_XS &&
-                    (tensor->ne[2] <= 1 || !(g_ggml_sycl_reorder_types & GGML_SYCL_REORDER_IQ4_XS))) {
-                    break;
-                }
-                [[fallthrough]];
-            case GGML_TYPE_Q4_0:
-            case GGML_TYPE_Q8_0:
-            case GGML_TYPE_Q2_K:
-            case GGML_TYPE_Q3_K:
-            case GGML_TYPE_Q4_K:
-            case GGML_TYPE_Q5_K:
-            case GGML_TYPE_Q6_K:
-            case GGML_TYPE_MXFP4:{
-                // a compute buffer copy of a host weight (e.g. -ncmoe experts offloaded for prompt processing) is
-                // refilled in the normal layout before every run, so reordering it is wasted work
-                if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-                    break;
-                }
-                ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
-                tensor->extra                 = extra;
-                ctx->tensor_extras.push_back(extra);
-                // llama.cpp names the KV cache tensors cache_k_l* / cache_v_l*; nothing else in
-                // a non-weight buffer carries that prefix. The QSA indexer cache (cache_idx_*) is
-                // written and read in half rows (raw | pooled key), less than a span, so it stays canonical
-                if (strncmp(tensor->name, "cache_", 6) == 0 && strncmp(tensor->name, "cache_idx_", 10) != 0 &&
-                    ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-                    ggml_sycl_kv_soa_mark(tensor);
-                }
-                break;
-            }
-            default:
-                break;
-        }
+    // llama.cpp names the KV cache tensors cache_k_l* / cache_v_l*; nothing else in a non-weight buffer carries that
+    // prefix. The QSA indexer cache (cache_idx_*) is written and read in half rows (raw | pooled key), less than a
+    // span, so it stays canonical
+    if (g_ggml_sycl_enable_optimize && ggml_sycl_kv_soa_eligible(tensor) &&
+        ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        strncmp(tensor->name, "cache_", 6) == 0 && strncmp(tensor->name, "cache_idx_", 10) != 0) {
+        ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
+        tensor->extra                 = extra;
+        ctx->tensor_extras.push_back(extra);
+        ggml_sycl_kv_soa_mark(tensor);
     }
 
-    // The causal mask is f16, so the quantized switch above never sees it, and it lives in a compute
-    // buffer, which the switch skips: marking it must not depend on that condition. An unmarked mask
-    // is written dense, and get_alloc_size may already have sized it for the packed form.
+    // An unmarked causal mask is written dense, and get_alloc_size may already have sized it for the packed form.
     if (tensor->type == GGML_TYPE_F16 && ggml_sycl_kq_mask_eligible(tensor)) {
         ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
         tensor->extra                 = extra;
@@ -1281,42 +1221,6 @@ catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
-}
-
-// The MoE reorder layouts a host-side transfer can permute back: per type, the reorder streams in order, each
-// `size` bytes a block taken from byte `aos` of the canonical block. Other readers of these weights get the
-// canonical bytes back (ggml_sycl_moe_check_consumers).
-struct ggml_sycl_moe_stream {
-    size_t size;
-    size_t aos;
-};
-
-// Only device cache copies support planes with two fields.
-static int ggml_sycl_moe_planes(ggml_type type, ggml_sycl_moe_plane * p, bool host = false) {
-    int count = 0;
-    fg_visit_type(type, true, [&](auto tag) {
-        using layout = fg_soa_layout<typename decltype(tag)::type>;
-        if (layout::use == fg_soa_use::host || (!host && layout::use == fg_soa_use::cache)) {
-            count = layout::nstreams;
-            std::copy_n(layout::planes, count, p);
-        }
-    });
-    return count;
-}
-
-static int ggml_sycl_moe_streams(ggml_type type, ggml_sycl_moe_stream * st) {
-    ggml_sycl_moe_plane planes[4];
-    const int count = ggml_sycl_moe_planes(type, planes, true);
-    for (int i = 0; i < count; ++i) {
-        GGML_ASSERT(planes[i].n_seg == 1);
-        st[i] = { planes[i].size[0], planes[i].aos[0] };
-    }
-    return count;
-}
-
-static bool ggml_sycl_moe_restorable_type(ggml_type type) {
-    ggml_sycl_moe_plane planes[4];
-    return ggml_sycl_moe_planes(type, planes, true) > 0;
 }
 
 // The planes of every reordered weight layout, dense or MoE. A dense weight is laid out like one expert slice
@@ -2446,14 +2350,13 @@ static size_t ggml_backend_sycl_buffer_type_get_max_alloc_size(ggml_backend_buff
     return std::max(size, ggml_sycl_flash_attn_ext_get_max_alloc_size(tensor));
 }
 
-// a KQ mask is packed into bits on upload (see kq-mask-bits.hpp), a KV cache tensor may be kept in SoA spans and an
-// expert weight reordered (init_tensor), so their bytes in memory are not the ones they were given. Any other
-// quantized tensor is stored as given: init_tensor attaches no layout to it, and to nothing in a compute buffer
+// a KQ mask is packed into bits on upload (see kq-mask-bits.hpp), a KV cache tensor may be kept in SoA spans and a
+// reorder buffer reorders its weights, so their bytes in memory are not the ones they were given
 static bool ggml_backend_sycl_buffer_type_set_tensor_is_copy(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     if (ggml_sycl_kq_mask_eligible(tensor) || ggml_backend_sycl_buft_is_reorder(buft)) {
         return false;
     }
-    return !ggml_is_quantized(tensor->type) || (strncmp(tensor->name, "cache_", 6) != 0 && tensor->ne[2] <= 1);
+    return !ggml_is_quantized(tensor->type) || strncmp(tensor->name, "cache_", 6) != 0;
 }
 
 static const ggml_backend_buffer_type_i ggml_backend_sycl_buffer_type_interface = {
@@ -5846,12 +5749,6 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
     std::exit(1);
 }
 
-enum class mul_mat_algo {
-    DMMV         = 0,
-    MMVQ         = 1,
-    MUL_MAT_SYCL = 2,
-};
-
 inline bool ggml_sycl_supports_mmq(enum ggml_type type) {
     // TODO: accuracy issues in MMQ
     GGML_UNUSED(type);
@@ -5870,22 +5767,6 @@ inline bool ggml_sycl_supports_reorder_mul_mat_sycl(enum ggml_type type) {
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
             return !g_ggml_sycl_prioritize_dmmv;
-        default:
-            return false;
-    }
-}
-
-inline bool ggml_sycl_supports_reorder_dmmv(enum ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_Q1_0:
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
-            return true;
         default:
             return false;
     }
@@ -5955,517 +5836,17 @@ static bool ggml_sycl_supports_dmmv(enum ggml_type type) {
     }
 }
 
-// Helper functions to unify device memory allocation for both async and sync paths
-static inline void * sycl_ext_malloc_device(dpct::queue_ptr stream, size_t size) {
-    bool use_async = g_ggml_sycl_use_async_mem_op;
-#if defined(GGML_SYCL_GRAPH) && SYCL_EXT_ONEAPI_ASYNC_MEMORY_ALLOC
-    if (use_async) {
-        // async_malloc throws on out-of-memory; return nullptr like the sync path so callers can fall back.
-        void * ptr = nullptr;
-        try {
-            ptr = syclex::async_malloc(*stream, sycl::usm::alloc::device, size);
-        } catch (const sycl::exception & e) {
-            GGML_LOG_WARN("%s: async_malloc of %zu bytes failed: %s\n", __func__, size, e.what());
-            ggml_sycl_memtrace_fail(GGML_SYCL_MEM_ASYNC, size);
-            return nullptr;
-        }
-        ggml_sycl_memtrace_add(GGML_SYCL_MEM_ASYNC, ptr, size);
-        return ptr;
-    }
-#else
-    // If async allocation extension is not available, use_async should always be false.
-    GGML_ASSERT(!use_async);
-#endif
-    return ggml_sycl_malloc_device(size, *stream);
+// the activations the reordered mat-vec kernels take
+static bool ggml_sycl_mat_vec_shape_ok(const ggml_tensor * dst) {
+    return dst->op == GGML_OP_MUL_MAT && dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2] == 1 && dst->src[1]->ne[3] == 1;
 }
 
-static inline void sycl_ext_free(dpct::queue_ptr stream, void * ptr) {
-    bool use_async = g_ggml_sycl_use_async_mem_op;
-#if defined(GGML_SYCL_GRAPH) && SYCL_EXT_ONEAPI_ASYNC_MEMORY_ALLOC
-    if (use_async) {
-        ggml_sycl_memtrace_del(ptr);
-        syclex::async_free(*stream, ptr);
-        return;
-    }
-#else
-    // If async allocation extension is not available, use_async should always be false.
-    GGML_ASSERT(!use_async);
-#endif
-    ggml_sycl_free_device(ptr, *stream);
+static bool ggml_sycl_is_reordered(const ggml_tensor * weight) {
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(weight->extra);
+    return extra && extra->optimized_feature.is_reordered();
 }
 
-// RAII wrapper for temporary reorder buffers with optional host memory fallback.
-// When device allocation fails and GGML_SYCL_HOST_MEM_FALLBACK is enabled,
-// falls back to host memory so the reorder kernel can still run (over PCIe).
-// Device access to host memory requires Linux kernel 6.8+ (Ubuntu 26.04+).
-struct sycl_reorder_temp_buffer {
-    void *          ptr  = nullptr;
-    dpct::queue_ptr stream;
-
-    sycl_reorder_temp_buffer(dpct::queue_ptr stream, size_t size) : stream(stream) {
-        ptr = sycl_ext_malloc_device(stream, size);
-#ifdef GGML_SYCL_HOST_MEM_FALLBACK
-        if (!ptr) {
-            ptr = sycl::malloc_host(size, *stream);
-            if (ptr) {
-                host_fallback = true;
-                GGML_LOG_WARN("%s: device alloc of %zu bytes failed, using host memory fallback\n", __func__, size);
-            }
-        }
-#endif
-    }
-
-    ~sycl_reorder_temp_buffer() {
-        if (!ptr) {
-            return;
-        }
-        if (host_fallback) {
-            sycl::free(ptr, *stream);
-        } else {
-            sycl_ext_free(stream, ptr);
-        }
-    }
-
-    explicit operator bool() const { return ptr != nullptr; }
-
-    sycl_reorder_temp_buffer(const sycl_reorder_temp_buffer &)            = delete;
-    sycl_reorder_temp_buffer & operator=(const sycl_reorder_temp_buffer &) = delete;
-
-private:
-    bool host_fallback = false;
-};
-
-// Reorder a 2D tensor of quantized blocks in place into [head of every block][tail of every block] without a
-// full-size temporary copy. The head is the contiguous `head_bytes` at `head_offset` inside each block. Heads only
-// move towards the front, so they are packed in chunks that never overwrite unread blocks. The tail overlaps
-// blocks that are not packed yet, so `write_tail(x, ib, tail, nblocks)` first writes every block's remaining fields
-// (in their final layout, relative to the start of the tail) into a side buffer that is copied to the end afterwards.
-template <typename block_t, typename tail_fn_t>
-static bool reorder_qw_planar(const char * name, uint8_t * data_device, size_t size, size_t head_offset,
-                              size_t head_bytes, tail_fn_t write_tail, dpct::queue_ptr stream) {
-    GGML_ASSERT(size % sizeof(block_t) == 0);
-    GGML_ASSERT(head_offset + head_bytes <= sizeof(block_t));
-
-    const int64_t nblocks    = size / sizeof(block_t);
-    const size_t  tail_bytes = (sizeof(block_t) - head_bytes) * nblocks;
-
-    sycl_reorder_temp_buffer tail_tmp(stream, tail_bytes);
-    if (!tail_tmp) {
-        GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", name, tail_bytes);
-        return false;
-    }
-    uint8_t * tail_buf = static_cast<uint8_t *>(tail_tmp.ptr);
-
-    const size_t  max_chunk_bytes = 32u << 20;
-    const int64_t chunk_blocks    = std::max<int64_t>(1, std::min<int64_t>(nblocks, max_chunk_bytes / sizeof(block_t)));
-    sycl_reorder_temp_buffer tmp(stream, chunk_blocks * sizeof(block_t));
-    if (!tmp) {
-        GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", name,
-                      (size_t) chunk_blocks * sizeof(block_t));
-        return false;
-    }
-    uint8_t * tmp_buf = static_cast<uint8_t *>(tmp.ptr);
-
-    sycl::event event = stream->parallel_for(nblocks, [=](auto i) {
-        const int64_t ib = i;
-        write_tail(((const block_t *) data_device)[ib], ib, tail_buf, nblocks);
-    });
-    if (!g_ggml_sycl_use_async_mem_op) {
-        event.wait_and_throw();
-    }
-
-    for (int64_t b0 = 0; b0 < nblocks; b0 += chunk_blocks) {
-        const int64_t n_chunk = std::min(chunk_blocks, nblocks - b0);
-
-        SYCL_CHECK(CHECK_TRY_ERROR(event = stream->memcpy(tmp_buf, data_device + b0 * sizeof(block_t),
-                                                          n_chunk * sizeof(block_t))));
-        if (!g_ggml_sycl_use_async_mem_op) {
-            event.wait();
-        }
-
-        uint8_t * head_ptr = data_device + b0 * head_bytes;
-        event = stream->parallel_for(n_chunk, [=](auto i) {
-            const int64_t   ib  = i;
-            const uint8_t * src = tmp_buf + ib * sizeof(block_t) + head_offset;
-            for (size_t j = 0; j < head_bytes; ++j) {
-                head_ptr[ib * head_bytes + j] = src[j];
-            }
-        });
-        if (!g_ggml_sycl_use_async_mem_op) {
-            event.wait_and_throw();
-        }
-    }
-
-    SYCL_CHECK(CHECK_TRY_ERROR(event = stream->memcpy(data_device + head_bytes * nblocks, tail_buf, tail_bytes)));
-    if (!g_ggml_sycl_use_async_mem_op) {
-        event.wait();
-    }
-    return true;
-}
-
-static bool reorder_qw_q4_0(uint8_t * data_device, const int ncols, const int nrows, size_t size, size_t offset,
-                            dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
-    GGML_ASSERT((size_t) ncols * nrows / 2 == size / sizeof(block_q4_0) * (QK4_0 / 2));
-    return reorder_qw_planar<block_q4_0>(__func__, data_device, size, offsetof(block_q4_0, qs), QK4_0 / 2,
-        [](const block_q4_0 & x, int64_t ib, uint8_t * tail, int64_t) {
-            ((sycl::half *) tail)[ib] = x.d;
-        }, stream);
-}
-
-static bool reorder_qw_q8_0(uint8_t * data_device, const int ncols, const int nrows, size_t size, size_t offset,
-                            dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
-    GGML_ASSERT((size_t) ncols * nrows == size / sizeof(block_q8_0) * QK8_0);
-    return reorder_qw_planar<block_q8_0>(__func__, data_device, size, offsetof(block_q8_0, qs), QK8_0,
-        [](const block_q8_0 & x, int64_t ib, uint8_t * tail, int64_t) {
-            ((sycl::half *) tail)[ib] = x.d;
-        }, stream);
-}
-
-static bool reorder_qw_q4_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
-    return reorder_qw_planar<block_q4_K>(__func__, data_device, size, offsetof(block_q4_K, qs), QK_K / 2,
-        [](const block_q4_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
-            uint8_t * scales = tail;
-            for (int j = 0; j < K_SCALE_SIZE; ++j) {
-                scales[ib * K_SCALE_SIZE + j] = x.scales[j];
-            }
-            ((sycl::half2 *) (scales + K_SCALE_SIZE * nblocks))[ib] = x.dm;
-        }, stream);
-}
-
-// Each expert is a separate set of planes, even when a chunk contains multiple experts.
-template <typename T>
-static bool reorder_qw_moe(uint8_t * data, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
-    using layout = fg_soa_layout<T>;
-    static_assert(layout::total == sizeof(T) && layout::nstreams > 1);
-    GGML_ASSERT(expert_bytes > 0 && expert_bytes % sizeof(T) == 0);
-    GGML_ASSERT(n_expert > 0 && expert_bytes <= SIZE_MAX / (size_t) n_expert);
-    const size_t nb = expert_bytes / sizeof(T);
-
-    // MXFP4 always chunks to avoid paging on nearly full devices.
-    size_t limit = expert_bytes * (size_t) n_expert;
-    if constexpr (std::is_same_v<T, block_mxfp4>) {
-        limit = 32u << 20;
-    } else if (g_ggml_sycl_mem_save & GGML_SYCL_MEM_SAVE_REORDER_CHUNK) {
-        limit = g_ggml_sycl_reorder_chunk_bytes;
-    }
-    const size_t chunk = std::clamp<size_t>(limit / expert_bytes, 1, n_expert);
-    sycl_reorder_temp_buffer tmp(stream, chunk * expert_bytes);
-    if (!tmp) {
-        GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", __func__, chunk * expert_bytes);
-        return false;
-    }
-    auto * buf = static_cast<uint8_t *>(tmp.ptr);
-    // The in-order queue keeps the next copy behind the kernel that reads this chunk.
-    for (size_t e = 0; e < (size_t) n_expert; e += chunk) {
-        const size_t count = std::min(chunk, (size_t) n_expert - e);
-        uint8_t * dst = data + e * expert_bytes;
-        sycl::event copy;
-        SYCL_CHECK(CHECK_TRY_ERROR(copy = stream->memcpy(buf, dst, count * expert_bytes)));
-        if (!g_ggml_sycl_use_async_mem_op) {
-            copy.wait();
-        }
-        auto event = stream->parallel_for(sycl::range<2>(count, nb), [=](sycl::id<2> id) {
-            const size_t ib = id[1];
-            const uint8_t * src = buf + id[0] * expert_bytes + ib * sizeof(T);
-            uint8_t * base = dst + id[0] * expert_bytes;
-#pragma unroll
-            for (int i = 0; i < layout::nstreams; ++i) {
-                const auto & p = layout::planes[i];
-                uint8_t * out = base + ib * layout::stream[i];
-                // On B60 the byte loop is faster for small blocks and memcpy is faster for large ones.
-                if constexpr (sizeof(T) <= 64) {
-                    for (size_t j = 0; j < p.size[0]; ++j) {
-                        out[j] = src[p.aos[0] + j];
-                    }
-                } else {
-                    memcpy(out, src + p.aos[0], p.size[0]);
-                }
-                if (p.n_seg == 2) {
-                    memcpy(out + p.size[0], src + p.aos[1], p.size[1]);
-                }
-                base += nb * layout::stream[i];
-            }
-        });
-        if (!g_ggml_sycl_use_async_mem_op) {
-            event.wait_and_throw();
-        }
-    }
-    return true;
-}
-
-static bool reorder_qw_q2_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
-    return reorder_qw_planar<block_q2_K>(__func__, data_device, size, offsetof(block_q2_K, qs), QK_K / 4,
-        [](const block_q2_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
-            uint8_t * scales = tail;
-            for (int j = 0; j < QK_K / 16; ++j) {
-                scales[ib * (QK_K / 16) + j] = x.scales[j];
-            }
-            ((sycl::half2 *) (scales + (QK_K / 16) * nblocks))[ib] = x.dm;
-        }, stream);
-}
-
-static bool reorder_qw_q3_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
-    return reorder_qw_planar<block_q3_K>(__func__, data_device, size, offsetof(block_q3_K, qs), QK_K / 4,
-        [](const block_q3_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
-            uint8_t * hmask  = tail;
-            uint8_t * scales = hmask + (QK_K / 8) * nblocks;
-            for (int j = 0; j < QK_K / 8; ++j) {
-                hmask[ib * (QK_K / 8) + j] = x.hmask[j];
-            }
-            for (int j = 0; j < 12; ++j) {
-                scales[ib * 12 + j] = x.scales[j];
-            }
-            ((sycl::half *) (scales + 12 * nblocks))[ib] = x.d;
-        }, stream);
-}
-
-static bool reorder_qw_q5_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
-    return reorder_qw_planar<block_q5_K>(__func__, data_device, size, offsetof(block_q5_K, qs), QK_K / 2,
-        [](const block_q5_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
-            uint8_t * qh     = tail;
-            uint8_t * scales = qh + (QK_K / 8) * nblocks;
-            for (int j = 0; j < QK_K / 8; ++j) {
-                qh[ib * (QK_K / 8) + j] = x.qh[j];
-            }
-            for (int j = 0; j < K_SCALE_SIZE; ++j) {
-                scales[ib * K_SCALE_SIZE + j] = x.scales[j];
-            }
-            ((sycl::half2 *) (scales + K_SCALE_SIZE * nblocks))[ib] = x.dm;
-        }, stream);
-}
-
-// Writes blocks [ib0, ib0 + n) of the whole-tensor [ql][qh][scales][d] layout, reading them from src.
-static sycl::event reorder_qw_q6_k_blocks(uint8_t * data_device, int nblocks, const uint8_t * src, int ib0, int n,
-                                          dpct::queue_ptr stream) {
-    auto *       ql_ptr     = data_device;
-    auto *       qh_ptr     = ql_ptr + (QK_K / 2) * nblocks;
-    auto *       scales_ptr = qh_ptr + (QK_K / 4) * nblocks;
-    sycl::half * dm_ptr     = (sycl::half *) (scales_ptr + (QK_K / 16) * nblocks);
-
-    return stream->parallel_for(n, [=](auto i) {
-        const block_q6_K * x  = (const block_q6_K *) src;
-        const int          ib = ib0 + (int) i;
-        const int          is = i;
-
-        const uint8_t * ql              = x[is].ql;
-        const uint8_t * qh              = x[is].qh;
-        uint8_t *       base_ql_ptr     = ql_ptr + (QK_K / 2) * ib;
-        uint8_t *       base_qh_ptr     = qh_ptr + (QK_K / 4) * ib;
-        uint8_t *       base_scales_ptr = scales_ptr + (QK_K / 16) * ib;
-
-        for (int j = 0; j < QK_K / 2; ++j) {
-            base_ql_ptr[j] = ql[j];
-        }
-        for (int j = 0; j < QK_K / 4; ++j) {
-            base_qh_ptr[j] = qh[j];
-        }
-
-        for (int j = 0; j < QK_K / 16; ++j) {
-            base_scales_ptr[j] = x[is].scales[j];
-        }
-
-        dm_ptr[ib] = x[is].d;
-    });
-}
-
-// Same bytes as reorder_qw_q6_k, without a temp buffer of the whole tensor. Only the blocks whose
-// source lies past the ql region can be overwritten out of order (by qh, scales and d), so those are
-// saved first; the rest go through a small temp in increasing block order, which only writes ql below them.
-static bool reorder_qw_q6_k_chunked(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
-    const size_t bs      = sizeof(block_q6_K);
-    const int    nblocks = size / bs;
-    const int    t0      = (int) ((size_t) nblocks * (QK_K / 2) / bs);
-    const int    chunk   = (int) std::max<size_t>(1, g_ggml_sycl_reorder_chunk_bytes / bs);
-
-    sycl_reorder_temp_buffer tail(stream, (size_t) (nblocks - t0) * bs);
-    sycl_reorder_temp_buffer tmp(stream, (size_t) std::max(1, std::min(chunk, t0)) * bs);
-    if (!tail || !tmp) {
-        GGML_LOG_WARN("%s: failed to allocate reorder temp buffers, skipping reorder\n", __func__);
-        return false;
-    }
-    uint8_t * tail_buf = static_cast<uint8_t *>(tail.ptr);
-    uint8_t * tmp_buf  = static_cast<uint8_t *>(tmp.ptr);
-
-    sycl::event ev;
-    SYCL_CHECK(CHECK_TRY_ERROR(ev = stream->memcpy(tail_buf, data_device + (size_t) t0 * bs, (size_t) (nblocks - t0) * bs)));
-    if (!g_ggml_sycl_use_async_mem_op) {
-        ev.wait();
-    }
-    for (int b0 = 0; b0 < nblocks;) {
-        const int       b1  = b0 < t0 ? std::min(b0 + chunk, t0) : std::min(b0 + chunk, nblocks);
-        const uint8_t * src = tail_buf + (size_t) (b0 - t0) * bs;
-        if (b0 < t0) {
-            SYCL_CHECK(CHECK_TRY_ERROR(ev = stream->memcpy(tmp_buf, data_device + (size_t) b0 * bs, (size_t) (b1 - b0) * bs)));
-            if (!g_ggml_sycl_use_async_mem_op) {
-                ev.wait();
-            }
-            src = tmp_buf;
-        }
-        ev = reorder_qw_q6_k_blocks(data_device, nblocks, src, b0, b1 - b0, stream);
-        if (!g_ggml_sycl_use_async_mem_op) {
-            ev.wait_and_throw();
-        }
-        b0 = b1;
-    }
-    return true;
-}
-
-static bool reorder_qw_q6_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(size % sizeof(block_q6_K) == 0);
-    GGML_ASSERT(offset % sizeof(block_q6_K) == 0);
-
-    const int nblocks = size / sizeof(block_q6_K);
-
-    if ((g_ggml_sycl_mem_save & GGML_SYCL_MEM_SAVE_REORDER_CHUNK) && size > g_ggml_sycl_reorder_chunk_bytes) {
-        return reorder_qw_q6_k_chunked(data_device, size, stream);
-    }
-
-    sycl_reorder_temp_buffer tmp(stream, size);
-    if (!tmp) {
-        GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", __func__, size);
-        return false;
-    }
-    uint8_t * tmp_buf = static_cast<uint8_t *>(tmp.ptr);
-
-    sycl::event copy_event;
-    SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, data_device, size)));
-    if (!g_ggml_sycl_use_async_mem_op) {
-        copy_event.wait();
-    }
-
-    auto reorder_event = reorder_qw_q6_k_blocks(data_device, nblocks, tmp_buf, 0, nblocks, stream);
-    if (!g_ggml_sycl_use_async_mem_op) {
-        reorder_event.wait_and_throw();
-    }
-    return true;
-}
-
-static bool reorder_qw_iq3_s(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
-    return reorder_qw_planar<block_iq3_s>(__func__, data_device, size, offsetof(block_iq3_s, qs), QK_K / 4,
-        [](const block_iq3_s & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
-            uint8_t * qh       = tail;
-            uint8_t * signs    = qh + (QK_K / 32) * nblocks;
-            uint8_t * metadata = signs + (QK_K / 8) * nblocks + ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
-            for (int j = 0; j < QK_K / 32; ++j) {
-                qh[ib * (QK_K / 32) + j] = x.qh[j];
-            }
-            for (int j = 0; j < QK_K / 8; ++j) {
-                signs[ib * (QK_K / 8) + j] = x.signs[j];
-            }
-            *reinterpret_cast<ggml_half *>(metadata) = x.d;
-            for (int j = 0; j < IQ3S_N_SCALE; ++j) {
-                metadata[sizeof(ggml_half) + j] = x.scales[j];
-            }
-        }, stream);
-}
-
-static bool reorder_qw_iq3_xxs(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
-    return reorder_qw_planar<block_iq3_xxs>(__func__, data_device, size, offsetof(block_iq3_xxs, qs), 3 * QK_K / 8,
-        [](const block_iq3_xxs & x, int64_t ib, uint8_t * tail, int64_t) {
-            reinterpret_cast<ggml_half *>(tail)[ib] = x.d;
-        }, stream);
-}
-
-static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
-    uint8_t * data_device = (uint8_t *) src0->data;
-    size_t ncols = src0->ne[0];
-    size_t nrows = src0->ne[1];
-    size_t size = ggml_nbytes(src0);
-
-    // MoE expert weights are addressed per expert via nb[2], so each slice must
-    // remain self-contained after reorder.
-    if (src0->ne[2] > 1) {
-        GGML_ASSERT((size_t) size == (size_t) src0->ne[2] * src0->nb[2]);
-        const size_t  expert_bytes = src0->nb[2];
-        const int64_t n_expert     = src0->ne[2];
-        bool reordered = false;
-        fg_visit_type(src0->type, true, [&](auto tag) {
-            using block = typename decltype(tag)::type;
-            if constexpr (fg_soa_layout<block>::use != fg_soa_use::dense_only) {
-                reordered = reorder_qw_moe<block>(data_device, expert_bytes, n_expert, stream);
-            }
-        });
-        return reordered;
-    }
-
-    switch (src0->type) {
-        case GGML_TYPE_Q4_0:
-            return reorder_qw_q4_0(data_device, ncols, nrows, size, 0, stream);
-        case GGML_TYPE_Q8_0:
-            return reorder_qw_q8_0(data_device, ncols, nrows, size, 0, stream);
-        case GGML_TYPE_Q2_K:
-            return reorder_qw_q2_k(data_device, size, 0, stream);
-        case GGML_TYPE_Q3_K:
-            return reorder_qw_q3_k(data_device, size, 0, stream);
-        case GGML_TYPE_Q4_K:
-            return reorder_qw_q4_k(data_device, size, 0, stream);
-        case GGML_TYPE_Q5_K:
-            return reorder_qw_q5_k(data_device, size, 0, stream);
-        case GGML_TYPE_Q6_K:
-            return reorder_qw_q6_k(data_device, size, 0, stream);
-        case GGML_TYPE_IQ3_XXS:
-            return reorder_qw_iq3_xxs(data_device, size, stream);
-        case GGML_TYPE_IQ3_S:
-            return reorder_qw_iq3_s(data_device, size, stream);
-        default:
-            return false;
-    }
-}
-
-static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_tensor * dst) {
-    return g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
-           ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
-           dst->op == GGML_OP_MUL_MAT &&   //limit to some supported cases of Q4_0, to do for more cases.
-           // ne[1] <= 8 so multi-column decode (spec / MTP verify) also bootstraps the reorder;
-           // all reorderable types have a _switch_ncols kernel.
-           dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
-}
-
-static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
-                            ggml_tensor * dst, mul_mat_algo mm_algorithm) {
-    if (!should_reorder_tensor(*ctx, dst)) {
-        return;
-    }
-
-    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.is_reordered() ||
-        (src0->type == GGML_TYPE_IQ3_XXS && !extra->optimized_feature.reorder_allowed)) {
-        return;  // Skip permutations and already reordered tensors
-    }
-
-    switch (mm_algorithm) {
-        case mul_mat_algo::DMMV:
-            if (!ggml_sycl_supports_reorder_dmmv(src0->type)) {
-                return;
-            }
-            break;
-        case mul_mat_algo::MMVQ:
-            if (!ggml_sycl_supports_reorder_mmvq(src0->type)) {
-                return;
-            }
-            break;
-        case mul_mat_algo::MUL_MAT_SYCL:
-            if (!ggml_sycl_supports_reorder_mul_mat_sycl(src0->type)) {
-                return;
-            }
-            break;
-    }
-
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.set_reordered(src0->type);  // and so it is not reordered twice
-        ggml_sycl_place_on_gpu_device(src0, ctx->stream());
-    }
-}
-
-// Lazily reorder supported MoE expert weights once their fused path is used.
-// The only types opt_for_reorder_id() reorders. Shared with the graph compatibility check so
-// the two cannot drift: MUL_MAT_ID has its own, narrower list than MUL_MAT.
+// the types whose expert weights a reorder buffer reorders: MUL_MAT_ID has its own, narrower list than MUL_MAT
 static inline bool ggml_sycl_mul_mat_id_reorders_type(enum ggml_type type) {
     return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
            type == GGML_TYPE_MXFP4 ||
@@ -6478,50 +5859,6 @@ static inline bool ggml_sycl_mul_mat_id_reorders_type(enum ggml_type type) {
            (type == GGML_TYPE_IQ2_S  && (g_ggml_sycl_reorder_types & GGML_SYCL_REORDER_IQ2_S));
 }
 
-static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tensor * w) {
-    if (!g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder) {
-        return;
-    }
-    if (!ggml_sycl_mul_mat_id_reorders_type(w->type)) {
-        return;
-    }
-    // a view of whole expert slices (the MoE cache banks) takes the layout of the weight it views, which is
-    // reordered as a whole. Only for the layouts its fills and copies can convert on the device
-    const ggml_tensor * src0 = w;
-    if (w->view_src != nullptr) {
-        ggml_sycl_moe_plane planes[4];
-        src0 = ggml_sycl_moe_slice_root(w);
-        if (src0 == nullptr || src0->extra == nullptr || ggml_sycl_moe_planes(src0->type, planes) == 0) {
-            return;
-        }
-        const_cast<ggml_tensor *>(w)->extra = src0->extra;
-    }
-    if (!ggml_sycl_expert_slices_fit_reorder(src0)) {
-        return;
-    }
-    if (ggml_sycl_moe_restorable_type(src0->type) &&
-        (src0->view_src || ggml_backend_buffer_is_sycl_split(src0->buffer))) {
-        return;
-    }
-    // The reordered IQ2_XXS mat-vec and dequantizer load each sub-block's sign/scale word as 4 bytes; a slice
-    // of an odd number of 66-byte blocks would put every other expert at 2 mod 4.
-    if (src0->type == GGML_TYPE_IQ2_XXS && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
-        return;
-    }
-    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.is_reordered()) {
-        return;
-    }
-    if (ggml_sycl_moe_restorable_type(src0->type) && !extra->optimized_feature.reorder_allowed) {
-        return;
-    }
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.set_reordered(src0->type);
-        ggml_sycl_place_on_gpu_device(src0, ctx->stream());
-    }
-}
-
-
 static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     // The F16/BF16 qk=1 kernel iterates with stride 2*DMMV_X, requiring ne[0] to be
     // a multiple of 2*DMMV_X. Quantized types use block-structured kernels that only
@@ -6532,16 +5869,14 @@ static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_
            src0->ne[0] % dmmv_x_required == 0 && src1->ne[1] == 1;
 }
 
-// The reordered ESIMD q8_0 / q6_K kernels over 2..GGML_SYCL_ESIMD_MAX_NCOLS columns, which read the f32
-// activation directly: shape, type and flag checks only. The layout is installed and checked by
-// ggml_sycl_esimd_ncols_ready().
-static bool can_use_esimd_ncols(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+// The reordered ESIMD q8_0 / q6_K kernels over 2..GGML_SYCL_ESIMD_MAX_NCOLS columns, which read the f32 activation directly
+static bool can_use_esimd_ncols(const ggml_tensor * src0, const ggml_tensor * src1,
                                 ggml_tensor * dst) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     if (!(g_ggml_sycl_enable_esimd & GGML_SYCL_ESIMD_NCOLS) || g_ggml_sycl_prioritize_dmmv) {
         return false;
     }
-    if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q6_K) {
+    if ((src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q6_K) || !ggml_sycl_is_reordered(src0)) {
         return false;
     }
     // q8_0 keeps honouring GGML_SYCL_ESIMD_Q8_0
@@ -6563,23 +5898,13 @@ static bool can_use_esimd_ncols(ggml_backend_sycl_context & ctx, const ggml_tens
     if (src0->ne[0] % ggml_blck_size(src0->type) != 0) {
         return false;
     }
-    // MUL_MAT only, one 2D activation: the same cases the reorder is installed for
-    return should_reorder_tensor(ctx, dst);
+    return ggml_sycl_mat_vec_shape_ok(dst);
 #else
-    GGML_UNUSED(ctx);
     GGML_UNUSED(src0);
     GGML_UNUSED(src1);
     GGML_UNUSED(dst);
     return false;
 #endif
-}
-
-// install the reorder layout the kernel reads, as the N=1 DMMV path does; false if it is not there
-static bool ggml_sycl_esimd_ncols_ready(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
-                                        const ggml_tensor * src1, ggml_tensor * dst) {
-    opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
-    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-    return extra && extra->optimized_feature.is_reordered();
 }
 
 // reordered weights of the types in ggml_sycl_xmx_supports_type() take the XMX kernel for wider batches
@@ -6678,8 +6003,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
 
     // One 2D weight against a contiguous activation with batch dims (the MTP eh_proj, [K, 4 streams,
     // n_tokens]): ggml_sycl_op_mul_mat() would loop once per batch index, each with its own
-    // quantize and launch, and never installs the reorder layout for a 3D activation. The product
-    // is the same as one matrix with ne11*ne12*ne13 columns, so run it as that, as CUDA does.
+    // quantize and launch. The product is the same as one matrix with ne11*ne12*ne13 columns, so run it as that, as CUDA does.
     if ((g_ggml_sycl_fuse_types & GGML_SYCL_FUSE_FLAT_BATCH) && !split && dst->op == GGML_OP_MUL_MAT &&
         ggml_is_quantized(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
         src1->ne[2] * src1->ne[3] > 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
@@ -6747,7 +6071,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     bool use_mul_mat_q              = false;
 
     // check data types and tensor shapes for custom matrix multiplication kernels:
-    const auto choose = [&]() {
+    {
         use_dequantize_mul_mat_vec = can_use_dequantize_mul_mat_vec(src0, src1, dst);
         if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
             use_dequantize_mul_mat_vec = false;
@@ -6769,14 +6093,14 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
             use_mul_mat_q              = false;
         }
 
-        // When reorder is enabled, both ESIMD, MMVQ and DMMV kernels may be used. For
+        // For a reordered weight, both ESIMD, MMVQ and DMMV kernels may be used. For
         // best performance use ESIMD when supported, followed by MMVQ, and finally DMMV.
         // But the reordered ESIMD path cannot be used without reordered MMVQ. A later
         // multi-token call (ne[1] in 2..8) will take the MMVQ path and it would read the
         // reordered bytes as if they were still the unreordered layout.
 
-        if (!g_ggml_sycl_prioritize_dmmv && ((should_reorder_tensor(ctx, dst) &&
-                                              ggml_sycl_supports_reorder_mmvq(src0->type)))) {
+        if (!g_ggml_sycl_prioritize_dmmv && ggml_sycl_is_reordered(src0) && ggml_sycl_mat_vec_shape_ok(dst) &&
+            ggml_sycl_supports_reorder_mmvq(src0->type)) {
             bool use = g_ggml_sycl_enable_esimd && ggml_sycl_supports_reorder_esimd(src0->type);
             // Arc770 get benefit with Q4_0 by skipping MMVQ path
             if (!(ggml_sycl_info().devices[ctx.device].hw_info.arch ==
@@ -6785,20 +6109,6 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
                 use = use || !use_mul_mat_vec_q;
             }
             use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && use;
-        }
-    };
-    choose();
-
-    // The first mat-vec of a weight reorders it in the DMMV / MMVQ branch below. Do that here and choose again, so the
-    // first call takes the kernel of the later ones: the XMX kernels only take reordered weights, and a different
-    // kernel on the first call makes the result depend on whether the weight was used before. (The ESIMD ncols branch
-    // reorders before it runs.)
-    const auto * extra0 = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-    if (!split && extra0 && !extra0->optimized_feature.is_reordered() && (use_dequantize_mul_mat_vec || use_mul_mat_vec_q) &&
-        !can_use_esimd_ncols(ctx, src0, src1, dst)) {
-        opt_for_reorder(&ctx, src0, src1, dst, use_dequantize_mul_mat_vec ? mul_mat_algo::DMMV : mul_mat_algo::MMVQ);
-        if (extra0->optimized_feature.is_reordered()) {
-            choose();
         }
     }
 
@@ -6822,15 +6132,12 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
         // KQ + KQV multi-batch
         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
-    } else if (!split && can_use_esimd_ncols(ctx, src0, src1, dst) && ggml_sycl_esimd_ncols_ready(ctx, src0, src1, dst)) {
+    } else if (!split && can_use_esimd_ncols(src0, src1, dst)) {
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
     } else if (use_dequantize_mul_mat_vec) {
-        opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
     } else if (use_mul_mat_vec_q) {
-        opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
-        ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-        if (extra && extra->optimized_feature.is_reordered()) {
+        if (ggml_sycl_is_reordered(src0)) {
             ggml_sycl_op_mul_mat<quantize_and_reorder_q8_1_soa>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
         } else {
             ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
@@ -7032,7 +6339,7 @@ static bool ggml_sycl_mul_mat_glu_xmx(ggml_backend_sycl_context & ctx,
 // same-type K-quant or Q8_0 pairs and a single activation column. It reads the F32 activation
 // directly, so one launch replaces three and no q8_1 quantization is needed.
 static bool ggml_sycl_mul_mat_glu_dmmv_esimd(ggml_backend_sycl_context & ctx, ggml_tensor * glu,
-                                             ggml_tensor * gate, ggml_tensor * up, const ggml_tensor * wu,
+                                             ggml_tensor * up, const ggml_tensor * wu,
                                              const ggml_tensor * wg, const ggml_tensor * act) {
     // the kernel reads the activation while writing the output; glu may reuse the dead activation's memory
     const char * act_begin = (const char *) act->data;
@@ -7040,10 +6347,6 @@ static bool ggml_sycl_mul_mat_glu_dmmv_esimd(ggml_backend_sycl_context & ctx, gg
     if (act_begin < glu_begin + ggml_nbytes(glu) && glu_begin < act_begin + ggml_nbytes(act)) {
         return false;
     }
-
-    // install the reorder (SoA) layout the kernel needs, as the unfused DMMV path would
-    opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::DMMV);
-    opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::DMMV);
 
     const auto * extra_u = static_cast<const ggml_tensor_extra_gpu *>(wu->extra);
     const auto * extra_g = static_cast<const ggml_tensor_extra_gpu *>(wg->extra);
@@ -7090,7 +6393,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     // would via DMMV; if the reorder layout could not be installed, fall through to mmvq
     if (g_ggml_sycl_enable_esimd && wu->type == wg->type && act->ne[1] == 1 &&
         ggml_sycl_supports_reorder_esimd(wu->type) &&
-        ggml_sycl_mul_mat_glu_dmmv_esimd(ctx, glu, gate, up, wu, wg, act)) {
+        ggml_sycl_mul_mat_glu_dmmv_esimd(ctx, glu, up, wu, wg, act)) {
         return true;
     }
 #endif
@@ -7103,8 +6406,6 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     // gate and up of one type the XMX kernel handles, it needs the reorder layout like the unfused mmvq path
     if (wg->type == wu->type && ggml_sycl_xmx_supports_type(wu->type) && gate->src[1] == act &&
         act->ne[1] >= ggml_sycl_xmx_min_cols(wu->type) && act->ne[1] <= g_ggml_sycl_xmx_glu_max_cols) {
-        opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::MMVQ);
-        opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::MMVQ);
         if (can_use_xmx_batch(ctx.device, wu, act) && can_use_xmx_batch(ctx.device, wg, act) &&
             ggml_sycl_mul_mat_glu_xmx(ctx, glu, up, wu, wg, act)) {
             return true;
@@ -7134,11 +6435,6 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     if (wu->type == GGML_TYPE_Q5_K && act->ne[1] > 5) {
         return false;
     }
-
-    // install the reorder (SoA) layout the fused kernel needs, as the unfused mmvq path would;
-    // a no-op once done. after the bail checks so a declined op does not pay for it.
-    opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::MMVQ);
-    opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::MMVQ);
 
     const auto * extra_u = static_cast<const ggml_tensor_extra_gpu *>(wu->extra);
     const auto * extra_g = static_cast<const ggml_tensor_extra_gpu *>(wg->extra);
@@ -7385,9 +6681,6 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const int       n_tokens         = (int) ne12;
     const int       nrows            = (int) src0->ne[1];
 
-    // Lazily reorder supported expert weights into a per-expert SoA layout, then run the reorder
-    // GEMV. Placed after the bail checks so a non-dispatchable op does not pay the reorder cost.
-    opt_for_reorder_id(&ctx, src0);
     const ggml_tensor_extra_gpu * src0_extra =
         static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
     const bool use_reorder = src0_extra && src0_extra->optimized_feature.is_reordered();
@@ -7737,11 +7030,6 @@ static void ggml_sycl_mul_mat_id_host_sched(ggml_backend_sycl_context & ctx,
         return;
     }
 
-    // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
-    if (src0->type == GGML_TYPE_MXFP4) {
-        opt_for_reorder_id(&ctx, src0);
-    }
-
     std::vector<char> ids_host(ggml_nbytes(ids));
     const char * ids_dev = (const char *) ids->data;
 
@@ -7875,14 +7163,6 @@ static void ggml_sycl_mul_mat_id_host_sched(ggml_backend_sycl_context & ctx,
             });
         }
 
-        // The reorder is applied lazily and only the mat-vec path triggers it, so a prefill
-        // that runs before any decode always saw unreordered weights. Trigger it here too,
-        // but only for a type the grouped kernel can consume reordered: for any other type a
-        // reordered tensor makes ggml_sycl_grouped_dequant_gemm() decline the launch.
-        if (ggml_sycl_fused_dequant_gemm_reorder_ok(src0->type)) {
-            opt_for_reorder_id(&ctx, src0);
-        }
-
         // one launch for all experts instead of one GEMM per expert
         // every expert slice is reordered on its own, so one flag decides the whole launch
         const auto * src0_extra_gg     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
@@ -7991,13 +7271,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
     const queue_ptr    stream = ctx.stream();
     const unsigned int max_wg = ggml_sycl_info().max_work_group_sizes[ctx.device];
-
-    // The reorder is lazy and the host path triggers it for itself. Do it here too, or the device
-    // arm decodes the canonical layout while the host arm decodes the SoA one: same values, but a
-    // different A stage, so the two arms stop agreeing to the last bit.
-    if (ggml_sycl_fused_dequant_gemm_reorder_ok(dst->src[0]->type)) {
-        opt_for_reorder_id(&ctx, dst->src[0]);
-    }
 
     if (!verify_dst) {
         if (ggml_sycl_mul_mat_id_device_sched(ctx.pool(), stream, max_wg, dst)) {
@@ -9592,7 +8865,6 @@ static bool ggml_sycl_q8_f32_rows_fused(ggml_backend_sycl_context & ctx, ggml_cg
         ggml_sycl_tensors_overlap(a, b) || ggml_sycl_tensors_overlap(b, act) || ggml_sycl_tensors_overlap(a, act)) {
         return false;
     }
-    opt_for_reorder(&ctx, a->src[0], act, a, mul_mat_algo::DMMV);
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(wa->extra);
     if (!extra || !extra->optimized_feature.is_reordered()) {
         return false;
@@ -9680,7 +8952,6 @@ static int ggml_sycl_mv_siblings_fused(ggml_backend_sycl_context & ctx, ggml_cgr
             if (!can_use_dequantize_mul_mat_vec(w, act, group[k])) {
                 return 0;
             }
-            opt_for_reorder(&ctx, w, act, group[k], mul_mat_algo::DMMV);
             const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
             if (!extra || !extra->optimized_feature.is_reordered()) {
                 return 0;
@@ -9755,7 +9026,6 @@ static ggml_tensor * ggml_sycl_q8_sibling_fused(ggml_backend_sycl_context & ctx,
             return nullptr;
         }
         for (auto * node : pair) {
-            opt_for_reorder(&ctx, node->src[0], act, node, mul_mat_algo::DMMV);
             const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(node->src[0]->extra);
             if (!extra || !extra->optimized_feature.is_reordered()) { return nullptr; }
         }
@@ -9832,15 +9102,13 @@ static int ggml_sycl_mul_mat_multi_mmvq_fused(ggml_backend_sycl_context & ctx, g
         return 0;
     }
 
-    // install the reorder (SoA) layout the fused kernel needs, as the unfused mmvq path would
     for (int k = 0; k < count; ++k) {
-        opt_for_reorder(&ctx, group[k]->src[0], act, group[k], mul_mat_algo::MMVQ);
         const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(group[k]->src[0]->extra);
         if (!extra || !extra->optimized_feature.is_reordered()) {
             return 0;
         }
         // for several columns the ESIMD and XMX kernels of the unfused path are the faster ones
-        if (act->ne[1] > 1 && (can_use_esimd_ncols(ctx, group[k]->src[0], act, group[k]) || can_use_xmx_batch(ctx.device, group[k]->src[0], act))) {
+        if (act->ne[1] > 1 && (can_use_esimd_ncols(group[k]->src[0], act, group[k]) || can_use_xmx_batch(ctx.device, group[k]->src[0], act))) {
             return 0;
         }
     }
@@ -9930,8 +9198,6 @@ static bool ggml_sycl_mul_mat_id_glu_mmvq_fused(ggml_backend_sycl_context & ctx,
     }
 
     // both slices must already carry the SoA layout the reorder GEMV indexes
-    opt_for_reorder_id(&ctx, wg);
-    opt_for_reorder_id(&ctx, wu);
     const auto * eg = static_cast<const ggml_tensor_extra_gpu *>(wg->extra);
     const auto * eu = static_cast<const ggml_tensor_extra_gpu *>(wu->extra);
     if (!eg || !eg->optimized_feature.is_reordered() || !eu || !eu->optimized_feature.is_reordered()) {
@@ -10099,11 +9365,6 @@ static int ggml_sycl_mmid_tiled_moe_fused(ggml_backend_sycl_context & ctx, ggml_
             return 0;
         }
     }
-    for (const ggml_tensor * op : { up, gate, (const ggml_tensor *) down }) {
-        if (op && ggml_sycl_fused_dequant_gemm_reorder_ok(op->src[0]->type)) {
-            opt_for_reorder_id(&ctx, op->src[0]);
-        }
-    }
     if (!ggml_sycl_mmid_tiled_moe(ctx, up, gate, glu, down, tile_batch, reduce ? red.dst : nullptr,
                                   reduce ? red.weights : nullptr)) {
         return 0;
@@ -10227,14 +9488,12 @@ static bool ggml_sycl_moe_down_reduce_run(ggml_backend_sycl_context & ctx, ggml_
     return true;
 }
 
-// the fused hc_pre reads the up weight in the reordered Q8_0 layout: reorder it here when the
-// plain mat-vec would have, and decline when it would not
-static bool ggml_sycl_hc_pre_up_weight_ready(ggml_backend_sycl_context & ctx, const ggml_sycl_dsv4_hc_pre_up_match & match) {
+// the fused hc_pre reads the up weight in the reordered Q8_0 layout
+static bool ggml_sycl_hc_pre_up_weight_ready(const ggml_sycl_dsv4_hc_pre_up_match & match) {
     const ggml_tensor * w = match.up->src[0];
     if (w->view_src || !w->buffer || !ggml_backend_buffer_is_sycl(w->buffer) || ggml_backend_buffer_is_sycl_split(w->buffer)) {
         return false;
     }
-    opt_for_reorder(&ctx, w, match.unary, match.up, mul_mat_algo::DMMV);
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
     return extra && extra->optimized_feature.is_reordered();
 }
@@ -10587,7 +9846,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (node->op == GGML_OP_SCALE) {
             ggml_sycl_dsv4_hc_pre_up_match hc_match;
             if (ggml_sycl_match_dsv4_hc_pre_up(cgraph, i, hc_match) &&
-                ggml_sycl_hc_pre_up_weight_ready(*sycl_ctx, hc_match)) {
+                ggml_sycl_hc_pre_up_weight_ready(hc_match)) {
                 ggml_sycl_op_dsv4_hc_pre_up_fused(*sycl_ctx, hc_match);
                 i = hc_match.last;
                 continue;
@@ -10799,36 +10058,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 }
 
 #ifdef GGML_SYCL_GRAPH
-// SYCL async memory allocation extensions are available but lead to a hang when reordering
-// is needed (see https://github.com/intel/llvm/pull/21170)
-// TODO: Remove this when the intel.Dockerfile ONEAPI_VERSION is updated to include the fix
-static bool graph_needs_reorder(ggml_backend_sycl_context * ctx, const ggml_cgraph * cgraph) {
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * node = cgraph->nodes[i];
-        if (ggml_sycl_is_view_or_noop(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-            continue;
-        }
-        if (!should_reorder_tensor(*ctx, node)) {
-            continue;
-        }
-
-        const ggml_tensor * src0 = node->src[0];
-        // a view of expert slices is reordered through the weight it views (opt_for_reorder_id)
-        if (src0 != nullptr && src0->extra == nullptr && src0->view_src != nullptr && node->op == GGML_OP_MUL_MAT_ID) {
-            src0 = ggml_sycl_moe_slice_root(src0);
-        }
-        const ggml_tensor_extra_gpu * extra = src0 != nullptr
-            ? static_cast<const ggml_tensor_extra_gpu *>(src0->extra)
-            : nullptr;
-        if (extra != nullptr && !extra->optimized_feature.is_reordered()) {
-            GGML_LOG_DEBUG("%s: disabling SYCL graphs due to needing reorder\n", __func__);
-            return true;
-        }
-    }
-
-    return false;
-}
-
 static const void * ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
     return cgraph->nodes[0];
 }
@@ -10947,8 +10176,6 @@ static void log_graph_blocker(const ggml_tensor * node, const char * kind, const
 
 // Reports if ggml_sycl_mul_mat_id() runs this node entirely on device. The fallback path
 // copies ids to the host and waits on the queue, which a graph recording cannot do.
-// Conservative about the reorder decision: it is made lazily by opt_for_reorder_id(), so a
-// type the reorder variant cannot take is rejected even before the weights are reordered.
 static bool mul_mat_id_runs_on_device(ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -10978,11 +10205,8 @@ static bool mul_mat_id_runs_on_device(ggml_backend_sycl_context & ctx, const ggm
     if (!ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type)) {
         return false;
     }
-    // only a type opt_for_reorder_id() actually reorders can end up on the reorder variant,
-    // which covers fewer types than the plain one. ggml_sycl_supports_reorder_mmvq() is the
-    // MUL_MAT list and is wider, so it is the wrong question to ask here.
-    return !ggml_sycl_mul_mat_id_reorders_type(src0->type) ||
-           ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type);
+    // the reorder variant covers fewer types than the plain one
+    return !ggml_sycl_is_reordered(src0) || ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type);
 }
 
 // A sycl_ex::command_graph records for one device, so every tensor the node touches must
@@ -11071,8 +10295,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                 break;
             case GGML_OP_MUL_MAT:
                 // We cannot use graphs with ggml_sycl_mul_mat() when SYCL async memory allocation extensions are not available,
-                // as SYCL malloc / free and host wait calls are not supported when recording to a graph which are all present
-                // in reordering.
+                // as SYCL malloc / free and host wait calls are not supported when recording to a graph.
                 if (!g_ggml_sycl_use_async_mem_op) {
                     GGML_LOG_DEBUG(
                         "%s: disabling SYCL graphs due to unsupported node type when using a compiler without the "
@@ -11106,66 +10329,9 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
 }
 #endif
 
-static void ggml_sycl_moe_check_consumers(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph) {
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * node = cgraph->nodes[i];
-        // a view reads nothing; the nodes that read it are checked against its owner
-        if (ggml_sycl_is_view_or_noop(node)) {
-            continue;
-        }
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            const ggml_tensor * src = node->src[j];
-            if (!src || !ggml_sycl_moe_restorable_type(src->type)) {
-                continue;
-            }
-            const ggml_tensor * owner = src;
-            while (owner->view_src) {
-                owner = owner->view_src;
-            }
-            if (owner->ne[2] <= 1 || !owner->buffer || !ggml_backend_buffer_is_sycl(owner->buffer)) {
-                continue;
-            }
-            auto * extra = static_cast<ggml_tensor_extra_gpu *>(owner->extra);
-            // the matmul reads a view of whole slices in the owner's layout (opt_for_reorder_id)
-            if (!extra || (node->op == GGML_OP_MUL_MAT_ID && j == 0 && ggml_sycl_moe_slice_root(src) == owner)) {
-                continue;
-            }
-            extra->optimized_feature.reorder_allowed = false;
-            if (!extra->optimized_feature.is_reordered()) {
-                continue;
-            }
-            // A view or another reader needs canonical bytes; do this before graph recording.
-            const size_t slice_bytes = owner->nb[2];
-            std::vector<uint8_t> canonical(slice_bytes);
-            for (int64_t e = 0; e < owner->ne[2]; ++e) {
-                const size_t offset = (size_t) e * slice_bytes;
-                ggml_sycl_moe_weight_transfer(owner, canonical.data(), offset, slice_bytes, false);
-                SYCL_CHECK(CHECK_TRY_ERROR(ctx.stream()->memcpy((char *) owner->data + offset, canonical.data(), slice_bytes).wait()));
-            }
-            extra->optimized_feature.layout = {};
-#ifdef GGML_SYCL_GRAPH
-            ctx.sycl_graphs.clear();
-#endif
-        }
-    }
-}
-
 static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
     ggml_sycl_upload_join(sycl_ctx->device);
-    // walking every node's sources costs ~150 us per call on a 2400-node decode graph; a reused graph (same
-    // uid) has the same consumers, and a weight it restored stays canonical, so check each graph once
-    static const bool moe_check_cache = ggml_sycl_get_env("GGML_SYCL_MOE_CHECK_CACHE", 1) != 0;
-    bool moe_checked = false;
-    for (uint64_t uid : sycl_ctx->moe_consumers_checked_uid) {
-        moe_checked = moe_checked || (cgraph->uid != 0 && uid == cgraph->uid);
-    }
-    if (!moe_check_cache || !moe_checked) {
-        ggml_sycl_moe_check_consumers(*sycl_ctx, cgraph);
-        const int n = (int) (sizeof(sycl_ctx->moe_consumers_checked_uid)/sizeof(sycl_ctx->moe_consumers_checked_uid[0]));
-        sycl_ctx->moe_consumers_checked_uid[sycl_ctx->moe_consumers_checked_pos] = cgraph->uid;
-        sycl_ctx->moe_consumers_checked_pos = (sycl_ctx->moe_consumers_checked_pos + 1) % n;
-    }
     static int trace_seq[GGML_SYCL_MAX_DEVICES] = {};
     const bool trace = ggml_sycl_pipe_trace_on();
     const int  seq   = trace ? trace_seq[sycl_ctx->device]++ : 0;
@@ -11214,7 +10380,6 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
             if (cgraph->uid == 0 || cgraph->uid != graph->compatible_uid) {
                 graph->compatible_uid = cgraph->uid;
                 graph->compatible     = check_graph_compatibility(sycl_ctx, cgraph);
-                graph->needs_reorder  = true;
 
                 if (sycl_ctx->graph_compatible != graph->compatible) {
                     if (graph->compatible) {
@@ -11226,12 +10391,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
                 }
             }
 
-            // an eager call applies the reorder, so once needs_reorder is confirmed false for this
-            // uid it stays false: every weight it names is now reordered, and reorder is one-way.
-            if (graph->needs_reorder) {
-                graph->needs_reorder = graph_needs_reorder(sycl_ctx, cgraph);
-            }
-            use_sycl_graph = graph->compatible && !graph->needs_reorder;
+            use_sycl_graph = graph->compatible;
         }
     }
     if (use_sycl_graph) {

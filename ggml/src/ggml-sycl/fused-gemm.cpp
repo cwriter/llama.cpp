@@ -1206,7 +1206,7 @@ template <> struct fg_reorder_a<block_iq4_xs> {
 };
 
 template <> struct fg_reorder_a<block_mxfp4> {
-    // reorder_qw_moe() writes each expert slice as [qs][e]: 16 nibble bytes per block, then
+    // a reordered expert slice is [qs][e]: 16 nibble bytes per block, then
     // one E8M0 byte per block, each contiguous over the nblocks of the slice
     template <typename E>
     static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
@@ -1374,7 +1374,7 @@ template <> struct fg_reorder_a<block_q4_K> : fg_reorder_q45_k<block_q4_K> {};
 template <> struct fg_reorder_a<block_q5_K> : fg_reorder_q45_k<block_q5_K> {};
 
 template <> struct fg_reorder_a<block_q6_K> {
-    // Streams are [ql][qh][scales][d]; see reorder_qw_moe() / reorder_qw_q6_k() and
+    // Streams are [ql][qh][scales][d]; see ggml_sycl_reorder_planes() and
     // block_q_t<GGML_TYPE_Q6_K>::get_block_offset()/get_d_offset(). The scales are stored
     // through a uint8_t pointer but are signed, so they are read back as int8_t.
     template <typename E>

@@ -248,11 +248,6 @@ if (GGML_SYCL_GRAPH)
     target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_GRAPH)
 endif()
 
-if (GGML_SYCL_HOST_MEM_FALLBACK)
-    message(STATUS "find GGML_SYCL_HOST_MEM_FALLBACK")
-    target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_HOST_MEM_FALLBACK)
-endif()
-
 # JIT compiles a whole image on first use. per_kernel isolates large kernel families at the cost of a longer link.
 if (GGML_SYCL_DEVICE_CODE_SPLIT)
     message(STATUS "GGML_SYCL_DEVICE_CODE_SPLIT=${GGML_SYCL_DEVICE_CODE_SPLIT}")

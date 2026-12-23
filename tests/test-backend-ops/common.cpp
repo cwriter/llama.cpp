@@ -1230,7 +1230,78 @@ bool test_case::matches_filter(ggml_tensor * op, const char * op_names_filter) {
     return false;
 }
 
+// put the quantized matmul weights in an extra buffer type of the device, like the model loader does
+// it can hold them in another layout, which other kernels read
+static std::vector<ggml_backend_buffer_ptr> alloc_weights_extra(ggml_backend_t backend, std::initializer_list<ggml_context *> ctxs) {
+    std::vector<ggml_backend_buffer_ptr> res;
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto get_extra_bufts = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+    ggml_backend_buffer_type_t * bufts = get_extra_bufts && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU ? get_extra_bufts(dev) : nullptr;
+    if (bufts == nullptr || *bufts == nullptr) {
+        return res;
+    }
+
+    auto for_each = [&](auto && f) {
+        for (ggml_context * ctx : ctxs) {
+            for (ggml_tensor * t = ctx ? ggml_get_first_tensor(ctx) : nullptr; t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                f(t);
+            }
+        }
+    };
+    for_each([&](ggml_tensor * w) {
+        if (w->op != GGML_OP_NONE || w->view_src != nullptr || w->data != nullptr || !ggml_is_quantized(w->type)) {
+            return;
+        }
+        // all the ops that read the weight, also through a view, must support it there
+        auto supported = [&](ggml_backend_buffer_type_t buft) {
+            ggml_backend_buffer_ptr dummy(ggml_backend_buft_alloc_buffer(buft, 0));
+            w->buffer = dummy.get();
+            bool ok = true;
+            bool mm = false;
+            for_each([&](ggml_tensor * op) {
+                for (const ggml_tensor * src : op->src) {
+                    if (src != nullptr && (src == w || src->view_src == w)) {
+                        ok = ok && ggml_backend_supports_op(backend, op);
+                        mm = mm || op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID;
+                    }
+                }
+            });
+            w->buffer = nullptr;
+            return ok && mm;
+        };
+        for (ggml_backend_buffer_type_t * buft = bufts; *buft != nullptr; buft++) {
+            if (!supported(*buft)) {
+                continue;
+            }
+            ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(*buft, ggml_backend_buft_get_alloc_size(*buft, w)));
+            if (buf != nullptr) {
+                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_tensor_alloc(buf.get(), w, ggml_backend_buffer_get_base(buf.get()));
+                res.push_back(std::move(buf));
+                break;
+            }
+        }
+    });
+    return res;
+}
+
 test_status_t test_case::eval(ggml_backend_t backend1,
+                       ggml_backend_t backend2,
+                       const char *   op_names_filter,
+                       printer *      output_printer) {
+    // first with the weights in an extra buffer type, only the second run prints a success
+    extra_bufts = true;
+    const test_status_t status = eval_once(backend1, backend2, op_names_filter, output_printer);
+    if (status != test_status_t::OK || n_extra_weights == 0) {
+        return status;
+    }
+    sentinels.clear();
+    extra_bufts = false;
+    return eval_once(backend1, backend2, op_names_filter, output_printer);
+}
+
+test_status_t test_case::eval_once(ggml_backend_t backend1,
                        ggml_backend_t backend2,
                        const char *   op_names_filter,
                        printer *      output_printer) {
@@ -1294,6 +1365,12 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     add_sentinel(ctx.get());
     if (ctx_weights) {
         add_sentinel(ctx_weights.get());
+    }
+
+    std::vector<ggml_backend_buffer_ptr> bufs_extra;
+    if (extra_bufts) {
+        bufs_extra      = alloc_weights_extra(backend1, { ctx.get(), ctx_weights.get() });
+        n_extra_weights = bufs_extra.size();
     }
 
     ggml_backend_buffer_ptr buf_weights(nullptr);
@@ -1412,7 +1489,8 @@ test_status_t test_case::eval(ggml_backend_t backend1,
                                                            fused_nodes_to_verify.size());
 
     // compare backend1 with itself: a second copy of the graph must give the same bytes
-    if (deterministic(backend1)) {
+    // the copy has its weights in the default buffer type
+    if (deterministic(backend1) && bufs_extra.empty()) {
         auto callback_same = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
             callback_userdata * ud = (callback_userdata *) user_data;
             if (!ud->tc->same_output(t1, t2)) {
@@ -1432,6 +1510,12 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     // Create test result
     bool        test_passed = ud.ok && cmp_ok && check_backend(backend1);
     std::string error_msg   = test_passed ? "" : (!cmp_ok ? "compare failed" : "test failed");
+    if (!bufs_extra.empty()) {
+        if (test_passed) {
+            return test_status_t::OK; // the run with the default buffer type prints the result
+        }
+        error_msg += std::string(", weights in ") + ggml_backend_buffer_name(bufs_extra[0].get());
+    }
     test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", supported, test_passed,
                        error_msg);
 
@@ -1476,6 +1560,8 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
 
         return true;
     }
+
+    const std::vector<ggml_backend_buffer_ptr> bufs_extra = alloc_weights_extra(backend, { ctx.get(), ctx_weights.get() });
 
     ggml_backend_buffer_ptr buf_weights(nullptr);
     if (ctx_weights) {

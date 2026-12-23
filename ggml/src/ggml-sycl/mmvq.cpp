@@ -1082,8 +1082,8 @@ static void reorder_mul_mat_vec_q8_0_q8_1_sycl_ncols(
     });
 }
 
-// MXFP4 reorder GEMV. Only MoE expert slices are reordered (opt_for_reorder_id); these dense entry
-// points serve per-expert ggml_sycl_mul_mat calls from multi-token MUL_MAT_ID after that reorder.
+// MXFP4 reorder GEMV. Only MoE expert slices are reordered; these dense entry
+// points serve per-expert ggml_sycl_mul_mat calls from multi-token MUL_MAT_ID.
 static void reorder_mul_mat_vec_mxfp4_q8_1_sycl(const void * vx, const void * vy, float * dst, const int ncols,
                                                 const int nrows, dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_MXFP4 == 0);

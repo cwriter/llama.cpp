@@ -2691,7 +2691,7 @@ template <typename P> struct esimd_moe_route_policy {
 };
 
 // Routed-expert mat-vec on per-expert reordered K-quant slices, on the dense ESIMD kernel and its traits: each
-// expert slice has the layout reorder_qw_<type> gives a dense weight of nrows rows, so the dense kernel runs on it
+// expert slice has the layout of a reordered dense weight of nrows rows, so the dense kernel runs on it
 // unchanged. GLU: gate and up of one row per work-group, fused SwiGLU/GEGLU; otherwise a row pair per work-group.
 // The activation is read as f32, so the q8_1 quantize of the sub-group path is skipped.
 template <ggml_type T, bool GLU>

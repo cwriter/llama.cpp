@@ -410,6 +410,10 @@ struct test_case {
 
     std::vector<ggml_tensor *> sentinels;
 
+    // eval: put the weights in an extra buffer type of the device if it takes them
+    bool   extra_bufts     = false;
+    size_t n_extra_weights = 0;
+
     std::string current_op_name;
     bool contains_f16 = false;
 
@@ -434,6 +438,10 @@ struct test_case {
     bool matches_filter(ggml_tensor * op, const char * op_names_filter);
 
     test_status_t eval(ggml_backend_t backend1,
+                       ggml_backend_t backend2,
+                       const char *   op_names_filter,
+                       printer *      output_printer);
+    test_status_t eval_once(ggml_backend_t backend1,
                        ggml_backend_t backend2,
                        const char *   op_names_filter,
                        printer *      output_printer);
