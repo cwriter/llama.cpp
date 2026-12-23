@@ -394,6 +394,36 @@ static bool llama_moe_cache_is_cpu_extra_buft(ggml_backend_buffer_type_t buft) {
     return false;
 }
 
+// an extra buffer type of the device that holds the experts in a layout its MUL_MAT_ID reads faster, else nullptr
+static ggml_backend_buffer_type_t llama_moe_cache_extra_buft(ggml_backend_t backend, const ggml_tensor * t, int64_t n_expert_used) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto get_extra_bufts = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+    for (ggml_backend_buffer_type_t * it = get_extra_bufts ? get_extra_bufts(dev) : nullptr; it && *it; ++it) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ 5*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(*it, 0)); // dummy buffer
+        if (!ctx || !buf) {
+            continue;
+        }
+        // like the experts of a layer in the cache: a view of the bank
+        ggml_tensor * bank   = ggml_new_tensor_3d(ctx.get(), t->type, t->ne[0], t->ne[1], t->ne[2] + 1);
+        ggml_tensor * cached = ggml_view_3d(ctx.get(), bank, bank->ne[0], bank->ne[1], t->ne[2], bank->nb[1], bank->nb[2], 0);
+        bank->buffer   = buf.get();
+        cached->buffer = buf.get();
+        ggml_tensor * cur = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, t->ne[0], n_expert_used, 512);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_expert_used, 512);
+        if (ggml_backend_dev_supports_op(dev, ggml_mul_mat_id(ctx.get(), cached, cur, ids))) {
+            return *it;
+        }
+    }
+    return nullptr;
+}
+
 // weights in CPU memory: host weights are uploaded from their data, the others are read with ggml_backend_tensor_get
 static bool llama_moe_cache_is_cpu_weight(const ggml_tensor * t) {
     if (t->buffer == nullptr || ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
@@ -1032,6 +1062,12 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_ptr buf;
         size_t buf_size = 0;
 
+        // the banks (and their views) that an extra buffer type of the device holds, included in buf_size
+        ggml_backend_buffer_type_t buft_extra = nullptr;
+        ggml_context_ptr ctx_extra;
+        ggml_backend_buffer_ptr buf_extra;
+        size_t buf_extra_size = 0;
+
         borrowed borrow;
         int64_t  n_fill = 0; // times the borrowed banks were filled
     };
@@ -1042,6 +1078,7 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> ref;   // expert tensors of the first layer
         std::vector<int32_t> layers;
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
+        std::vector<bool> banks_extra;    // the bank is in the extra buffer type of the device
         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
         std::vector<llama_moe_cache_scales> scale_banks;
         size_t n_scalar = 0; // per-tensor scales of all layers
@@ -1446,10 +1483,18 @@ struct llama_moe_cache::impl {
             ggml_context * ctx = devices[g.id].ctx.get();
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 const ggml_tensor * t = g.ref[ip];
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
+                device & d = devices[g.id];
+                ggml_backend_buffer_type_t buft_extra = llama_moe_cache_extra_buft(d.backend, t, n_expert_used);
+                if (buft_extra != nullptr && !d.ctx_extra) {
+                    d.buft_extra = buft_extra;
+                    d.ctx_extra  = init_ctx(n_tensors[g.id]);
+                }
+                const bool extra = buft_extra != nullptr && buft_extra == d.buft_extra;
+                ggml_tensor * bank = ggml_new_tensor_3d(extra ? d.ctx_extra.get() : ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
+                g.banks_extra.push_back(extra);
                 llama_moe_cache_scales scale_banks = {};
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (g.scale_rows[ip][k] > 0) {
@@ -1467,7 +1512,7 @@ struct llama_moe_cache::impl {
                 l.scales.resize(l.experts.size());
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                    ggml_tensor * cached = ggml_view_3d(g.banks_extra[ip] ? devices[g.id].ctx_extra.get() : ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     llama_moe_cache_scales bound = scales[ip];
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -1511,13 +1556,26 @@ struct llama_moe_cache::impl {
 
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
         for (device & d : devices) {
-            if (!d.ctx) {
-                continue;
-            }
-            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
             if (!no_alloc) {
-                ggml_backend_buffer_clear(d.buf.get(), 0);
-                d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
+                d.buf_size = 0;
+            }
+            // all the banks can be in the extra buffer type
+            if (d.ctx && ggml_get_first_tensor(d.ctx.get()) != nullptr) {
+                d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+                if (!no_alloc) {
+                    ggml_backend_buffer_clear(d.buf.get(), 0);
+                    d.buf_size += ggml_backend_buffer_get_size(d.buf.get());
+                }
+            }
+            if (d.ctx_extra) {
+                d.buf_extra = llama_memory_bufs::alloc_buf(d.ctx_extra.get(), d.buft_extra, no_alloc, "MoE cache");
+                if (no_alloc) {
+                    d.buf_extra_size = ggml_backend_alloc_ctx_tensors_from_buft_size(d.ctx_extra.get(), d.buft_extra);
+                } else {
+                    ggml_backend_buffer_clear(d.buf_extra.get(), 0);
+                    d.buf_extra_size = ggml_backend_buffer_get_size(d.buf_extra.get());
+                    d.buf_size += d.buf_extra_size;
+                }
             }
         }
         buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
@@ -1648,6 +1706,9 @@ struct llama_moe_cache::impl {
         for (device & d : devices) {
             if (d.buf) {
                 ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            }
+            if (d.buf_extra) {
+                ggml_backend_buffer_set_usage(d.buf_extra.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             }
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -3325,8 +3386,11 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
     for (const auto & d : pimpl->devices) {
-        if (d.buf) {
-            res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
+        if (d.buf_size > d.buf_extra_size) {
+            res[d.buft] += d.buf_size - d.buf_extra_size;
+        }
+        if (d.buf_extra) {
+            res[d.buft_extra] += d.buf_extra_size;
         }
     }
     if (pimpl->buf_host) {

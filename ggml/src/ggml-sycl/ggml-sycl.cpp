@@ -1076,6 +1076,8 @@ static bool ggml_backend_sycl_buft_is_reorder(ggml_backend_buffer_type_t buft) {
 inline bool ggml_sycl_supports_reorder_mul_mat_sycl(enum ggml_type type);
 inline bool ggml_sycl_supports_reorder_mmvq(enum ggml_type type);
 static bool ggml_sycl_has_reorder_planes(ggml_type type);
+static const ggml_tensor * ggml_sycl_moe_slice_root(const ggml_tensor * t);
+static bool ggml_sycl_moe_cache_reorders_type(ggml_type type);
 static inline bool ggml_sycl_mul_mat_id_reorders_type(enum ggml_type type);
 
 // the shape and alignment the kernels need to read reordered expert slices
@@ -1167,6 +1169,9 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
 
     if (tensor->view_src != NULL) {
         assert(tensor->view_src->buffer->buft == buffer->buft);
+        if (ggml_backend_sycl_buft_is_reorder(buffer->buft) && ggml_sycl_moe_slice_root(tensor)) {
+            tensor->extra = tensor->view_src->extra; // whole expert slices have the layout of the weight
+        }
         return GGML_STATUS_SUCCESS;
     }
 
@@ -1416,8 +1421,6 @@ static void ggml_sycl_reorder_fill(char * dst, const char * canonical, ggml_type
     GGML_ASSERT(start == nblocks * stride);
 }
 
-// The weight a view of whole expert slices reads, the view itself if it is not a view, nullptr for any other
-// view. The MoE cache gives the matmuls such views of its banks, so the view shares the layout of the bank
 // the same for a whole weight, where each expert slice has its own planes
 static void ggml_sycl_reorder_fill(char * dst, const char * canonical, const ggml_tensor * weight, size_t begin, size_t size) {
     const size_t slice   = weight->ne[2] > 1 ? weight->nb[2] : ggml_nbytes(weight);
@@ -1431,6 +1434,8 @@ static void ggml_sycl_reorder_fill(char * dst, const char * canonical, const ggm
     }
 }
 
+// The weight a view of whole expert slices reads, the view itself if it is not a view, nullptr for any other
+// view. The MoE cache gives the matmuls such views of its banks, so the view shares the layout of the bank
 static const ggml_tensor * ggml_sycl_moe_slice_root(const ggml_tensor * t) {
     const ggml_tensor * r = t->view_src;
     if (r == nullptr) {
@@ -1442,6 +1447,24 @@ static const ggml_tensor * ggml_sycl_moe_slice_root(const ggml_tensor * t) {
         return nullptr;
     }
     return r;
+}
+
+// The types whose experts the MoE cache holds in the reordered layout. For the others, converting each uploaded expert
+// costs more than their reordered kernels gain.
+static bool ggml_sycl_moe_cache_reorders_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_S:
+            return true;
+        default:
+            return false;
+    }
 }
 
 static const ggml_tensor * ggml_sycl_moe_reordered_owner(const ggml_tensor * tensor) {
@@ -8641,9 +8664,8 @@ static const ggml_tensor * ggml_sycl_moe_reordered_slices(const ggml_tensor * te
     while (root->view_src) {
         root = root->view_src;
     }
-    ggml_sycl_moe_plane planes[4];
     if (root->ne[2] <= 1 || !root->buffer || !ggml_backend_buffer_is_sycl(root->buffer) ||
-        ggml_backend_buffer_is_sycl_split(root->buffer) || ggml_sycl_moe_planes(root->type, planes) == 0) {
+        ggml_backend_buffer_is_sycl_split(root->buffer) || !ggml_sycl_moe_cache_reorders_type(root->type)) {
         return nullptr;
     }
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(root->extra);
@@ -8657,9 +8679,9 @@ static const ggml_tensor * ggml_sycl_moe_reordered_slices(const ggml_tensor * te
     return root;
 }
 
-// Converts n expert slices between the canonical blocks and the planes of ggml_sycl_moe_planes(), from src to dst
+// Converts n expert slices between the canonical blocks and the planes of ggml_sycl_reorder_planes(), from src to dst
 // on the queue: into the planes for the slices the MoE cache fills, back for the ones it copies out. Every byte
-// range of the plane table is even, so each work item moves one 16-bit word and the writes are coalesced
+// range of these types is even, so each work item moves one 16-bit word and the writes are coalesced
 static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, uint8_t * dst, size_t slice_bytes,
                                          int64_t n, bool to_planes, const queue_ptr & stream) {
     struct segments {
@@ -8672,7 +8694,7 @@ static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, ui
         int      n;
     } sg = {};
     ggml_sycl_moe_plane p[4];
-    const int    n_planes    = ggml_sycl_moe_planes(type, p);
+    const int    n_planes    = ggml_sycl_reorder_planes(type, p);
     const size_t block_bytes = ggml_type_size(type);
     GGML_ASSERT(n_planes > 0 && slice_bytes % block_bytes == 0 && block_bytes % 2 == 0 && slice_bytes <= UINT32_MAX);
     const size_t nblocks = slice_bytes / block_bytes;
@@ -12591,7 +12613,11 @@ static bool ggml_backend_sycl_op_misreads_reordered(const ggml_tensor * op) {
             continue;
         }
         const int device = static_cast<const ggml_backend_sycl_buffer_type_context *>(buffer->buft->context)->device;
-        if (op->op != (src->ne[2] > 1 ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) || i != 0 || !ggml_sycl_reorders_on_load(device, src)) {
+        // MUL_MAT_ID also reads a view of whole expert slices (the MoE cache)
+        const bool experts = src->ne[2] > 1;
+        const ggml_tensor * weight = experts ? ggml_sycl_moe_slice_root(src) : src;
+        if (op->op != (experts ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) || i != 0 || !weight || !ggml_sycl_reorders_on_load(device, weight) ||
+            (weight != src && !ggml_sycl_moe_cache_reorders_type(weight->type))) {
             return true;
         }
     }
