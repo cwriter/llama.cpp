@@ -10955,7 +10955,8 @@ static bool node_is_device_local(ggml_backend_buffer_type_t device_buft, const g
             return false;
         }
         // host and other backends' buffers are read through their own copies, not recorded
-        if (ggml_backend_buffer_is_sycl(src->buffer) && src->buffer->buft != device_buft) {
+        const bool reorder_buft = ggml_backend_sycl_buft_is_reorder(src->buffer->buft) && src->buffer->buft->device == device_buft->device;
+        if (ggml_backend_buffer_is_sycl(src->buffer) && src->buffer->buft != device_buft && !reorder_buft) {
             return false;
         }
     }
