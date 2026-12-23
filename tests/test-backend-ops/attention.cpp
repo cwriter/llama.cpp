@@ -582,6 +582,32 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// K/V rows with different means, so the block minimum of the asymmetric quants changes the result
+struct test_flash_attn_ext_shifted_kv : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",shifted_kv=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        for (const char * name : {"cache_k", "cache_v"}) {
+            ggml_tensor * t = ggml_get_tensor(ctx, name);
+            GGML_ASSERT(t && ggml_is_contiguous(t));
+            const int64_t nrows = ggml_nrows(t);
+            std::vector<float> data(ggml_nelements(t));
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                const int64_t row = i / t->ne[0];
+                data[i] = 1.5f*sinf(0.7f*row + 0.3f*(i % t->ne[0]/32)) + 0.4f*cosf(1.3f*i);
+            }
+            std::vector<uint8_t> buf(ggml_nbytes(t));
+            ggml_quantize_chunk(t->type, data.data(), buf.data(), 0, nrows, t->ne[0], nullptr);
+            ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+        }
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -1675,7 +1701,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (int kv : { 1024, 2048, }) {
         for (int hs : { 64, 128, 256, }) {
             for (int nb : { 32, 64, }) {
-                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, }) {
                     test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
                 }
             }
@@ -1684,7 +1710,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     for (int kv : { 1040, 5120, }) {
         for (int nb : { 64, 70, 256, }) {
-            for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+            for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, }) {
                 test_cases.emplace_back(new test_flash_attn_ext_binary_mask(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
             }
         }
@@ -1885,7 +1911,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
     // Muse-Glimmer prefill with an interleaved cache and a partial final tile
-    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 513, 33, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 2048, 513, 33, 3, type_KV, true));
     }
@@ -1897,7 +1923,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows( 96, 2, 8, 2048, 1000, 40, 1, GGML_TYPE_Q8_0, false));
 
     // Prefill with key splits, sinks, multiple sequences and partial tiles
-    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0}) {
         for (int hs : {64, 96, 128, 256}) {
             test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {4, 1}, 1024, 64, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
         }
@@ -1905,6 +1931,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 113, 300, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {3, 1}, 4100, 77, false, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 2048, 1000, 200, 3, type_KV, true));
+    }
+
+    // decode and small batches with K/V blocks of different means
+    for (ggml_type type_KV : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0}) {
+        for (int hs : {64, 96, 128, 256, 512}) {
+            for (int nb : {1, 3, 31, 64}) {
+                test_cases.emplace_back(new test_flash_attn_ext_shifted_kv(hs, hs, 2, {8, 1}, 1025, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_shifted_kv(128, 128, 2, {16, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext_shifted_kv(128, 128, 2, {16, 2}, 5000, 2, true, true, 0, 0, GGML_PREC_F32, type_KV, type_KV));
     }
 
     // flash attention over a list of K/V rows per slice (unified KV cache)
@@ -1945,7 +1982,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4, GGML_TYPE_F16, false, false, true));
     // prefill over long lists, with a dense and a packed mask
     for (bool binary_mask : {false, true}) {
-        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_1}) {
+        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_1}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 8192, 2304, 200, 3, type_KV, true, false, false, binary_mask));
         }
         for (int64_t hs : {64, 256}) {
@@ -1954,7 +1991,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 4, 3000, 1040, 512, 1, GGML_TYPE_Q8_0, false, true, false, binary_mask));
     }
     // decode: one token per slice, non-f16 K/V take the vec kernel
-    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1}) {
         for (int64_t n_slices : {1, 3, 8}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 1, n_slices, type_KV));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
@@ -2647,7 +2684,12 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     // prefill over per-sequence row lists of a large unified cache
-    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1 }) {
+        // decode at the Muse-Glimmer shape, one stream and 4 streams of a unified cache
+        for (int64_t kv : { 16384, 131072 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 4*kv, kv, 1, 4, type_KV));
+        }
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 4096, 512, 1, type_KV));
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 4096, 512, 1, type_KV, false, false, false, true));
         test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 65536, 4096, 128, 4, type_KV));
