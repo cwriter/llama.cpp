@@ -627,7 +627,11 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // KV cache data type for the K of the SWA layers, COUNT = same as cache_type_k
+    ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for the V of the SWA layers, COUNT = same as cache_type_v
+
     int32_t seam_mode = 0; // --minimize-multidevice-seam: 0 off, 1 seams then fusions, 2 respect fusions
+
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
