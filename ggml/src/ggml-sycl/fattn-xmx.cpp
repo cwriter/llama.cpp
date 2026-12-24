@@ -88,8 +88,10 @@ struct fa_xmx_params {
 
 template <int D> void fa_xmx_pack_q(sycl::queue & q, const fa_xmx_params p) {
     constexpr int R = FA_XMX_R;
-    q.parallel_for(sycl::range<2>((size_t) p.nkvh * p.nwg, R), [=](sycl::item<2> it) SYCL_ESIMD_KERNEL {
-        const int      g = it[0], r = it[1];
+    // ESIMD kernels go out as nd_range: a plain range may be rounded up by the runtime, and the extra
+    // work-items, which an ESIMD kernel cannot see, would read and write past the buffers
+    q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh * p.nwg, R }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int      g = it.get_global_id(0), r = it.get_global_id(1);
         const int      w = g % p.nwg;
         const int      h = g / p.nwg * p.G + w / p.nwq;
         const int      t = w % p.nwq * R + r;
@@ -111,8 +113,8 @@ template <int D> void fa_xmx_pack_q(sycl::queue & q, const fa_xmx_params p) {
 template <typename block_t, int SPAN, int D, bool IS_V> void fa_xmx_unpack_kv(sycl::queue & q, const fa_xmx_params p, const int bs, const int c0, const int c1) {
     using F = gg_esimd_a<block_t, FA_XMX_KT>;
     static_assert(F::slm_bytes == 0 && D % F::qk == 0, "whole blocks a head, no lookup table");
-    q.parallel_for(sycl::range<2>(p.nkvh, (c1 - c0 + 15) / 16), [=](sycl::item<2> it) SYCL_ESIMD_KERNEL {
-        const int       h    = it[0], g = it[1];
+    q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh, (size_t) (c1 - c0 + 15) / 16 }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int       h    = it.get_global_id(0), g = it.get_global_id(1);
         const uintptr_t base = (uintptr_t) (IS_V ? p.V + h * p.nbv2 : p.K + h * p.nbk2);
         half *          out  = (IS_V ? p.v : p.k) + ((size_t) h * p.kg_stride + g) * 16 * D;
         const size_t    nb1  = IS_V ? p.nbv1 : p.nbk1;
@@ -321,8 +323,8 @@ template <int D, bool MASK> void fa_xmx_attend(sycl::queue & q, const fa_xmx_par
 
 template <int D> void fa_xmx_finish(sycl::queue & q, const fa_xmx_params p) {
     constexpr int R = FA_XMX_R;
-    q.parallel_for(sycl::range<2>((size_t) p.nkvh * p.nwg * R, D / 16), [=](sycl::item<2> it) SYCL_ESIMD_KERNEL {
-        const int g = it[0] / R, r = it[0] % R, d = it[1];
+    q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh * p.nwg * R, D / 16 }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int g = it.get_global_id(0) / R, r = it.get_global_id(0) % R, d = it.get_global_id(1);
         const int w = g % p.nwg;
         const int h = g / p.nwg * p.G + w / p.nwq;
         const int t = w % p.nwq * R + r;

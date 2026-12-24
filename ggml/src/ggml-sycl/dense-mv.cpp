@@ -296,22 +296,24 @@ template <typename F> struct dequant_kernel {
     sycl::half *    out;
     size_t          nb, ib0;
 
-    void operator()(sycl::id<1> id) const SYCL_ESIMD_KERNEL {
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t i = it.get_global_id(0);
         step v;
-        F::load(w, nb, ib0 + id[0] * (256 / F::QK), v);
+        F::load(w, nb, ib0 + i * (256 / F::QK), v);
         simd<sycl::half, 256> t = esimd::convert<sycl::half>(v);
         simd<sycl::half, 256> h;
 #pragma unroll
         for (int g = 0; g < 16; ++g) {
             h.template select<16, 1>(group_offset<F::SPLIT>(g)) = t.template select<16, 1>(16 * g);
         }
-        esimd::block_store<sycl::half, 256>(out + id[0] * 256, h, esimd::element_aligned_tag{});
+        esimd::block_store<sycl::half, 256>(out + i * 256, h, esimd::element_aligned_tag{});
     }
 };
 
 template <typename F>
 static void dequant_rows(const void * w, int64_t k, int64_t m, int64_t r0, int64_t nr, sycl::half * out, dpct::queue_ptr stream) {
-    stream->parallel_for(sycl::range<1>(nr * k / 256), dequant_kernel<F>{ (const uint8_t *) w, out, (size_t) (m * k / F::QK), (size_t) (r0 * k / F::QK) });
+    // nd_range, not range: the runtime may round a plain range up, and an ESIMD kernel cannot drop the extra items
+    stream->parallel_for(sycl::nd_range<1>(nr * k / 256, 1), dequant_kernel<F>{ (const uint8_t *) w, out, (size_t) (m * k / F::QK), (size_t) (r0 * k / F::QK) });
 }
 
 } // namespace ggml_sycl_dense_mv
