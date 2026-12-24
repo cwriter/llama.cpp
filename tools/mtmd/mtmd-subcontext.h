@@ -38,6 +38,7 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device);
 struct mtmd_backends {
     ggml_backend_t backend     = nullptr; // backend_cpu if no accelerator
     ggml_backend_t backend_cpu = nullptr;
+    ggml_backend_t backend_split = nullptr; // MTMD_SPLIT, see mtmd_split_get()
 
     // for ggml_backend_sched_new(), backend_cpu last
     std::vector<ggml_backend_t>             ptrs;

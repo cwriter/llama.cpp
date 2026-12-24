@@ -95,6 +95,16 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
         LOG_INF("%s: using %s backend\n", __func__, ggml_backend_name(backend));
         ptrs.push_back(backend);
         bufts.push_back(ggml_backend_get_default_buffer_type(backend));
+        const mtmd_split split = mtmd_split_get();
+        if (split.n_layers > 0 && split.dev != device) {
+            backend_split = ggml_backend_dev_init(split.dev, nullptr);
+            if (!backend_split) {
+                throw std::runtime_error(mtmd_format("%s: failed to initialize \"%s\" backend\n", __func__, ggml_backend_dev_name(split.dev)));
+            }
+            LOG_INF("%s: first %d blocks on %s backend\n", __func__, split.n_layers, ggml_backend_name(backend_split));
+            ptrs.push_back(backend_split);
+            bufts.push_back(ggml_backend_get_default_buffer_type(backend_split));
+        }
     } else {
         backend = backend_cpu;
         LOG_INF("%s: using CPU backend\n", __func__);
@@ -160,6 +170,9 @@ mtmd_backends::~mtmd_backends() {
     // before the backends it uses
     output_buf.reset();
     sched.reset();
+    if (backend_split) {
+        ggml_backend_free(backend_split);
+    }
     ggml_backend_free(backend);
     if (backend != backend_cpu) {
         ggml_backend_free(backend_cpu);

@@ -4739,7 +4739,39 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            const mtmd_split split = mtmd_split_get();
+            if (split.n_layers > 0 && !ggml_backend_buft_is_host(buft) && split.dev != ggml_backend_buft_get_device(buft)) {
+                // two buffers, each tensor placed by hand
+                ggml_backend_buffer_type_t bt[2] = { buft, ggml_backend_dev_buffer_type(split.dev) };
+                auto on_split = [&](const ggml_tensor * t) {
+                    const int il = mtmd_split_layer(t->name);
+                    return il >= 0 && il < split.n_layers;
+                };
+                size_t size[2] = { 0, 0 };
+                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+                    const int k = on_split(t);
+                    size[k] += GGML_PAD(ggml_backend_buft_get_alloc_size(bt[k], t), ggml_backend_buft_get_alignment(bt[k]));
+                }
+                model.buf.reset(ggml_backend_buft_alloc_buffer(bt[0], size[0]));
+                model.buf_split.reset(ggml_backend_buft_alloc_buffer(bt[1], size[1]));
+                if (!model.buf || !model.buf_split) {
+                    throw std::runtime_error(mtmd_format("%s: failed to allocate the split weight buffers\n", __func__));
+                }
+                ggml_tallocr ta[2] = { ggml_tallocr_new(model.buf.get()), ggml_tallocr_new(model.buf_split.get()) };
+                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+                    const int k = on_split(t);
+                    GGML_ASSERT(ggml_tallocr_alloc(&ta[k], t) == GGML_STATUS_SUCCESS);
+                    if (k) {
+                        model.mem_weights[ggml_backend_buft_get_device(buft)] -= ggml_nbytes(t);
+                        model.mem_weights[split.dev] += ggml_nbytes(t);
+                    }
+                }
+                ggml_backend_buffer_set_usage(model.buf_split.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                LOG_INF("%s: blocks 0..%d on %s (%.2f MiB), the rest on %s (%.2f MiB)\n", __func__, split.n_layers - 1,
+                        ggml_backend_dev_name(split.dev), size[1] / 1048576.0, ggml_backend_buft_name(buft), size[0] / 1048576.0);
+            } else {
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!no_alloc) {

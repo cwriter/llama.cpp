@@ -11,6 +11,36 @@
 #include <unordered_set>
 #include <cstdint>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+// MTMD_SPLIT=<device>:<n> puts the weights of the first n encoder blocks (v.blk.0 .. v.blk.n-1) on a second
+// device, to spread the projector over two cards when one has too little memory. The scheduler runs each
+// block where its weights are and copies the activations across once.
+struct mtmd_split {
+    ggml_backend_dev_t dev      = nullptr;
+    int                n_layers = 0;
+};
+
+static inline mtmd_split mtmd_split_get() {
+    mtmd_split   r;
+    const char * env = getenv("MTMD_SPLIT");
+    const char * sep = env ? strrchr(env, ':') : nullptr;
+    if (!sep) {
+        return r;
+    }
+    r.dev      = ggml_backend_dev_by_name(std::string(env, sep - env).c_str());
+    r.n_layers = r.dev ? atoi(sep + 1) : 0;
+    return r;
+}
+
+// the encoder block of a weight, -1 for the others
+static inline int mtmd_split_layer(const char * name) {
+    int il = -1;
+    return sscanf(name, "v.blk.%d.", &il) == 1 ? il : -1;
+}
 
 enum mtmd_modality {
     MTMD_MODALITY_VISION,
@@ -1285,6 +1315,7 @@ struct mtmd_model {
     // weights
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
+    ggml_backend_buffer_ptr buf_split; // the first layers on a second device, see mtmd_split_get()
     std::map<ggml_backend_dev_t, size_t> mem_weights;
 
     // embeddings
