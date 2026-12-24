@@ -2045,6 +2045,18 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
             GGML_ASSERT(size <= ggml_compacted_nbytes(src) && size <= ggml_compacted_nbytes(dst));
         }
 
+        // Both sides on one device (e.g. mtmd keeping its output past the compute buffer): a plain
+        // device memcpy. dev2dev_memcpy is for two devices; its Level Zero route
+        // (GGML_SYCL_DEV2DEV_MEMCPY=1) never returned for a same-device copy. The device's queues
+        // are drained first because the producer may sit on any of them, and the copy is waited
+        // out because this entry point is synchronous.
+        if (src_ctx->device == dst_ctx->device) {
+            ggml_sycl_set_device(dst_ctx->device);
+            SYCL_CHECK(CHECK_TRY_ERROR(dpct::dev_mgr::instance().get_device(dst_ctx->device).queues_wait_and_throw()));
+            SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->memcpy(dst->data, src->data, size).wait()));
+            return true;
+        }
+
         // This entry point is synchronous by contract, so the copy is still waited out below.
         // Reaching it does not need both devices drained on the host: a barrier on the source
         // queue is what the read actually depends on, and the destination queue is in-order, so
