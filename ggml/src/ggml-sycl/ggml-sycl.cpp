@@ -148,7 +148,7 @@ int g_ggml_sycl_enable_esimd = GGML_SYCL_ESIMD_DEFAULT;
 // q8_0 first, so this only runs otherwise. Bit-identical results, ~5% decode on its own.
 int g_ggml_sycl_mmid_esimd = 1;
 int g_ggml_sycl_dense_esimd_max_cols = -1;  // -1: per weight type (ggml_sycl_dense_esimd_max_cols)
-int64_t g_ggml_sycl_dense_esimd_min_weights = 16 * 1024 * 1024;
+int64_t g_ggml_sycl_dense_esimd_min_weights = 15 * 1024 * 1024;
 int g_ggml_sycl_dense_esimd_gm = 8;
 int g_ggml_sycl_dense_esimd_kranges = -1;
 int g_ggml_sycl_mmvq_wide = 1;
@@ -567,7 +567,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
         g_ggml_sycl_dense_esimd_max_cols =
             getenv("GGML_SYCL_DENSE_ESIMD_MAX_COLS") ? ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MAX_COLS", 0) : -1;
-        g_ggml_sycl_dense_esimd_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS", 16 * 1024 * 1024);
+        g_ggml_sycl_dense_esimd_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS", 15 * 1024 * 1024);
         g_ggml_sycl_dense_esimd_gm = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_GM", 8);
         g_ggml_sycl_dense_esimd_kranges = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_KRANGES", -1);
         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
