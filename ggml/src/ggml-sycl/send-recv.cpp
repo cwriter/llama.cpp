@@ -4,46 +4,122 @@
 // The dequantizers of dequantize.hpp return dfloat, which is half in a GGML_SYCL_F16 build. These follow
 // dequantize_row_* of ggml-quants.c operation for operation in f32, so a row expanded here matches the CPU.
 
-static void recv_iq4_nl(const void * vx, float * y, int64_t nb, queue_ptr stream) {
-    // one work-item per byte: values j and j + 16 of a block
-    const int64_t n = nb * (QK4_NL / 2);
-    stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
-        const int64_t        g  = id[0];
-        const int64_t        ib = g / (QK4_NL / 2);
-        const int            j  = g % (QK4_NL / 2);
-        const block_iq4_nl * x  = (const block_iq4_nl *) vx + ib;
-        const float          d  = (float) x->d;
-        const uint8_t        q  = x->qs[j];
-        float *              yb = y + ib * QK4_NL;
-        yb[j]              = d * kvalues_iq4nl[q & 0xf];
-        yb[j + QK4_NL / 2] = d * kvalues_iq4nl[q >> 4];
-    });
-}
+// decode RECV_VALS values of a row: RECV_VALS / 2 from the returned column on, RECV_VALS / 2 from RECV_GAP columns further on.
+// ib0 is the first block (or value) of the row, u the unit in the row
+static constexpr int RECV_VALS = 16;
 
-static void recv_iq4_xs(const void * vx, float * y, int64_t nb, queue_ptr stream) {
-    // one work-item per byte: sub-block s of 32 values, values j and j + 16 of it
-    const int64_t n = nb * (QK_K / 2);
-    stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
-        const int64_t        g  = id[0];
-        const int64_t        i  = g / (QK_K / 2);
-        const int            r  = g % (QK_K / 2);
-        const int            s  = r / 16;
-        const int            j  = r % 16;
-        const block_iq4_xs * x  = (const block_iq4_xs *) vx + i;
+template <ggml_type type> static constexpr int RECV_GAP = type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ? 16 : RECV_VALS / 2;
+
+template <ggml_type type>
+static inline int64_t recv_decode(const void * vx, int64_t ib0, uint32_t u, float (&v)[RECV_VALS]) {
+    constexpr int H = RECV_VALS / 2;
+    if constexpr (type == GGML_TYPE_IQ4_NL) {
+        // a block is 18 B, so the 8 quant bytes are only 2 B aligned
+        const block_iq4_nl * x = (const block_iq4_nl *) vx + ib0 + u / 2;
+        const uint16_t *     q = (const uint16_t *) x->qs + (u % 2) * (H / 2);
+        const float          d = (float) x->d;
+#pragma unroll
+        for (int k = 0; k < H / 2; ++k) {
+            const uint32_t w = q[k];
+            v[2 * k]         = d * kvalues_iq4nl[w & 0xf];
+            v[2 * k + 1]     = d * kvalues_iq4nl[(w >> 8) & 0xf];
+            v[H + 2 * k]     = d * kvalues_iq4nl[(w >> 4) & 0xf];
+            v[H + 2 * k + 1] = d * kvalues_iq4nl[w >> 12];
+        }
+        return (int64_t) u * RECV_VALS - (u % 2) * H;
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        // sub-block s of 32 values; the 136 B blocks keep qs 4 B aligned
+        const block_iq4_xs * x  = (const block_iq4_xs *) vx + ib0 + u / 16;
+        const uint32_t       s  = (u % 16) / 2;
+        const uint32_t *     q  = (const uint32_t *) x->qs + (u % 16) * (H / 4);
         const float          d  = (float) x->d;
         const int            ls = ((x->scales_l[s / 2] >> 4 * (s % 2)) & 0xf) | (((x->scales_h >> 2 * s) & 3) << 4);
         const float          dl = d * (ls - 32);
-        const uint8_t        q  = x->qs[16 * s + j];
-        float *              yb = y + i * QK_K + 32 * s;
-        yb[j]      = dl * kvalues_iq4nl[q & 0xf];
-        yb[j + 16] = dl * kvalues_iq4nl[q >> 4];
-    });
+#pragma unroll
+        for (int k = 0; k < H; ++k) {
+            const uint32_t w = q[k / 4] >> (8 * (k % 4));
+            v[k]             = dl * kvalues_iq4nl[w & 0xf];
+            v[H + k]         = dl * kvalues_iq4nl[(w >> 4) & 0xf];
+        }
+        return (int64_t) u * RECV_VALS - (u % 2) * H;
+    } else {
+        using T = std::conditional_t<type == GGML_TYPE_F16, sycl::half, sycl::ext::oneapi::bfloat16>;
+        const T * x = (const T *) vx + ib0 + (int64_t) u * RECV_VALS;
+#pragma unroll
+        for (int k = 0; k < RECV_VALS; ++k) {
+            v[k] = (float) x[k];
+        }
+        return (int64_t) u * RECV_VALS;
+    }
 }
 
-template <typename T> static void recv_widen(const void * vx, float * y, int64_t n, queue_ptr stream) {
-    stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
-        y[id[0]] = (float) ((const T *) vx)[id[0]];
-    });
+// y [ne] = the package rows [sne] expanded to f32 and repeated over dims 1 to 3 (ne[0] == sne[0]).
+// Each source row is decoded once and written to all its repeats
+template <ggml_type type>
+static void recv_rows(const void * vx, float * y, const int64_t ne[4], const int64_t sne[4], queue_ptr stream) {
+    const int64_t ne0 = ne[0], ne1 = ne[1], ne2 = ne[2];
+    const int64_t s1 = sne[1], s2 = sne[2], s3 = sne[3];
+    if (ne0 * s1 * s2 * s3 == 0) {
+        return;
+    }
+    GGML_ASSERT(ne0 % ggml_blck_size(type) == 0);
+    const int     r1 = ne[1] / s1, r2 = ne[2] / s2, r3 = ne[3] / s3;
+    const int64_t blocks = ne0 / ggml_blck_size(type);
+    GGML_ASSERT(ggml_sycl_fits_fastdiv(s2 * s3));
+    const sycl::uint3 s2_fd = init_fastdiv_values(s2);
+
+    auto repeat = [=](sycl::id<3> id, auto && store) {
+        const sycl::uint2 j32 = fast_div_modulo((uint32_t) id[0], s2_fd);
+        for (int i3 = 0; i3 < r3; ++i3) {
+            for (int i2 = 0; i2 < r2; ++i2) {
+                for (int i1 = 0; i1 < r1; ++i1) {
+                    const int64_t row = ((i3 * s3 + j32.x()) * ne2 + i2 * s2 + j32.y()) * ne1 + i1 * s1 + id[1];
+                    store(y + row * ne0);
+                }
+            }
+        }
+    };
+    if (ne0 % RECV_VALS == 0) {
+        stream->parallel_for(sycl::range<3>(s2 * s3, s1, ne0 / RECV_VALS), [=](sycl::id<3> id) {
+            float         v[RECV_VALS];
+            const int64_t col = recv_decode<type>(vx, (id[0] * s1 + id[1]) * blocks, (uint32_t) id[2], v);
+            repeat(id, [&](float * yr) {
+#pragma unroll
+                for (int k = 0; k < RECV_VALS / 2; ++k) {
+                    yr[col + k] = v[k];
+                }
+#pragma unroll
+                for (int k = 0; k < RECV_VALS / 2; ++k) {
+                    yr[col + RECV_GAP<type> + k] = v[RECV_VALS / 2 + k];
+                }
+            });
+        });
+    } else if constexpr (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) {
+        using T = std::conditional_t<type == GGML_TYPE_F16, sycl::half, sycl::ext::oneapi::bfloat16>;
+        stream->parallel_for(sycl::range<3>(s2 * s3, s1, ne0), [=](sycl::id<3> id) {
+            const float v = (float) ((const T *) vx)[(id[0] * s1 + id[1]) * ne0 + id[2]];
+            repeat(id, [&](float * yr) { yr[id[2]] = v; });
+        });
+    }
+}
+
+static void recv_rows(ggml_type type, const void * x, float * y, const int64_t ne[4], const int64_t sne[4], queue_ptr stream) {
+    switch (type) {
+        case GGML_TYPE_IQ4_NL:
+            recv_rows<GGML_TYPE_IQ4_NL>(x, y, ne, sne, stream);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            recv_rows<GGML_TYPE_IQ4_XS>(x, y, ne, sne, stream);
+            break;
+        case GGML_TYPE_F16:
+            recv_rows<GGML_TYPE_F16>(x, y, ne, sne, stream);
+            break;
+        case GGML_TYPE_BF16:
+            recv_rows<GGML_TYPE_BF16>(x, y, ne, sne, stream);
+            break;
+        default:
+            GGML_ABORT("unsupported RECV type %s", ggml_type_name(type));
+    }
 }
 
 bool ggml_sycl_recv_supported(const ggml_tensor * op) {
@@ -87,66 +163,9 @@ void ggml_sycl_op_recv(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         }
         return;
     }
-    const ggml_tensor * src0   = dst->src[0];
-    const void *        x      = src0->data;
-    float *             y      = (float *) dst->data;
-    const int64_t       n      = ggml_nelements(src0);
-    queue_ptr           stream = ctx.stream();
-    switch (src0->type) {
-        case GGML_TYPE_IQ4_NL:
-            recv_iq4_nl(x, y, n / QK4_NL, stream);
-            break;
-        case GGML_TYPE_IQ4_XS:
-            recv_iq4_xs(x, y, n / QK_K, stream);
-            break;
-        case GGML_TYPE_F16:
-            recv_widen<sycl::half>(x, y, n, stream);
-            break;
-        case GGML_TYPE_BF16:
-            recv_widen<sycl::ext::oneapi::bfloat16>(x, y, n, stream);
-            break;
-        default:
-            GGML_ABORT("unsupported RECV type %s", ggml_type_name(src0->type));
-    }
-}
-
-// value k of a package, as the RECV kernels above compute it
-template <ggml_type type> static inline float recv_value(const void * vx, int64_t k) {
-    if constexpr (type == GGML_TYPE_IQ4_NL) {
-        const block_iq4_nl * x = (const block_iq4_nl *) vx + k / QK4_NL;
-        const int            j = k % QK4_NL;
-        const uint8_t        q = x->qs[j % (QK4_NL / 2)];
-        return (float) x->d * kvalues_iq4nl[j < QK4_NL / 2 ? q & 0xf : q >> 4];
-    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
-        const block_iq4_xs * x  = (const block_iq4_xs *) vx + k / QK_K;
-        const int            r  = k % QK_K;
-        const int            s  = r / 32;
-        const int            j  = r % 32;
-        const int            ls = ((x->scales_l[s / 2] >> 4 * (s % 2)) & 0xf) | (((x->scales_h >> 2 * s) & 3) << 4);
-        const float          dl = (float) x->d * (ls - 32);
-        const uint8_t        q  = x->qs[16 * s + j % 16];
-        return dl * kvalues_iq4nl[j < 16 ? q & 0xf : q >> 4];
-    } else if constexpr (type == GGML_TYPE_F16) {
-        return (float) ((const sycl::half *) vx)[k];
-    } else {
-        return (float) ((const sycl::ext::oneapi::bfloat16 *) vx)[k];
-    }
-}
-
-template <ggml_type type>
-static void recv_repeat(const void * vx, float * y, const int64_t ne[4], const int64_t sne[4], queue_ptr stream) {
-    const int64_t ne0 = ne[0], ne1 = ne[1], ne2 = ne[2];
-    const int64_t s1 = sne[1], s2 = sne[2], s3 = sne[3];
-    stream->parallel_for(sycl::range<1>(ne[0] * ne[1] * ne[2] * ne[3]), [=](sycl::id<1> id) {
-        const int64_t k  = id[0];
-        const int64_t i0 = k % ne0;
-        const int64_t r  = k / ne0;
-        const int64_t i1 = r % ne1;
-        const int64_t i2 = (r / ne1) % ne2;
-        const int64_t i3 = r / (ne1 * ne2);
-        const int64_t sr = ((i3 % s3) * s2 + i2 % s2) * s1 + i1 % s1;
-        y[k] = recv_value<type>(vx, sr * ne0 + i0);
-    });
+    // both sides are contiguous: one flat row, whatever their shapes
+    const int64_t ne[4] = { ggml_nelements(dst), 1, 1, 1 };
+    recv_rows(dst->src[0]->type, dst->src[0]->data, (float *) dst->data, ne, ne, ctx.stream());
 }
 
 bool ggml_sycl_recv_repeat_fusable(const ggml_cgraph * cgraph, int i) {
@@ -165,31 +184,13 @@ bool ggml_sycl_recv_repeat_fusable(const ggml_cgraph * cgraph, int i) {
         return false;
     }
     return src->type == GGML_TYPE_F32 && rep->type == GGML_TYPE_F32 && ggml_is_contiguous(src) &&
-           ggml_is_contiguous(rep) && ggml_nelements(src) == ggml_nelements(recv) && rep->ne[0] == src->ne[0];
+           ggml_is_contiguous(rep) && ggml_nelements(src) == ggml_nelements(recv) && rep->ne[0] == src->ne[0] &&
+           rep->ne[0] % ggml_blck_size(recv->src[0]->type) == 0;
 }
 
 void ggml_sycl_op_recv_repeat(ggml_backend_sycl_context & ctx, ggml_tensor * recv, ggml_tensor * repeat) {
-    const ggml_tensor * pkg    = recv->src[0];
-    const ggml_tensor * src    = repeat->src[0];
-    const void *        x      = pkg->data;
-    float *             y      = (float *) repeat->data;
-    queue_ptr           stream = ctx.stream();
-    switch (pkg->type) {
-        case GGML_TYPE_IQ4_NL:
-            recv_repeat<GGML_TYPE_IQ4_NL>(x, y, repeat->ne, src->ne, stream);
-            break;
-        case GGML_TYPE_IQ4_XS:
-            recv_repeat<GGML_TYPE_IQ4_XS>(x, y, repeat->ne, src->ne, stream);
-            break;
-        case GGML_TYPE_F16:
-            recv_repeat<GGML_TYPE_F16>(x, y, repeat->ne, src->ne, stream);
-            break;
-        case GGML_TYPE_BF16:
-            recv_repeat<GGML_TYPE_BF16>(x, y, repeat->ne, src->ne, stream);
-            break;
-        default:
-            GGML_ABORT("unsupported RECV type %s", ggml_type_name(pkg->type));
-    }
+    const ggml_tensor * pkg = recv->src[0];
+    recv_rows(pkg->type, pkg->data, (float *) repeat->data, repeat->ne, repeat->src[0]->ne, ctx.stream());
 }
 
 bool ggml_sycl_send_supported(const ggml_tensor * op) {
@@ -207,21 +208,37 @@ bool ggml_sycl_send_supported(const ggml_tensor * op) {
 template <typename T>
 static void send_mask_bits(const ggml_tensor * src, uint32_t * y, int64_t nw, queue_ptr stream) {
     const char *  x   = (const char *) src->data;
-    const int64_t ne0 = src->ne[0], ne1 = src->ne[1], ne2 = src->ne[2];
+    const int64_t ne0 = src->ne[0], ne1 = src->ne[1], ne2 = src->ne[2], ne3 = src->ne[3];
     const size_t  nb1 = src->nb[1], nb2 = src->nb[2], nb3 = src->nb[3];
-    const int64_t n   = nw * ggml_nrows(src);
-    stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
-        const int64_t w  = id[0] % nw;
-        const int64_t r  = id[0] / nw;
-        const int64_t i1 = r % ne1;
-        const int64_t i2 = (r / ne1) % ne2;
-        const int64_t i3 = r / (ne1 * ne2);
-        const T *     row = (const T *) (x + i1 * nb1 + i2 * nb2 + i3 * nb3);
-        uint32_t      word = 0;
-        for (int k = 0; k < 32 && w * 32 + k < ne0; ++k) {
-            word |= (uint32_t) ((float) row[w * 32 + k] == 0.0f) << k;
+    if (nw * ne1 * ne2 * ne3 == 0) {
+        return;
+    }
+    GGML_ASSERT(ggml_sycl_fits_fastdiv(ne2 * ne3));
+    const sycl::uint3 ne2_fd = init_fastdiv_values(ne2);
+    // whole words of aligned rows come in as 16 B vectors
+    using vec_t = sycl::vec<T, 16 / sizeof(T)>;
+    constexpr int VL   = 16 / sizeof(T);
+    const bool    wide = ((uintptr_t) x | nb1 | nb2 | nb3) % 16 == 0;
+    stream->parallel_for(sycl::range<3>(ne2 * ne3, ne1, nw), [=](sycl::id<3> id) {
+        const sycl::uint2 i32  = fast_div_modulo((uint32_t) id[0], ne2_fd);
+        const int64_t     c0   = (int64_t) id[2] * 32;
+        const T *         p    = (const T *) (x + id[1] * nb1 + i32.y() * nb2 + i32.x() * nb3) + c0;
+        uint32_t          word = 0;
+        if (wide && c0 + 32 <= ne0) {
+#pragma unroll
+            for (int j = 0; j < 32 / VL; ++j) {
+                const vec_t v = ((const vec_t *) p)[j];
+#pragma unroll
+                for (int k = 0; k < VL; ++k) {
+                    word |= (uint32_t) ((float) v[k] == 0.0f) << (j * VL + k);
+                }
+            }
+        } else {
+            for (int k = 0; k < 32 && c0 + k < ne0; ++k) {
+                word |= (uint32_t) ((float) p[k] == 0.0f) << k;
+            }
         }
-        y[id[0]] = word;
+        y[(id[0] * ne1 + id[1]) * nw + id[2]] = word;
     });
 }
 
