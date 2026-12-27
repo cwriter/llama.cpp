@@ -123,6 +123,31 @@ static inline void convert(const char * src, char * dst) {
     *reinterpret_cast<TOut *>(dst) = ggml_sycl_cast<TOut>(*reinterpret_cast<const TIn *>(src));
 }
 
+// Byte offset of a row, in 64 bits: tensors may be larger than 2 GiB
+static inline size_t set_rows_offset(size_t nb1, size_t nb2, size_t nb3, int64_t i1, int64_t i2, int64_t i3) {
+    return i1 * nb1 + i2 * nb2 + i3 * nb3;
+}
+
+struct set_rows_pos {
+    uint32_t i00, i01, i02, i03, i11, i12;
+};
+
+// Position of a work-item, n0 items per row. The runtime rejects launches of 2^31 items or more, so fastdiv is exact.
+struct set_rows_split {
+    sycl::uint3 n0, ne01, ne02, ne11, ne12;
+
+    set_rows_split(int64_t n0, int64_t ne01, int64_t ne02, int64_t ne11, int64_t ne12) :
+        n0(init_fastdiv_values(n0)), ne01(init_fastdiv_values(ne01)), ne02(init_fastdiv_values(ne02)),
+        ne11(init_fastdiv_values(ne11)), ne12(init_fastdiv_values(ne12)) {}
+
+    set_rows_pos operator()(uint32_t i) const {
+        const sycl::uint2 r = fast_div_modulo(i, n0);
+        const sycl::uint2 p = fast_div_modulo(r.x(), ne01);
+        const sycl::uint2 q = fast_div_modulo(p.x(), ne02);
+        return { r.y(), p.y(), q.y(), q.x(), fastmodulo(q.y(), ne11), fastmodulo(q.x(), ne12) };
+    }
+};
+
 template <typename TIn, typename TIdx, typename blockType, int qk, cpy_kernel_t cpyblck>
 static void set_rows_sycl_q(const char * __restrict__ src0_d,
                             const TIdx * __restrict__ src1_d,
@@ -154,28 +179,21 @@ static void set_rows_sycl_q(const char * __restrict__ src0_d,
     const int64_t total_blocks = (ne00 * ne01 * ne02 * ne03) / qk;
     constexpr int block_size   = 256;
     const int64_t grid_size    = ceil_div(total_blocks, block_size);
+    if (total_blocks == 0) {
+        return;
+    }
+    const set_rows_split split(ne00 / qk, ne01, ne02, ne11, ne12);
 
     stream->parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size), [=](sycl::nd_item<1> item_ct1) {
         const int64_t i = item_ct1.get_global_linear_id();
         if (i >= total_blocks) {
             return;
         }
-        const int64_t i_base      = i * qk;
-        const int64_t i03         = i_base / (ne00 * ne01 * ne02);
-        const int64_t rem1        = i_base - i03 * (ne00 * ne01 * ne02);
-        const int64_t i02         = rem1 / (ne00 * ne01);
-        const int64_t rem2        = rem1 - i02 * ne00 * ne01;
-        const int64_t i01         = rem2 / ne00;
-        const int64_t i00         = rem2 - i01 * ne00;
-        const int64_t i12         = i03 % ne12;
-        const int64_t i11         = i02 % ne11;
-        const int64_t i10         = i01;
-        const size_t  src_offset  = calculate_offset<3>({ nb01, nb02, nb03 }, { i01, i02, i03 });
-        const char *  src_block   = src0_d + src_offset + i00 * sizeof(TIn);
-        const size_t  src1_offset = calculate_offset<3>({ nb10, nb11, nb12 }, { i10, i11, i12 });
+        const set_rows_pos p = split((uint32_t) i);
+        const char *  src_block   = src0_d + set_rows_offset(nb01, nb02, nb03, p.i01, p.i02, p.i03) + (size_t) p.i00 * qk * sizeof(TIn);
+        const size_t  src1_offset = set_rows_offset(nb10, nb11, nb12, p.i01, p.i11, p.i12);
         const int64_t dst_row     = src1_d[src1_offset / sizeof(TIdx)];
-        const size_t  dst_offset =
-            calculate_offset<3>({ nb1, nb2, nb3 }, { dst_row, i02, i03 }) + (i00 / qk) * sizeof(blockType);
+        const size_t  dst_offset  = set_rows_offset(nb1, nb2, nb3, dst_row, p.i02, p.i03) + (size_t) p.i00 * sizeof(blockType);
         char * dst_block = reinterpret_cast<char *>(reinterpret_cast<char *>(dst_d) + dst_offset);
         if constexpr (std::is_same_v<TIn, float>) {
             cpyblck(src_block, dst_block);
@@ -214,29 +232,24 @@ static void set_rows_sycl_q8_0_soa(const char * __restrict__ src0_d, const TIdx 
     const int64_t total_blocks = (ne00 / QK8_0) * ne01 * ne02 * ne03;
     constexpr int block_size   = 256;
     const int64_t grid_size    = ceil_div(total_blocks, block_size);
+    if (total_blocks == 0) {
+        return;
+    }
+    const set_rows_split split(ne00 / QK8_0, ne01, ne02, ne11, ne12);
 
     stream->parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size), [=](sycl::nd_item<1> item) {
         const int64_t i = item.get_global_linear_id();
         if (i >= total_blocks) {
             return;
         }
-        const int64_t i_base = i * QK8_0;
-        const int64_t i03    = i_base / (ne00 * ne01 * ne02);
-        const int64_t rem1   = i_base - i03 * (ne00 * ne01 * ne02);
-        const int64_t i02    = rem1 / (ne00 * ne01);
-        const int64_t rem2   = rem1 - i02 * ne00 * ne01;
-        const int64_t i01    = rem2 / ne00;
-        const int64_t i00    = rem2 - i01 * ne00;
-        const int64_t i12    = i03 % ne12;
-        const int64_t i11    = i02 % ne11;
-        const int64_t i10    = i01;
+        const set_rows_pos p = split((uint32_t) i);
 
-        const char *  src_block   = src0_d + calculate_offset<3>({ nb01, nb02, nb03 }, { i01, i02, i03 })
-                                           + i00 * sizeof(TIn);
-        const size_t  src1_offset = calculate_offset<3>({ nb10, nb11, nb12 }, { i10, i11, i12 });
+        const int64_t i00         = (int64_t) p.i00 * QK8_0;
+        const char *  src_block   = src0_d + set_rows_offset(nb01, nb02, nb03, p.i01, p.i02, p.i03) + i00 * sizeof(TIn);
+        const size_t  src1_offset = set_rows_offset(nb10, nb11, nb12, p.i01, p.i11, p.i12);
         const int64_t dst_row     = src1_d[src1_offset / sizeof(TIdx)];
 
-        char *        row_base = dst_d + calculate_offset<3>({ nb1, nb2, nb3 }, { dst_row, i02, i03 });
+        char *        row_base = dst_d + set_rows_offset(nb1, nb2, nb3, dst_row, p.i02, p.i03);
 
         float src_f32[QK8_0];
         if constexpr (std::is_same_v<TIn, float>) {
@@ -309,10 +322,10 @@ static void set_rows_sycl_qk_host(
                 const int64_t i11 = i02 % ne11;
                 const int64_t i10 = i01;
 
-                const size_t src1_offset = calculate_offset<3>({ nb10, nb11, nb12 }, { i10, i11, i12 });
+                const size_t src1_offset = set_rows_offset(nb10, nb11, nb12, i10, i11, i12);
                 const int64_t dst_row = *(const TIdx *) (src1_host.data() + src1_offset);
 
-                const size_t src0_row_offset = calculate_offset<3>({ nb01, nb02, nb03 }, { i01, i02, i03 });
+                const size_t src0_row_offset = set_rows_offset(nb01, nb02, nb03, i01, i02, i03);
                 const TIn * src_row = reinterpret_cast<const TIn *>(src0_host.data() + src0_row_offset);
 
                 for (int64_t i00 = 0; i00 < ne00; ++i00) {
@@ -321,7 +334,7 @@ static void set_rows_sycl_qk_host(
 
                 quantize_row(src_row_f32.data(), dst_row_q.data(), ne00);
 
-                const size_t dst_offset = calculate_offset<3>({ nb1, nb2, nb3 }, { dst_row, i02, i03 });
+                const size_t dst_offset = set_rows_offset(nb1, nb2, nb3, dst_row, i02, i03);
                 stream->memcpy((char *) dst->data + dst_offset, dst_row_q.data(), nblocks * sizeof(blockType));
                 stream->wait();
             }
@@ -373,10 +386,10 @@ static void set_rows_sycl_iq_host(
                 const int64_t i11 = i02 % ne11;
                 const int64_t i10 = i01;
 
-                const size_t src1_offset = calculate_offset<3>({ nb10, nb11, nb12 }, { i10, i11, i12 });
+                const size_t src1_offset = set_rows_offset(nb10, nb11, nb12, i10, i11, i12);
                 const int64_t dst_row = *(const TIdx *) (src1_host.data() + src1_offset);
 
-                const size_t src0_row_offset = calculate_offset<3>({ nb01, nb02, nb03 }, { i01, i02, i03 });
+                const size_t src0_row_offset = set_rows_offset(nb01, nb02, nb03, i01, i02, i03);
                 const TIn * src_row = reinterpret_cast<const TIn *>(src0_host.data() + src0_row_offset);
 
                 for (int64_t i00 = 0; i00 < ne00; ++i00) {
@@ -385,7 +398,7 @@ static void set_rows_sycl_iq_host(
 
                 quantize_rows(src_row_f32.data(), dst_row_q.data(), 1, ne00, nullptr);
 
-                const size_t dst_offset = calculate_offset<3>({ nb1, nb2, nb3 }, { dst_row, i02, i03 });
+                const size_t dst_offset = set_rows_offset(nb1, nb2, nb3, dst_row, i02, i03);
                 stream->memcpy((char *) dst->data + dst_offset, dst_row_q.data(), nblocks * sizeof(blockType));
                 stream->wait();
             }
@@ -396,8 +409,7 @@ static void set_rows_sycl_iq_host(
 template<typename TIn, typename TIdx, typename TOut>
 static void k_set_rows(
         const char * __restrict__ src0, const TIdx * __restrict__ src1, char * __restrict__ dst,
-        const int64_t ne00, const int64_t ne01, const int64_t ne02,
-        const int64_t ne11, const int64_t ne12,
+        const set_rows_split & split,
         const size_t nb01, const size_t nb02, const size_t nb03,
         const size_t nb10, const size_t nb11, const size_t nb12,
         const size_t nb1, const size_t nb2, const size_t nb3,
@@ -410,21 +422,12 @@ static void k_set_rows(
         return;
     }
 
-    const int64_t i03 = i / (ne00 * ne01 * ne02);
-    const int64_t i02 = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int64_t i01 = (i - i03 * ne00 * ne01 * ne02 - i02 * ne00 * ne01) / ne00;
-    const int64_t i00 = i - i03 * ne00 * ne01 * ne02 - i02 * ne00 * ne01 - i01 * ne00;
+    const set_rows_pos p = split((uint32_t) i);
 
-    const int64_t i12 = i03 % ne12;
-    const int64_t i11 = i02 % ne11;
-    const int64_t i10 = i01;
+    const int64_t dst_row = *(const TIdx *)((const char *)src1 + set_rows_offset(nb10, nb11, nb12, p.i01, p.i11, p.i12));
 
-    const int64_t dst_row = *(const TIdx *)((const char *)src1 + calculate_offset<3>({nb10, nb11, nb12}, {i10, i11, i12}));
-
-    const char * src0_row = src0 + calculate_offset<3>({nb01, nb02, nb03}, {i01, i02, i03});
-    const char * src_elem = src0_row + i00 * src_type_size;
-    char * dst_row_ptr = dst + dst_row*nb1 + i02*nb2 + i03*nb3;
-    char * dst_elem = dst_row_ptr + i00 * dst_type_size;
+    const char * src_elem = src0 + set_rows_offset(nb01, nb02, nb03, p.i01, p.i02, p.i03) + p.i00 * src_type_size;
+    char * dst_elem = dst + set_rows_offset(nb1, nb2, nb3, dst_row, p.i02, p.i03) + p.i00 * dst_type_size;
 
     convert<TIn, TOut>(src_elem, dst_elem);
 }
@@ -443,14 +446,17 @@ static void set_rows_sycl(
 
     constexpr int block_size = 64;
     const int64_t grid_size = ceil_div(total_elements, block_size);
+    if (total_elements == 0) {
+        return;
+    }
+    const set_rows_split split(ne00, ne01, ne02, ne11, ne12);
 
     stream->parallel_for(
         sycl::nd_range<1>(grid_size * block_size, block_size),
         [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             k_set_rows<TIn, TIdx, TOut>(
                 src0_d, src1_d, dst_d,
-                ne00, ne01, ne02,
-                ne11, ne12,
+                split,
                 nb01, nb02, nb03,
                 nb10, nb11, nb12,
                 nb1, nb2, nb3,
