@@ -42,7 +42,7 @@ struct soft_max_params {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template <bool use_shared, int ncols_template, int block_size_template, typename T>
+template <bool cache_vals, int ncols_template, int block_size_template, typename T>
 static void soft_max_f32(const float *         x,
                          const T *             mask,
                          const float *         sinks,
@@ -71,8 +71,8 @@ static void soft_max_f32(const float *         x,
                          item_ct1.get_group_range(1);
 
     const int64_t i11 = i01;
-    const int64_t i12 = i02 % p.ne12;
-    const int64_t i13 = i03 % p.ne13;
+    const int64_t i12 = (uint32_t) i02 % (uint32_t) p.ne12;
+    const int64_t i13 = (uint32_t) i03 % (uint32_t) p.ne13;
 
     x    += int64_t(rowx)*ncols;
     mask += (i11*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
@@ -85,8 +85,10 @@ static void soft_max_f32(const float *         x,
 
     float * buf_iw = (float *) dpct_local;
 
-    // shared memory buffer to cache values between iterations:
-    float *vals = use_shared ? buf_iw + sycl::max(nwarps, WARP_SIZE) : dst;
+    // values kept between the passes: in registers when the row fits the work-group (cache_vals), else in dst.
+    // the runtime sized kernel is launched with cache_vals only for ncols <= block_size, one column per work-item
+    constexpr int n_cached = cache_vals && ncols_template > block_size_template ? ncols_template / block_size_template : 1;
+    float         cached[n_cached];
     float max_val = sinks ? sinks[i02] : -INFINITY;
 #pragma unroll
     for (int col0 = 0; col0 < ncols; col0 += block_size) {
@@ -98,8 +100,12 @@ static void soft_max_f32(const float *         x,
 
         const float val = x[col]*p.scale + (mask ? slope*t2f32(mask[col]) : 0.0f);
 
-        vals[col] = val;
-        max_val   = sycl::max(max_val, val);
+        if constexpr (cache_vals) {
+            cached[col0 / block_size] = val;
+        } else {
+            dst[col] = val;
+        }
+        max_val = sycl::max(max_val, val);
     }
     // find the max value in the block
     max_val = warp_reduce_max<WARP_SIZE>(max_val);
@@ -126,9 +132,10 @@ static void soft_max_f32(const float *         x,
             break;
         }
 
-        const float val = sycl::native::exp(sycl::max(vals[col] - max_val, -80.0f));
+        float &     v   = cache_vals ? cached[col0 / block_size] : dst[col];
+        const float val = sycl::native::exp(sycl::max(v - max_val, -80.0f));
         tmp += val;
-        vals[col] = val;
+        v = val;
     }
     // find the sum of exps in the block
     tmp = warp_reduce_sum<WARP_SIZE>(tmp);
@@ -166,7 +173,7 @@ static void soft_max_f32(const float *         x,
             return;
         }
 
-        dst[col] = vals[col] * inv_sum;
+        dst[col] = (cache_vals ? cached[col0 / block_size] : dst[col]) * inv_sum;
     }
 }
 #ifdef __clang__
@@ -269,24 +276,18 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
 
     const dpct::dim3 block_dims(nth, 1, 1);
     const dpct::dim3 block_nums(params.ne01, params.ne02, params.ne03);
-    // the kernel keeps one value per sub-group in front of the cached row
+    // one value per sub-group
     const int    n_warp_vals   = std::max(nth / WARP_SIZE, WARP_SIZE);
-    const size_t nbytes_shared =
-        (GGML_PAD(ncols_x, WARP_SIZE) + n_warp_vals) * sizeof(float);
+    const size_t nbytes_shared = n_warp_vals * sizeof(float);
 
-    const int id       = get_current_device_id();
-    const size_t smpbo = ggml_sycl_info().devices[id].smpbo;
-
-    if (nbytes_shared <= smpbo && ncols_x <= max_block_size) {
+    if (ncols_x <= max_block_size) {
         launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(
             x, mask, sinks, dst, params, stream, block_dims, block_nums,
             nbytes_shared);
     } else {
-        const size_t nbytes_shared_low = n_warp_vals * sizeof(float);
-
         stream->submit([&](sycl::handler &cgh) {
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
-                sycl::range<1>(nbytes_shared_low), cgh);
+                sycl::range<1>(nbytes_shared), cgh);
 
             cgh.parallel_for(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
