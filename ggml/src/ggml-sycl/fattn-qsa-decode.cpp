@@ -61,6 +61,7 @@ struct qsa_dec_args {
     int          n_tps;
     int          n_head_kv;
     int          n_chunks;
+    uint32_t     tps_mp, tps_sh; // init_fastdiv_values(n_tps)
     float        scale;
 };
 
@@ -299,13 +300,20 @@ struct qsa_dec_attend_kernel {
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
-// the V slice [32i, 32i+32) of 16 listed cells, as stored; a negative cell reads cell 0
+// Canonical q8_0: 64 bytes of a head row that hold its 34-byte block i, from a 4-byte aligned offset and inside the row
+static inline int qsa_dec_v_off(int i, int row_bytes) {
+    const int off = (34 * i) & ~3;
+    return off + 64 <= row_bytes ? off : row_bytes - 64;
+}
+
+// the V slice [32i, 32i+32) of 16 listed cells, as stored (canonical: from qsa_dec_v_off); a negative cell reads cell 0
 template <int D, bool SOA>
 ESIMD_INLINE void qsa_dec_load_v(sycl::ext::intel::esimd::simd<uint16_t, 32> (&vr)[16],
                                  sycl::ext::intel::esimd::simd<int32_t, 16> cv, const qsa_dec_args & a, int g, int s,
-                                 int i, const sycl::ext::intel::esimd::simd<uint32_t, 32> & voff) {
+                                 int i) {
     using namespace sycl::ext::intel::esimd;
     cv.merge(simd<int32_t, 16>(0), cv < 0);
+    const int voff = SOA ? 0 : qsa_dec_v_off(i, 34 * D / 32);
 #pragma unroll
     for (int c = 0; c < 16; ++c) {
         const char * vp = a.V + (size_t) cv[c] * a.v_nb1 + (size_t) g * a.v_nb2 + (size_t) s * a.v_nb3;
@@ -313,7 +321,7 @@ ESIMD_INLINE void qsa_dec_load_v(sycl::ext::intel::esimd::simd<uint16_t, 32> (&v
             vr[c].template select<16, 1>(0) = block_load<uint16_t, 16>((const uint16_t *) (vp + 32 * i), overaligned_tag<16>{});
             vr[c].template select<8, 1>(16) = block_load<uint16_t, 8>((const uint16_t *) (vp + D), overaligned_tag<16>{});
         } else {
-            vr[c] = gather<uint16_t, 32>((const uint16_t *) (vp + 34 * i), voff);
+            vr[c].template bit_cast_view<uint32_t>() = block_load<uint32_t, 16>((const uint32_t *) (vp + voff), element_aligned_tag{});
         }
     }
 }
@@ -332,7 +340,8 @@ template <int D, int G, int R, bool SOA, bool MBITS>
 struct qsa_dec_attend_xmx_kernel {
     qsa_dec_args a;
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    // groups: [rows][KV heads][chunks]
+    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
         using namespace sycl::ext::intel::esimd;
         namespace xmx = sycl::ext::intel::esimd::xmx;
         constexpr int NT  = D / 32;
@@ -353,24 +362,23 @@ struct qsa_dec_attend_xmx_kernel {
         constexpr int SLM_SZ = SLM_C + R * 4;
         slm_init<SLM_SZ>();
 
-        const int i     = it.get_local_id(0);
-        int       w     = it.get_group(0);
-        const int chunk = w % a.n_chunks;
-        w /= a.n_chunks;
-        const int g = w % a.n_head_kv;
-        w /= a.n_head_kv;
-        const int t = w % a.n_tps;
-        const int s = w / a.n_tps;
-        const int r = s * a.n_tps + t;
+        const int i     = it.get_local_id(2);
+        const int chunk = it.get_group(2);
+        const int g     = it.get_group(1);
+        const int r     = it.get_group(0);
+        // fastdiv() without its SPMD builtin
+        const uint32_t r_hi = (uint32_t) (((uint64_t) (uint32_t) r * a.tps_mp) >> 32);
+        const int      s    = (r_hi + (uint32_t) r) >> a.tps_sh;
+        const int      t    = r - s * a.n_tps;
 
         // staging: block i of every head, quantized as quantize_row_q8_0 does (round half away
         // from zero with 1/d, the dot scaled by d rounded to f16)
         {
             const simd<uint32_t, 8> kk_off(0, HP * 4);
+            simd<float, HP>         dqs = 0.0f;
 #pragma unroll
             for (int h = 0; h < HP; ++h) {
                 simd<uint32_t, 8> qd = 0;
-                float             dq = 0.0f;
                 if (h < G) {
                     const float *   qp = (const float *) (a.Q + t * a.q_nb1 + (size_t) (g * G + h) * a.q_nb2 + s * a.q_nb3);
                     simd<float, 32> qf = block_load<float, 32>(qp + 32 * i, element_aligned_tag{});
@@ -383,11 +391,11 @@ struct qsa_dec_attend_xmx_kernel {
                     simd<int8_t, 32>  q8 = qi;
                     qd                   = q8.template bit_cast_view<uint32_t>();
                     simd<sycl::half, 1> dh = d;
-                    dq                     = simd<float, 1>(dh)[0];
+                    dqs.template select<1, 1>(h) = simd<float, 1>(dh);
                 }
                 slm_scatter<uint32_t, 8>(SLM_QT + (i * 8 * HP + h) * 4 + kk_off, qd);
-                slm_scalar_store<float>(SLM_DQ + (i * HP + h) * 4, dq);
             }
+            slm_block_store<float, HP>(SLM_DQ + i * HP * 4, dqs);
         }
 
         // the list entries of this thread's cells, and whether each one counts
@@ -510,16 +518,16 @@ struct qsa_dec_attend_xmx_kernel {
             O0[nb] = 0.0f;
             O1[nb] = 0.0f;
         }
-        simd<uint32_t, 32> voff(0, 2);
-        voff.merge(simd<uint32_t, 32>(32), voff > 32);
+        // 16-bit words of the loaded V slice before the scale of a canonical block
+        const int vk = SOA ? 0 : (34 * i - qsa_dec_v_off(i, QB)) / 2;
         // V of 16 cells per step; the next step's loads are issued before this step's math
         simd<uint16_t, 32> vraw[2][16];
-        qsa_dec_load_v<D, SOA>(vraw[0], cells.template select<16, 1>(0), a, g, s, i, voff);
+        qsa_dec_load_v<D, SOA>(vraw[0], cells.template select<16, 1>(0), a, g, s, i);
 #pragma unroll
         for (int st = 0; st < R / 16; ++st) {
             const int n0 = 16 * st;
             if (st + 1 < R / 16) {
-                qsa_dec_load_v<D, SOA>(vraw[(st + 1) & 1], cells.template select<16, 1>(n0 + 16), a, g, s, i, voff);
+                qsa_dec_load_v<D, SOA>(vraw[(st + 1) & 1], cells.template select<16, 1>(n0 + 16), a, g, s, i);
             }
             simd<int32_t, 16> cv = cells.template select<16, 1>(n0);
             simd_mask<16>     vv = cv >= 0;
@@ -534,9 +542,9 @@ struct qsa_dec_attend_xmx_kernel {
                     d  = simd<float, 8>(d8.template bit_cast_view<sycl::half>())[i];
                     qs = vraw[st & 1][c].template select<16, 1>(0).template bit_cast_view<int8_t>();
                 } else {
-                    simd<uint16_t, 1> d1 = vraw[st & 1][c].template select<1, 1>(0);
+                    simd<uint16_t, 1> d1 = vraw[st & 1][c].template select<1, 1>(vk);
                     d  = simd<float, 1>(d1.template bit_cast_view<sycl::half>())[0];
-                    qs = vraw[st & 1][c].template select<16, 1>(1).template bit_cast_view<int8_t>();
+                    qs = vraw[st & 1][c].template select<16, 1>(vk + 1).template bit_cast_view<int8_t>();
                 }
                 // an uncounted cell read whatever cell 0 holds, which may not be finite
                 if (!vv[c]) {
@@ -651,9 +659,9 @@ static void qsa_dec_launch(const qsa_dec_args & a, int n_rows, dpct::queue_ptr s
 
 template <int D, int G, int R, bool SOA, bool MBITS>
 static void qsa_dec_launch_xmx(const qsa_dec_args & a, int n_rows, dpct::queue_ptr stream) {
-    const size_t n_wg = (size_t) n_rows * a.n_head_kv * a.n_chunks;
     stream->submit([&](sycl::handler & cgh) {
-        cgh.parallel_for(sycl::nd_range<1>(n_wg * (D / 32), D / 32), qsa_dec_attend_xmx_kernel<D, G, R, SOA, MBITS>{ a });
+        cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(n_rows, a.n_head_kv, (size_t) a.n_chunks * (D / 32)), sycl::range<3>(1, 1, D / 32)),
+                         qsa_dec_attend_xmx_kernel<D, G, R, SOA, MBITS>{ a });
     });
 }
 
@@ -754,6 +762,9 @@ bool ggml_sycl_qsa_decode_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, 
     a.width     = (int) idx->ne[0];
     a.n_tps     = (int) Q->ne[1];
     a.n_head_kv = (int) K->ne[2];
+    const sycl::uint3 div_tps = init_fastdiv_values(a.n_tps);
+    a.tps_mp    = div_tps.x();
+    a.tps_sh    = div_tps.y();
     // the q8_0 cache runs on the matrix engines (GGML_SYCL_QSA_DECODE_XMX=0: the vector kernel)
     static const int xmx_on = ggml_sycl_get_env("GGML_SYCL_QSA_DECODE_XMX", 1);
     const bool       q8     = K->type == GGML_TYPE_Q8_0;
