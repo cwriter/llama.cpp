@@ -2,10 +2,12 @@
 #include "dequantize.hpp"
 #include "fill.hpp"
 #include "kq-mask-bits.hpp"
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <type_traits>
 
-namespace mx = sycl::ext::oneapi::experimental::matrix;
+namespace mx     = sycl::ext::oneapi::experimental::matrix;
+namespace syclex = sycl::ext::oneapi::experimental;
 
 // mask value of pool i in a row: dense f16, or the packed form of kq-mask-bits.hpp (bit set = keep)
 const ggml_tensor * ggml_sycl_li_k_gather(const ggml_tensor * k) {
@@ -386,17 +388,22 @@ static void lightning_indexer_xmx_sycl(
     sycl::half * q16 = q_f16.get();
 
     stream->parallel_for(
-        sycl::range<3>(n_stream, n_head, (size_t) n_batch_pad * LI_EMBD),
+        sycl::range<3>(n_stream, n_head, (size_t) n_batch_pad * (LI_EMBD / 8)),
         [=](sycl::id<3> id) {
             const int s = id[0];
             const int h = id[1];
-            const int t = id[2] / LI_EMBD;
-            const int e = id[2] % LI_EMBD;
-            float v = 0.0f;
+            const int t = id[2] / (LI_EMBD / 8);
+            const int e = id[2] % (LI_EMBD / 8) * 8;
+            float v[8] = {};
             if (t < n_batch) {
-                v = ((const float *) (q + (size_t) h*nbq1 + (size_t) t*nbq2 + (size_t) s*nbq3))[e];
+                li_load8((const float *) (q + (size_t) h*nbq1 + (size_t) t*nbq2 + (size_t) s*nbq3) + e, v);
             }
-            q16[(((size_t) s*n_head + h)*n_batch_pad + t)*LI_EMBD + e] = v;
+            sycl::vec<sycl::half, 8> v16;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v16[j] = v[j];
+            }
+            *(sycl::vec<sycl::half, 8> *) (q16 + (((size_t) s*n_head + h)*n_batch_pad + t)*LI_EMBD + e) = v16;
         });
 
     const int n_kv_groups  = (n_kv + LI_XMX_KEYS - 1) / LI_XMX_KEYS;
@@ -446,7 +453,6 @@ static void lightning_indexer_xmx_sycl(
                                                              sycl::access::decorated::no>(q16);
                 const auto b_ptr = k_tile.get_multi_ptr<sycl::access::decorated::no>() + sg_id * LI_XMX_TN * 2;
                 const auto c_ptr = c_tile.get_multi_ptr<sycl::access::decorated::no>() + sg_id * LI_XMX_TOK * LI_XMX_TN;
-                const float * c_sg = &c_tile[sg_id * LI_XMX_TOK * LI_XMX_TN];
 
                 const int    i_kv  = kv0 + sg_id * LI_XMX_TN + lane;
                 const size_t w_offset = (size_t) i_stream*nbw3;
@@ -490,10 +496,19 @@ static void lightning_indexer_xmx_sycl(
                         sycl::group_barrier(sg);
 
 #pragma unroll
-                        for (int t = 0; t < LI_XMX_TOK; ++t) {
-                            const int   i_batch = sycl::min(t0 + t, n_batch - 1);
-                            const float w_val   = w(w_offset + (size_t) i_batch*nbw1 + h*sizeof(float));
-                            score[t] += sycl::max(c_sg[t * LI_XMX_TN + lane], 0.0f) * w_val;
+                        for (int tr = 0; tr < LI_XMX_TOK; tr += 4) {
+                            // 4 rows, one lane per key
+                            float c[4];
+                            syclex::group_load(sg, (c_ptr + tr * LI_XMX_TN).get_decorated(), sycl::span<float, 4>(c, 4),
+                                               syclex::properties(syclex::data_placement_striped, syclex::full_group,
+                                                                  syclex::alignment<16>, syclex::detail::native_local_block_io));
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const int   t       = tr + j;
+                                const int   i_batch = sycl::min(t0 + t, n_batch - 1);
+                                const float w_val   = w(w_offset + (size_t) i_batch*nbw1 + h*sizeof(float));
+                                score[t] += sycl::max(c[j], 0.0f) * w_val;
+                            }
                         }
                         sycl::group_barrier(sg);
                     }
