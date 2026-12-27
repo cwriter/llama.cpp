@@ -1,3 +1,4 @@
+#include "sg-block-io.hpp"
 #include "fwht.hpp"
 #include "kv-soa.hpp"
 
@@ -71,36 +72,7 @@ static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, co
         reg[i] = static_cast<float>(src[i * WARP_SIZE + lane]) * scale;
     }
 
-    // Butterflies inside the sub-group. The partner of a lane with bit h clear is the
-    // lower index of the pair, so it takes the sum and the upper takes lower - upper.
-#pragma unroll
-    for (int h = 1; h < WARP_SIZE; h *= 2) {
-#pragma unroll
-        for (int j = 0; j < el_w; ++j) {
-            const float val  = reg[j];
-            const float val2 = dpct::permute_sub_group_by_xor(sg, val, h, WARP_SIZE);
-
-            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
-        }
-    }
-
-    // Butterflies across registers: h is a multiple of WARP_SIZE, so the partner of
-    // element i*WARP_SIZE + lane lives in reg[i + h/WARP_SIZE] on the same lane.
-#pragma unroll
-    for (int h = WARP_SIZE; h < N; h *= 2) {
-        const int step = h / WARP_SIZE;
-#pragma unroll
-        for (int j = 0; j < el_w; j += 2 * step) {
-#pragma unroll
-            for (int k = 0; k < step; ++k) {
-                const float x = reg[j + k];
-                const float y = reg[j + k + step];
-
-                reg[j + k]        = x + y;
-                reg[j + k + step] = x - y;
-            }
-        }
-    }
+    ggml_sycl_fwht_regs<N>(sg, reg);
 
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
@@ -518,6 +490,34 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
     const int     rows  = (int) ggml_nrows(x);
     const float   hs    = 1.0f / sycl::sqrt((float) N);
 
+    const auto launch_regs = [&](auto n_c) {
+        constexpr int NC = decltype(n_c)::value;
+        ctx.stream()->parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(rows / per, (size_t) per * WARP_SIZE), sycl::range<2>(1, WARP_SIZE)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const auto sg  = it.get_sub_group();
+                const int  tok = (int) it.get_group(0);
+                const int  sub = (int) it.get_group(1);
+                float      reg[NC / WARP_SIZE];
+                sg_block_load<NC / WARP_SIZE>(sg, xd + ((size_t) tok * per + sub) * NC, reg);
+#pragma unroll
+                for (int j = 0; j < NC / WARP_SIZE; ++j) {
+                    reg[j] *= hs;
+                }
+                ggml_sycl_fwht_regs<NC>(sg, reg);
+                const int64_t row = i64 ? ((const int64_t *) cidx)[tok] : ((const int32_t *) cidx)[tok];
+                ggml_sycl_regs_to_q8_0<NC>(sg, reg, cache + (size_t) row * crow + (size_t) sub * (NC / QK8_0) * sizeof(block_q8_0));
+            });
+        return 1;  // the SET_ROWS is skipped where it stands, see ggml_sycl_fwht_set_rows_done
+    };
+    switch (n) {
+        case 64:  return launch_regs(std::integral_constant<int, 64>{});
+        case 128: return launch_regs(std::integral_constant<int, 128>{});
+        case 256: return launch_regs(std::integral_constant<int, 256>{});
+        case 512: return launch_regs(std::integral_constant<int, 512>{});
+        default:  break;
+    }
+
     ctx.stream()->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> zs(sycl::range<1>(N), cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) rows * N, N), [=](sycl::nd_item<1> it) {
@@ -552,5 +552,5 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
             }
         });
     });
-    return 1;  // the SET_ROWS is skipped where it stands, see ggml_sycl_fwht_set_rows_done
+    return 1;
 }

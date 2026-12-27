@@ -1,6 +1,8 @@
 #include "norm-rope.hpp"
 #include "rope-pair.hpp"
 #include "kv-soa.hpp"
+#include "fwht.hpp"
+#include "sg-block-io.hpp"
 
 #include "ggml-impl.h"
 
@@ -179,6 +181,105 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
     const bool   i64   = mode == 2 && tl.sr->src[1]->type == GGML_TYPE_I64;
     const float  hs    = 1.0f / sycl::sqrt((float) D);  // fwht.cpp scales by 1/sqrt(n) before the butterflies
     const int    n_rows = ne1 * ne2;
+
+    // the whole row in the registers of one sub-group: no local memory and no barriers
+    const auto launch_regs = [&](auto d_c, auto m_c, auto rot_c) {
+        constexpr int DC = decltype(d_c)::value;
+        constexpr int MC = decltype(m_c)::value;
+        constexpr int NR = DC / WARP_SIZE;
+        constexpr int RH = decltype(rot_c)::value / 2 / WARP_SIZE;  // registers of pairs
+        const auto    tab = ggml_sycl_rope_pair_make_table<RH>(p);
+        ctx.stream()->parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(ne2, (size_t) ne1 * WARP_SIZE), sycl::range<2>(1, WARP_SIZE)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const auto sg   = it.get_sub_group();
+                const int  lane = sg.get_local_linear_id();
+                const int  i2   = (int) it.get_group(0);
+                const int  i1   = (int) it.get_group(1);
+
+                float y[NR], wr[NR];
+                sg_block_load<NR>(sg, xd + i1 * sx1 + i2 * sx2, y);
+                sg_block_load<NR>(sg, w, wr);
+                float ss = 0.0f;
+#pragma unroll
+                for (int j = 0; j < NR; ++j) {
+                    ss += y[j] * y[j];
+                }
+                const float scale = sycl::rsqrt(sycl::reduce_over_group(sg, ss, sycl::plus<float>()) / DC + eps);
+#pragma unroll
+                for (int j = 0; j < NR; ++j) {
+                    y[j] = y[j] * scale * wr[j];
+                }
+
+                // pair t, t + n_dims / 2 is one lane of two registers
+                float     ps[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    ps[k] = p.multi || k == 0 ? (float) pos[i2 + ne2 * k] : 0.0f;
+                }
+                float freq_l = tab.freq_l[0];
+#pragma unroll
+                for (int l = 1; l < WARP_SIZE; ++l) {
+                    freq_l = lane == l ? tab.freq_l[l] : freq_l;
+                }
+#pragma unroll
+                for (int j = 0; j < RH; ++j) {
+                    const int   l      = j * WARP_SIZE + lane;
+                    const int   sec    = (tab.sec[j] >> (2 * lane)) & 3;
+                    const float pv     = sec < 2 ? (sec == 0 ? ps[0] : ps[1]) : (sec == 2 ? ps[2] : ps[3]);
+                    const float extrap = pv * (tab.freq_g[j] * freq_l) / (ff ? ff[l] : 1.0f);
+                    float       theta  = p.freq_scale * extrap;
+                    if (p.ext_factor != 0.0f) {
+                        const float ramp = (l - p.corr_dims[0]) / sycl::max(0.001f, p.corr_dims[1] - p.corr_dims[0]);
+                        const float mix  = (1.0f - sycl::min(1.0f, sycl::max(0.0f, ramp))) * p.ext_factor;
+                        theta            = theta * (1 - mix) + extrap * mix;
+                    }
+                    const float cos_theta = sycl::cos(theta) * tab.mscale;
+                    const float sin_theta = sycl::sin(theta) * tab.mscale;
+                    const float x0 = y[j];
+                    const float x1 = y[j + RH];
+                    y[j]      = x0 * cos_theta - x1 * sin_theta;
+                    y[j + RH] = x0 * sin_theta + x1 * cos_theta;
+                }
+
+                if constexpr (MC > 0) {
+#pragma unroll
+                    for (int j = 0; j < NR; ++j) {
+                        y[j] *= hs;
+                    }
+                    ggml_sycl_fwht_regs<DC>(sg, y);
+                }
+                if constexpr (MC < 2) {
+                    sg_block_store<NR>(sg, dst + i1 * sd1 + i2 * sd2, y);
+                } else {
+                    const int64_t row = i64 ? ((const int64_t *) cidx)[i2] : ((const int32_t *) cidx)[i2];
+                    ggml_sycl_regs_to_q8_0<DC>(sg, y, cache + (size_t) row * crow + (size_t) i1 * (DC / QK8_0) * sizeof(block_q8_0));
+                }
+            });
+    };
+    const auto launch_mode = [&](auto d_c, auto rot_c) {
+        switch (mode) {
+            case 0:  launch_regs(d_c, std::integral_constant<int, 0>{}, rot_c); break;
+            case 1:  launch_regs(d_c, std::integral_constant<int, 1>{}, rot_c); break;
+            default: launch_regs(d_c, std::integral_constant<int, 2>{}, rot_c); break;
+        }
+    };
+    // rotated: the first 64 channels, or all of them
+    const auto launch_rot = [&](auto d_c) {
+        if (p.n_dims == 64) {
+            launch_mode(d_c, std::integral_constant<int, 64>{});
+        } else {
+            launch_mode(d_c, d_c);
+        }
+    };
+    if (p.n_offs == 0 && (p.n_dims == 64 || p.n_dims == D) && (D == 64 || D == 128 || D == 256)) {
+        switch (D) {
+            case 64:  launch_rot(std::integral_constant<int, 64>{}); break;
+            case 128: launch_rot(std::integral_constant<int, 128>{}); break;
+            default:  launch_rot(std::integral_constant<int, 256>{}); break;
+        }
+        return mode == 0 ? 3 : tl.last - i + 1;
+    }
 
     ctx.stream()->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> ys(sycl::range<1>(D), cgh);

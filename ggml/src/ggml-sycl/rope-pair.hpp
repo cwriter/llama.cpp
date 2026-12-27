@@ -45,6 +45,49 @@ static inline ggml_sycl_rope_pair_params ggml_sycl_rope_pair_init(const ggml_ten
     return p;
 }
 
+// What ggml_sycl_rope_pair_cs derives from the pair alone, computed on the host for kernels that hold pairs
+// g * WARP_SIZE + lane, g < NG, in registers. Only constant indices into it: a lane-dependent one makes the compiler
+// copy the kernel arguments to scratch memory.
+template <int NG> struct ggml_sycl_rope_pair_table {
+    float    freq_g[NG];         // theta_scale^(g * WARP_SIZE)
+    float    freq_l[WARP_SIZE];  // theta_scale^lane
+    uint32_t sec[NG];            // 2 bits per lane: which of the up to 4 positions the pair takes
+    float    mscale;
+};
+
+template <int NG> static inline ggml_sycl_rope_pair_table<NG> ggml_sycl_rope_pair_make_table(const ggml_sycl_rope_pair_params & p) {
+    static_assert(WARP_SIZE <= 16, "2 bits per lane");
+    GGML_ASSERT(p.n_dims / 2 <= NG * WARP_SIZE);
+    ggml_sycl_rope_pair_table<NG> t = {};
+    t.mscale = p.attn_factor;
+    if (p.ext_factor != 0.0f) {
+        t.mscale *= 1.0f + 0.1f * logf(1.0f / p.freq_scale);
+    }
+    for (int g = 0; g < NG; ++g) {
+        t.freq_g[g] = powf(p.theta_scale, (float) (g * WARP_SIZE));
+    }
+    for (int l = 0; l < WARP_SIZE; ++l) {
+        t.freq_l[l] = powf(p.theta_scale, (float) l);
+    }
+    if (p.multi) {
+        const int s0  = p.sections[0];
+        const int s1  = p.sections[1];
+        const int s2  = p.sections[2];
+        const int sum = s0 + s1 + s2 + p.sections[3];
+        for (int j = 0; j < p.n_dims / 2; ++j) {
+            const int s = j % sum;
+            uint32_t  k;
+            if (p.is_imrope) {
+                k = s % 3 == 1 && s < 3 * s1 ? 1 : s % 3 == 2 && s < 3 * s2 ? 2 : s % 3 == 0 && s < 3 * s0 ? 0 : 3;
+            } else {
+                k = s < s0 ? 0 : s < s0 + s1 ? 1 : s < s0 + s1 + s2 ? 2 : 3;
+            }
+            t.sec[j / WARP_SIZE] |= k << (2 * (j % WARP_SIZE));
+        }
+    }
+    return t;
+}
+
 // cos and sin of pair j for position row i2 of n_pos rows (multi-section reads pos[i2 + n_pos*k])
 static inline void ggml_sycl_rope_pair_cs(const ggml_sycl_rope_pair_params & p, const int32_t * pos, int n_pos,
                                           int i2, int j, const float * ff, float & cos_theta, float & sin_theta) {
