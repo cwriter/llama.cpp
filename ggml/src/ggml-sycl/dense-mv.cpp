@@ -8,6 +8,8 @@
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
+#include "esimd.hpp"
+
 namespace esimd = sycl::ext::intel::esimd;
 using esimd::simd;
 
@@ -75,20 +77,9 @@ ESIMD_INLINE simd<float, 16> twice(simd<float, 8> d) {
     return s;
 }
 
-// kvalues_iq4nl as a polynomial, exact after rounding
 ESIMD_INLINE simd<float, 256> iq4_nl_values(simd<uint32_t, 64> w) {
-    using h = sycl::half;
     simd<uint8_t, 256> n = w.template bit_cast_view<uint8_t>();
-    simd<h, 256> x = n;
-    x -= h(7.5f);
-    simd<h, 256> p = h(1.447913936e-04f);
-    p = p * x + h(1.084357675e-03f);
-    p = p * x + h(6.978526453e-02f);
-    p = p * x + h(-1.134981564e-01f);
-    p = p * x + h(1.161644985e+01f);
-    p = p * x + h(-4.417674999e+00f);
-    simd<float, 256> f = p;
-    return esimd::rnde<float, 256>(f);
+    return ggml_sycl_esimd::iq4_nl_values<256>(n);
 }
 
 // 32 grid entries of 8 bytes (8, 25 or 43) with a sign bit each, one scale per 16 values

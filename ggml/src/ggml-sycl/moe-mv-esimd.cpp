@@ -249,6 +249,7 @@ template <ggml_type T, bool GLU> struct moe_mv_f32_pair {
 template <typename K> static void moe_mv_launch(const ggml_sycl_moe_mv & mv, dpct::queue_ptr stream) {
     // 8 thread slots per compute unit
     const int n_wg = std::max(1, (int) stream->get_device().get_info<sycl::info::device::max_compute_units>() * 8 / MOE_MV_WG);
+    const ggml_sycl_esimd::esimd_fastdiv unit_div(std::max<int64_t>(1, ceil_div(mv.nrows, K::R)));
 
     stream->parallel_for(
         sycl::nd_range<1>((size_t) n_wg * MOE_MV_WG, MOE_MV_WG),
@@ -263,7 +264,7 @@ template <typename K> static void moe_mv_launch(const ggml_sycl_moe_mv & mv, dpc
             const int     total     = mv.n_used * n_units;
             const int     n_threads = it.get_global_range(0);
             for (int u = it.get_global_id(0); u < total; u += n_threads) {
-                const int     e    = u / n_units;
+                const int     e    = unit_div.div(u);
                 const int     row0 = (u - e * n_units) * R;
                 const int32_t id   = mv.ids[e];
                 float *       dst  = (float *) ((char *) mv.dst + (size_t) e * mv.dst_stride) + row0;
@@ -774,21 +775,6 @@ struct moe_mv_iq1_m : moe_mv_iq1 {
     }
 };
 
-// iq4_nl code to value: a polynomial fit, exact after rounding
-template <int N> ESIMD_INLINE simd<float, N> moe_mv_iq4_values(simd<uint16_t, N> n) {
-    using h = sycl::half;
-    simd<h, N> x = n;
-    x -= h(7.5f);
-    simd<h, N> p = h(1.447913936e-04f);
-    p = p * x + h(1.084357675e-03f);
-    p = p * x + h(6.978526453e-02f);
-    p = p * x + h(-1.134981564e-01f);
-    p = p * x + h(1.161644985e+01f);
-    p = p * x + h(-4.417674999e+00f);
-    simd<float, N> pf = p;
-    return rnde<float, N>(pf);
-}
-
 // iq4_nl: 4 blocks of 32 values a unit
 struct moe_mv_iq4_nl : moe_mv_format {
     static constexpr bool reordered = false;
@@ -809,8 +795,8 @@ struct moe_mv_iq4_nl : moe_mv_format {
         for (int s = 0; s < N; ++s) {
             q.template select<16, 1>(16 * s) = rb.template select<16, 1>(s * BS + 2);
         }
-        simd<float, 16 * N> lo = moe_mv_iq4_values<16 * N>(q & 0xF);
-        simd<float, 16 * N> hi = moe_mv_iq4_values<16 * N>(q >> 4);
+        simd<float, 16 * N> lo = ggml_sycl_esimd::iq4_nl_values<16 * N>(q & 0xF);
+        simd<float, 16 * N> hi = ggml_sycl_esimd::iq4_nl_values<16 * N>(q >> 4);
 #pragma unroll
         for (int s = 0; s < N; ++s) {
             simd<float, 16> t = y.template select<16, 1>(32 * s) * lo.template select<16, 1>(16 * s) +
@@ -828,8 +814,8 @@ struct moe_mv_iq4_xs : moe_mv_format {
 
     template <int N> static ESIMD_INLINE void mac(const uint8_t * p, size_t nb, size_t ib, simd<float, 256> & y, simd<float, 16> & acc) {
         simd<uint16_t, 128> q  = block_load<uint8_t, 128>(p + ib * 128);
-        simd<float, 128>    lo = moe_mv_iq4_values<128>(q & 0xF);
-        simd<float, 128>    hi = moe_mv_iq4_values<128>(q >> 4);
+        simd<float, 128>    lo = ggml_sycl_esimd::iq4_nl_values<128>(q & 0xF);
+        simd<float, 128>    hi = ggml_sycl_esimd::iq4_nl_values<128>(q >> 4);
         const simd<uint32_t, 8> sub(0, 1);
         const uint32_t      sl = ((const uint32_t *) (p + nb * 132))[ib];
         const uint32_t      sh = ((const uint16_t *) (p + nb * 130))[ib];
