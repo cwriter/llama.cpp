@@ -691,14 +691,15 @@ static void dequantize_block_nc_sycl(const void *    vx,
 template <typename src_t, typename dst_t>
 static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
                           const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
-                          const sycl::nd_item<3> & item_ct1) {
+                          const sycl::uint3 ne02_fd, const sycl::nd_item<3> & item_ct1) {
 
     const int64_t work_group_size = item_ct1.get_local_range(2);
     const int64_t global_id       = item_ct1.get_local_id(2) + work_group_size * item_ct1.get_group(2);
 
-    const int64_t i01 = item_ct1.get_group(1);
-    const int64_t i02 = item_ct1.get_group(0) % ne02;
-    const int64_t i03 = item_ct1.get_group(0) / ne02;
+    const sycl::uint2 i32 = fast_div_modulo((uint32_t) item_ct1.get_group(0), ne02_fd);
+    const int64_t     i01 = item_ct1.get_group(1);
+    const int64_t     i02 = i32.y();
+    const int64_t     i03 = i32.x();
 
     // make each work-item deal with more elements since sycl global range can not exceed max int
     const src_t * x = static_cast<const src_t *>(vx);
@@ -717,6 +718,29 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restri
                                   const int64_t s01, const int64_t s02, const int64_t s03, dpct::queue_ptr queue) {
     dpct::has_capability_or_fail(queue->get_device(), { sycl::aspect::fp16 });
 
+    GGML_ASSERT(ggml_sycl_fits_fastdiv(ne02 * ne03));
+    const sycl::uint3 ne02_fd = init_fastdiv_values(std::max<int64_t>(ne02, 1));
+
+    // f32 -> f16 rows of whole aligned vectors: 8 values per work-item, as convert_unary_sycl
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, sycl::half>) {
+        if ((g_ggml_sycl_wide_loads & GGML_SYCL_WIDE_CONVERT) && (ne00 | s01 | s02 | s03) % 8 == 0 &&
+            (uintptr_t) vx % 32 == 0 && (uintptr_t) y % 16 == 0) {
+            const float * x = (const float *) vx;
+            queue->parallel_for(sycl::range<3>(ne02 * ne03, ne01, ne00 / 8), [=](sycl::id<3> ix) {
+                const sycl::uint2 i32 = fast_div_modulo((uint32_t) ix[0], ne02_fd);
+                const float *     row = x + i32.x() * s03 + i32.y() * s02 + ix[1] * s01;
+                const sycl::vec<float, 8> v = ((const sycl::vec<float, 8> *) row)[ix[2]];
+                sycl::vec<sycl::half, 8>  o;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    o[j] = static_cast<sycl::half>(v[j]);
+                }
+                ((sycl::vec<sycl::half, 8> *) (y + (ix[0] * ne01 + ix[1]) * ne00))[ix[2]] = o;
+            });
+            return;
+        }
+    }
+
     sycl::range<3> global_size(ne02 * ne03, ne01, ceil_div(ne00, SYCL_DEQUANTIZE_BLOCK_SIZE));
 
     // decrease global range when it exceeds the max int
@@ -728,7 +752,7 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restri
     sycl::range<3> workgroup_size(1, 1, downsized_workgroup);
 
     queue->parallel_for(sycl::nd_range<3>(global_size * workgroup_size, workgroup_size), [=](sycl::nd_item<3> item_ct1) {
-        convert_unary_nc<src_t>(vx, y, ne00, ne01, ne02, s01, s02, s03, item_ct1);
+        convert_unary_nc<src_t>(vx, y, ne00, ne01, ne02, s01, s02, s03, ne02_fd, item_ct1);
     });
 }
 
@@ -907,6 +931,31 @@ to_fp16_sycl_t ggml_get_to_fp16_sycl(ggml_type type, ggml_tensor * dst) {
     return ggml_get_dequant_sycl<sycl::half>(type, dst);
 }
 
+// run r (0 to 15) of 16 values of block ib, which share one scale: the math of dequantize_block_q6_K_reorder() with 16 B loads
+static void dequantize_run_q6_K_reorder(const void * vx, sycl::half * y, int64_t ib, int r, int64_t n_blocks) {
+    const uint8_t * base = (const uint8_t *) vx;
+    const uint8_t * ql   = base + ib * (QK_K / 2) + 64 * (r / 8) + 16 * (r % 4);
+    const uint8_t * qh   = base + (QK_K / 2) * n_blocks + ib * (QK_K / 4) + 32 * (r / 8) + 16 * (r % 2);
+    const int8_t *  sc   = (const int8_t *) base + (QK_K / 2 + QK_K / 4) * n_blocks + ib * (QK_K / 16) + r;
+    const float     d    = (float) ((const sycl::half *) (base + (QK_K / 2 + QK_K / 4 + QK_K / 16) * n_blocks))[ib];
+    const float     ds   = d * *sc;
+
+    const int                    sl = r % 8 >= 4 ? 4 : 0;  // low or high ql nibble
+    const int                    sh = 2 * (r % 8 / 2);     // qh bit pair
+    const sycl::vec<uint8_t, 16> l  = *(const sycl::vec<uint8_t, 16> *) ql;
+    const sycl::vec<uint8_t, 16> h  = *(const sycl::vec<uint8_t, 16> *) qh;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        sycl::vec<sycl::half, 8> o;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int q = ((l[8 * k + j] >> sl) & 0xF) | (((h[8 * k + j] >> sh) & 3) << 4);
+            o[j]        = (sycl::half) (ds * (q - 32));
+        }
+        ((sycl::vec<sycl::half, 8> *) y)[k] = o;
+    }
+}
+
 // a reordered tensor keeps each field in its own stream over the whole tensor, so a row slice needs
 // the block offset and the total block count; only the layouts listed here can be sliced. nr == 0 only asks
 bool ggml_sycl_dequant_rows_to_f16(ggml_tensor * dst, const void * src0_dd, int64_t r0, int64_t nr, sycl::half * y,
@@ -948,6 +997,28 @@ bool ggml_sycl_dequant_rows_to_f16(ggml_tensor * dst, const void * src0_dd, int6
             const int64_t   nb       = nr * ne00 / QK8_0;
             const int8_t *  qs       = (const int8_t *) src0_dd;
             const sycl::half * d     = (const sycl::half *) (qs + n_blocks * QK8_0);
+            if (((uintptr_t) qs | (uintptr_t) y) % 16 == 0) {
+                // one block per work-item
+                stream->parallel_for(sycl::range<1>(nb), [=](sycl::id<1> i) {
+                    const float                     db = (float) d[ib0 + i[0]];
+                    const sycl::vec<int8_t, 16> *   qb = (const sycl::vec<int8_t, 16> *) (qs + (ib0 + i[0]) * QK8_0);
+                    sycl::vec<sycl::half, 8> *      yb = (sycl::vec<sycl::half, 8> *) (y + i[0] * QK8_0);
+#pragma unroll
+                    for (int l = 0; l < 2; ++l) {
+                        const sycl::vec<int8_t, 16> q = qb[l];
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            sycl::vec<sycl::half, 8> o;
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                o[j] = (sycl::half) (db * q[8 * h + j]);
+                            }
+                            yb[2 * l + h] = o;
+                        }
+                    }
+                });
+                return true;
+            }
             stream->parallel_for(sycl::range<1>(nb * QK8_0), [=](sycl::id<1> i) {
                 const int64_t ib = ib0 + i[0] / QK8_0;
                 y[i[0]] = (sycl::half) ((float) d[ib] * qs[ib0 * QK8_0 + i[0]]);
@@ -958,6 +1029,12 @@ bool ggml_sycl_dequant_rows_to_f16(ggml_tensor * dst, const void * src0_dd, int6
             const int64_t n_blocks = ggml_nelements(src0) / QK_K;
             const int64_t ib0      = r0 * ne00 / QK_K;
             const int64_t nb       = nr * ne00 / QK_K;
+            if (((uintptr_t) src0_dd | (uintptr_t) y) % 16 == 0) {
+                stream->parallel_for(sycl::range<1>(nb * (QK_K / 16)), [=](sycl::id<1> i) {
+                    dequantize_run_q6_K_reorder(src0_dd, y + i[0] * 16, ib0 + i[0] / (QK_K / 16), i[0] % (QK_K / 16), n_blocks);
+                });
+                return true;
+            }
             stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nb * 64), sycl::range<3>(1, 1, 64)),
                                  [=](sycl::nd_item<3> it) {
                                      const int64_t g = it.get_group(2);

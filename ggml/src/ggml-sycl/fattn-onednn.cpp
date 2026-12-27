@@ -147,30 +147,52 @@ template <typename src_t>
 static void cont_to_f16_sycl(const char * src, sycl::half * dst,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
         size_t nb1, size_t nb2, size_t nb3, dpct::queue_ptr stream) {
-    const int64_t n = ne0 * ne1 * ne2 * ne3;
-    stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> ix) {
-        const int64_t gid = ix[0];
-        int64_t       i   = gid;
-        const int64_t i0 = i % ne0; i /= ne0;
-        const int64_t i1 = i % ne1; i /= ne1;
-        const int64_t i2 = i % ne2; const int64_t i3 = i / ne2;
-        const src_t * p = (const src_t *) (src + i1 * nb1 + i2 * nb2 + i3 * nb3) + i0;
-        dst[gid] = (sycl::half) (*p);
-    });
+    GGML_ASSERT(ggml_sycl_fits_fastdiv(ne2 * ne3));
+    const sycl::uint3 ne2_fd = init_fastdiv_values(ne2);
+    // 8 values per work-item when every row is made of whole aligned vectors
+    auto launch = [=](auto vl) {
+        constexpr int VL = decltype(vl)::value;
+        stream->parallel_for(sycl::range<3>(ne2 * ne3, ne1, ne0 / VL), [=](sycl::id<3> ix) {
+            const sycl::uint2 i32 = fast_div_modulo((uint32_t) ix[0], ne2_fd);
+            const char *      row = src + ix[1] * nb1 + i32.y() * nb2 + i32.x() * nb3;
+            const auto        v   = ((const sycl::vec<src_t, VL> *) row)[ix[2]];
+            sycl::vec<sycl::half, VL> o;
+#pragma unroll
+            for (int k = 0; k < VL; ++k) {
+                o[k] = (sycl::half) v[k];
+            }
+            ((sycl::vec<sycl::half, VL> *) (dst + (ix[0] * ne1 + ix[1]) * ne0))[ix[2]] = o;
+        });
+    };
+    if (ne0 % 8 == 0 && ((uintptr_t) src | nb1 | nb2 | nb3) % (8 * sizeof(src_t)) == 0 && (uintptr_t) dst % 16 == 0) {
+        launch(std::integral_constant<int, 8>{});
+    } else {
+        launch(std::integral_constant<int, 1>{});
+    }
 }
 
 // oneDNN SDPA out (f16 contiguous [mb,H,q,d]) -> ggml dst (f32 [head_dim,H,n_tok,mb], contiguous).
 static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
         int64_t mb, int64_t H, int64_t q, int64_t d, dpct::queue_ptr stream) {
-    const int64_t n = mb * H * q * d;
-    stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> ix) {
-        const int64_t gid = ix[0];
-        int64_t       i   = gid;
-        const int64_t e = i % d; i /= d;
-        const int64_t t = i % q; i /= q;
-        const int64_t h = i % H; const int64_t b = i / H;
-        dst[e + h * d + t * d * H + b * d * H * q] = (float) out[gid];
-    });
+    GGML_ASSERT(ggml_sycl_fits_fastdiv(mb * H));
+    const sycl::uint3 H_fd = init_fastdiv_values(H);
+    auto launch = [=](auto vl) {
+        constexpr int VL = decltype(vl)::value;
+        stream->parallel_for(sycl::range<3>(mb * H, q, d / VL), [=](sycl::id<3> ix) {
+            const sycl::uint2 bh = fast_div_modulo((uint32_t) ix[0], H_fd);
+            const auto        v  = ((const sycl::vec<sycl::half, VL> *) (out + (ix[0] * q + ix[1]) * d))[ix[2]];
+            float *           o  = dst + ((bh.x() * q + ix[1]) * H + bh.y()) * d + ix[2] * VL;
+#pragma unroll
+            for (int k = 0; k < VL; ++k) {
+                o[k] = (float) v[k];
+            }
+        });
+    };
+    if (d % 8 == 0 && (uintptr_t) out % 16 == 0) {
+        launch(std::integral_constant<int, 8>{});
+    } else {
+        launch(std::integral_constant<int, 1>{});
+    }
 }
 
 // Build + compile the contiguous-input GQA SDPA graph (MatMul->Divide->[Add]->SoftMax->MatMul), f32 out.
