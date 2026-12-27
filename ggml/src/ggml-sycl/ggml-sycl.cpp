@@ -80,6 +80,7 @@
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/send-recv.hpp"
 #include "ggml-sycl/mem.hpp"
+#include "ggml-sycl/moe-mv-esimd.hpp"
 #include "ggml-sycl/norm.hpp"
 #include "ggml-sycl/presets.hpp"
 #include "ggml-sycl/qsa-mask.hpp"
@@ -6746,6 +6747,42 @@ static bool ggml_sycl_mul_mat_id_mmvq_shape_ok(
     return true;
 }
 
+static ggml_sycl_moe_mv ggml_sycl_moe_mv_args(const ggml_tensor * w, const ggml_tensor * w_up, const ggml_tensor * act,
+                                              const ggml_tensor * ids, const ggml_tensor * dst) {
+    ggml_sycl_moe_mv mv = {};
+    mv.type          = w->type;
+    mv.reordered     = ggml_sycl_is_reordered(w);
+    mv.w             = w->data;
+    mv.w_up          = w_up ? w_up->data : nullptr;
+    mv.y             = (const float *) act->data;
+    mv.ids           = (const int32_t *) ids->data;
+    mv.dst           = (float *) dst->data;
+    mv.ncols         = (int) w->ne[0];
+    mv.nrows         = (int) w->ne[1];
+    mv.n_used        = (int) ids->ne[0];
+    mv.n_y           = (int) act->ne[1];
+    mv.expert_stride = w->nb[2];
+    mv.dst_stride    = dst->nb[1];
+    return mv;
+}
+
+// The one-token kernels of moe-mv-esimd.cpp. 0: off, 1: for what the kernels of dmmv.cpp decline, 2: before them
+static int ggml_sycl_moe_mv_mode() {
+    static const int mode = ggml_sycl_get_env("GGML_SYCL_MOE_MV", 1);
+    return g_ggml_sycl_enable_esimd ? mode : 0;
+}
+
+static bool ggml_sycl_mul_mat_id_moe_mv(const ggml_tensor * dst, dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    return dst->src[1]->ne[2] == 1 &&
+           ggml_sycl_moe_mv_esimd(ggml_sycl_moe_mv_args(dst->src[0], nullptr, dst->src[1], dst->src[2], dst), stream);
+#else
+    GGML_UNUSED(dst);
+    GGML_UNUSED(stream);
+    return false;
+#endif
+}
+
 // Device-side MoE path. `nodes` are MUL_MAT_ID nodes that share src[1] and src[2] and have the
 // same weight geometry; more than one of them is computed by a single launch.
 // Returns false to fall back to the per-expert loop below.
@@ -6792,6 +6829,9 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
         }
     }
 
+    if (n_nodes == 1 && ggml_sycl_moe_mv_mode() == 2 && ggml_sycl_mul_mat_id_moe_mv(dst, stream)) {
+        return true;
+    }
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     // reads the f32 activation itself, so the q8_1 quantize below is skipped
     // the down shape of the persistent kernels: 640 columns, 20 Q5_0 / 10 Q2_0 blocks per row
@@ -6818,6 +6858,9 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
             /*src1_row_stride=*/ ne11 == 1 ? 0 : src1->nb[1], ids->nb[1], dst->nb[2], src1->nb[2], stream);
     }
 #endif
+    if (n_nodes == 1 && ggml_sycl_moe_mv_mode() == 1 && ggml_sycl_mul_mat_id_moe_mv(dst, stream)) {
+        return true;
+    }
 
     ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
         (size_t) ne11 * ne12 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
@@ -6896,6 +6939,71 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
         ggml_sycl_mmid_zero_skipped(stream, ids, dst);  // the route order drops id == -1; n_nodes is 1 here
     }
     return ok;
+}
+
+// {mul_mat_id(gate), mul_mat_id(up), GLU} of one token in one launch, the gate and up results are not written.
+// Returns false if it declined, in which case the caller runs the three nodes normally.
+static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    if (!g_ggml_sycl_enable_fusion || !ggml_sycl_moe_mv_mode() || node_idx + 2 >= cgraph->n_nodes ||
+        !ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { node_idx + 2 })) {
+        return false;
+    }
+
+    ggml_tensor *       glu  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == cgraph->nodes[node_idx] && up == cgraph->nodes[node_idx + 1]) ||
+          (up == cgraph->nodes[node_idx] && gate == cgraph->nodes[node_idx + 1]))) {
+        return false;
+    }
+
+    const ggml_tensor * wg  = gate->src[0];
+    const ggml_tensor * wu  = up->src[0];
+    const ggml_tensor * act = gate->src[1];
+    const ggml_tensor * ids = gate->src[2];
+    if (act != up->src[1] || ids != up->src[2] || act->ne[2] != 1) {
+        return false;
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    for (int i = 3; i < GGML_MAX_SRC; ++i) {
+        if (gate->src[i] || up->src[i]) {
+            return false;
+        }
+    }
+    if (wg->type != wu->type || !ggml_are_same_shape(wg, wu) || !ggml_are_same_stride(wg, wu) ||
+        ggml_backend_buffer_is_sycl_split(wg->buffer) || ggml_backend_buffer_is_sycl_split(wu->buffer)) {
+        return false;
+    }
+    if (!ggml_sycl_mul_mat_id_mmvq_shape_ok(wg, act, ids, gate) || !ggml_sycl_mul_mat_id_mmvq_shape_ok(wu, act, ids, up) ||
+        !ggml_is_contiguous(glu)) {
+        return false;
+    }
+
+    // the kernels read the activation and the ids while they write the output
+    const char * out_begin = (const char *) glu->data;
+    const char * out_end   = out_begin + ggml_nbytes(glu);
+    for (const ggml_tensor * t : { act, ids }) {
+        const char * begin = (const char *) t->data;
+        if (begin < out_end && out_begin < begin + ggml_nbytes(t)) {
+            return false;
+        }
+    }
+
+    if (ggml_sycl_is_reordered(wg) != ggml_sycl_is_reordered(wu)) {
+        return false;
+    }
+
+    scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/3, " : fused with gate + GLU (ESIMD)");
+    return ggml_sycl_moe_mv_esimd(ggml_sycl_moe_mv_args(wg, wu, act, ids, glu), ctx.stream());
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(node_idx);
+    return false;
+#endif
 }
 
 // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
@@ -10095,6 +10203,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+        if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_moe_mv_mode() == 2 &&
+            ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, i)) {
+            i += 2;
+            continue;
+        }
+
         // gate + up + GLU for the MoE experts: the views between them are metadata, so match the
         // span rather than requiring consecutive indices
         // gate and up are siblings, not a chain, so ggml_can_fuse() cannot express this: the
@@ -10115,6 +10229,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 i += 2;
                 continue;
             }
+        }
+
+        if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_moe_mv_mode() == 1 &&
+            ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, i)) {
+            i += 2;
+            continue;
         }
 
         if (node->op == GGML_OP_MUL_MAT) {
@@ -10300,6 +10420,10 @@ static bool mul_mat_id_runs_on_device(ggml_backend_sycl_context & ctx, const ggm
         return ggml_sycl_grouped_dequant_gemm_dev_ok(src0->type, src0->ne[1], src1->ne[0],
                                                      ids->ne[0] * ids->ne[1], src0->ne[2], reordered,
                                                      ggml_sycl_src1_prec(dst), ctx.stream());
+    }
+    if (src1->ne[2] == 1 && ggml_sycl_moe_mv_mode() &&
+        ggml_sycl_moe_mv_esimd_supported(ggml_sycl_moe_mv_args(src0, nullptr, src1, ids, dst))) {
+        return true;
     }
     if (!ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type)) {
         return false;

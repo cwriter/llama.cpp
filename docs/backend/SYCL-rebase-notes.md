@@ -268,3 +268,12 @@ The merged tree before the fixes above. Qwen4-35B-A3B UD-Q4_K_XL on two B60s, `-
 ## Not verified
 
 The fixes above on the GPU, speed and compute buffers against `4c5a550f1`, an image request, a longer perplexity run.
+
+# pr/sycl-moe-decode-esimd (d6ecbf228) merged 2026-12-27
+
+One-token MoE mat-vec kernels for all weight types (`moe-mv-esimd.cpp`). Differences to the PR branch:
+
+- Mega's own one-token kernels in `dmmv.cpp` run first, these take what they decline: `GGML_SYCL_MOE_MV` 1 (default), 2 runs these first, 0 turns them off.
+- Mega reorders weights at load, so the kernels only look at the layout flag. IQ4_XS keeps d, scales_h and scales_l in three streams here, in one on master: the decoder in `moe-mv-esimd.cpp` differs. All other reordered types have the same streams.
+- Q4_0, Q4_1, Q5_0, Q5_1 and IQ4_NL experts may be reordered here. The kernels read only their canonical blocks and decline then.
+- `GGML_SYCL_MOE_MV=2` is not the default: with the production config of Flash-Next (three B60s) decode is the same as with 1 and as before the merge (52.4 / 52.3 / 52.5 t/s at 2k for before / 1 / 2, 51.1 / 51.4 / 51.3 at 16k). Mega's kernels already cover the types of that model.
