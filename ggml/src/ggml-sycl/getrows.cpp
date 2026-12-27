@@ -30,6 +30,38 @@ static constexpr int GET_ROWS_WORK_GROUPS_PER_CU = 4;
 #include <algorithm>
 #include <limits>
 
+struct get_rows_pos {
+    int64_t i10, i11, i12;
+};
+
+// The work-groups are {1, 1, SYCL_GET_ROWS_BLOCK_SIZE}: the row comes from the group id alone, so it is uniform and
+// its index is loaded once per sub-group. Local ids of the unit dimensions would hide that from the compiler.
+static __dpct_inline__ get_rows_pos get_rows_index(const sycl::nd_item<3> & item_ct1, int64_t i10_0, int64_t ne12) {
+    const uint32_t g = (uint32_t) item_ct1.get_group(0);
+    const uint32_t n = (uint32_t) ne12;
+    return { i10_0 + (int64_t) item_ct1.get_group(1), (int64_t) (g / n), (int64_t) (g % n) };
+}
+
+static __dpct_inline__ int get_rows_item(const sycl::nd_item<3> & item_ct1) {
+    return (int) item_ct1.get_group(2) * SYCL_GET_ROWS_BLOCK_SIZE + (int) item_ct1.get_local_id(2);
+}
+
+// dequantize_iq4_xs() for an even iqs: both values share the scale and sit in neighbouring bytes, so the block header
+// is one 8 byte load and the quants one 2 byte load. The blocks must be 8 byte aligned.
+static __dpct_inline__ void dq_iq4_xs_pair(const void * vx, const int64_t ib, const int iqs, dfloat2 & v) {
+    const block_iq4_xs * x   = (const block_iq4_xs *) vx + ib;
+    const sycl::uint2    h   = *(const sycl::uint2 *) x;
+    const int            ib8 = iqs / 32;
+    const int            r   = iqs % 32;
+
+    const uint32_t q  = *(const uint16_t *) (x->qs + 16 * ib8 + r % 16) >> (r < 16 ? 0 : 4);
+    const int      ls = ((h.y() >> (4 * ib8)) & 0xf) | (((h.x() >> (16 + 2 * ib8)) & 3) << 4);
+    const float    d  = (float) sycl::bit_cast<sycl::half>((uint16_t) h.x()) * (ls - 32);
+
+    v.x() = d * kvalues_iq4nl[q & 0xf];
+    v.y() = d * kvalues_iq4nl[(q >> 8) & 0xf];
+}
+
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void k_get_rows(
             const void * src0, const int32_t * src1, dst_t * dst,
@@ -40,17 +72,8 @@ static void k_get_rows(
             size_t s10, size_t s11, size_t s12,
             int64_t i10_0, const sycl::nd_item<3> &item_ct1/*, size_t s13*/) {
 
-    const int i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) +
-                     item_ct1.get_local_id(2)) *
-                    2;
-    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) +
-                    item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) /
-                    ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) %
-                    ne12;
+    const int i00 = get_rows_item(item_ct1) * 2;
+    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12);
 
     if (i00 >= ne00) {
         return;
@@ -84,17 +107,8 @@ static void k_get_rows_f32(
             size_t s10, size_t s11, size_t s12,
             int64_t i10_0, const sycl::nd_item<3> &item_ct1) {
 
-    const int i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) +
-                     item_ct1.get_local_id(2)) *
-                    2;
-    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) +
-                    item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) /
-                    ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) %
-                    ne12;
+    const int i00 = get_rows_item(item_ct1) * 2;
+    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12);
 
     if (i00 >= ne00) {
         return;
@@ -128,16 +142,8 @@ static void k_get_rows_float(
             size_t s10, size_t s11, size_t s12,
             int64_t i10_0, const sycl::nd_item<3> &item_ct1/*, size_t s13*/) {
 
-    const int i00 = item_ct1.get_group(2) * item_ct1.get_local_range(2) +
-                    item_ct1.get_local_id(2);
-    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) +
-                    item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) /
-                    ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) %
-                    ne12;
+    const int i00 = get_rows_item(item_ct1);
+    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12);
 
     if (i00 >= ne00) {
         return;
@@ -173,17 +179,8 @@ static void k_get_rows_reorder(
             size_t s10, size_t s11, size_t s12,
             int64_t i10_0, const sycl::nd_item<3> &item_ct1) {
 
-    const int i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) +
-                     item_ct1.get_local_id(2)) *
-                    2;
-    const int64_t i10 = i10_0 + item_ct1.get_local_range(1) * item_ct1.get_group(1) +
-                    item_ct1.get_local_id(1);
-    const int i11 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) /
-                    ne12;
-    const int i12 = (item_ct1.get_group(0) * item_ct1.get_local_range(0) +
-                     item_ct1.get_local_id(0)) %
-                    ne12;
+    const int i00 = get_rows_item(item_ct1) * 2;
+    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12);
 
     if (i00 >= ne00) {
         return;
@@ -666,6 +663,11 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ4_XS:
+            if (((uintptr_t) dst->src[0]->data | dst->src[0]->nb[1] | dst->src[0]->nb[2] | dst->src[0]->nb[3]) % sizeof(sycl::uint2) == 0) {
+                get_rows_sycl<QK_K, 1, dq_iq4_xs_pair>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+                src1_i32, (float *)dst->data, ctx.stream());
+                break;
+            }
             get_rows_sycl<QK_K, 1, dequantize_iq4_xs>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
