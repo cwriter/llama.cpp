@@ -12,6 +12,10 @@
 #include "topk-radix.hpp"
 #include "inkling2.hpp"
 
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    #include <sycl/ext/intel/esimd.hpp>
+#endif
+
 // SYCL port of ggml-cuda/topk-moe.cu. The kernel is a translation of the CUDA no-bias, no-PDL
 // path of topk_moe_cuda; the fusion-detection helpers below are ported near-verbatim from
 // ggml-cuda.cu (pure graph / pointer inspection, backend-agnostic). Bias is not implemented here:
@@ -356,6 +360,120 @@ static void launch_topk_moe_radix(ggml_backend_sycl_context & ctx, const float *
     });
 }
 
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+/*
+    ESIMD top-k: one hardware thread per row with the whole row in registers. A round takes the max of
+    the segment maxima, the lowest segment and then the lowest expert holding it (ties take the lowest
+    expert, as topk_moe_kernel does), retires it and rebuilds that one segment's max. No SLM, no barrier.
+*/
+template <int n_experts>
+static void topk_moe_esimd_row(const float * logits, float * weights, int32_t * ids, const int n_expert_used,
+                               const float clamp_val, const float scale_val, const topk_moe_config config)
+    SYCL_ESIMD_FUNCTION {
+    using namespace sycl::ext::intel::esimd;
+    constexpr int KMAX = 32;
+
+    simd<float, n_experts> v = block_load<float, n_experts>(logits);
+    // a NaN must not win every round, and an unpicked -inf must stay above the retired experts
+    v.merge(-FLT_MAX, !(v >= -FLT_MAX));
+    simd<float, KMAX> wv = -INFINITY;
+    simd<int, KMAX>   wi = 0;
+    constexpr int SEG = 16;
+    constexpr int NS  = n_experts / SEG;
+    static_assert(NS <= 32, "pack_mask takes at most 32 lanes");
+    simd<float, NS> segmax = v.template select<NS, SEG>(0);
+#pragma unroll
+    for (int j = 1; j < SEG; ++j) {
+        segmax = max(segmax, simd<float, NS>(v.template select<NS, SEG>(j)));
+    }
+    const simd<int, SEG> lids(0, 1);
+    for (int k = 0; k < n_expert_used; ++k) {
+        const float     m    = hmax<float>(segmax);
+        const int       sidx = (int) fbl(pack_mask(segmax == m));
+        simd<float, SEG> seg = v.template select<SEG, 1>(sidx * SEG);
+        const int       lane = (int) fbl(pack_mask(seg == m));
+        wv[k] = m;
+        wi[k] = sidx * SEG + lane;
+        seg.merge(-INFINITY, lids == lane);
+        v.template select<SEG, 1>(sidx * SEG) = seg;
+        segmax[sidx] = hmax<float>(seg);
+    }
+    const float max_all = wv[0];
+
+    const simd<int, KMAX>  lanes(0, 1);
+    const simd_mask<KMAX>  sel = lanes < n_expert_used;
+    simd<float, KMAX>      w;
+    if (config.delayed_softmax) {
+        w = merge(wv, simd<float, KMAX>(0.0f), sel);
+    } else if (config.use_sigmoid) {
+        w = merge(1.0f / (1.0f + exp(-wv)), simd<float, KMAX>(0.0f), sel);
+    } else {
+        // the retired slots hold -inf, so the full-row sum takes the winners from wv
+        const simd<float, KMAX> ex = merge(exp(wv - max_all), simd<float, KMAX>(0.0f), sel);
+        const float sum = reduce<float>(exp(v - max_all), std::plus<>()) + reduce<float>(ex, std::plus<>());
+        w = ex / sum;
+    }
+    if (config.with_norm) {
+        const float s = reduce<float>(w, std::plus<>());
+        w /= s > clamp_val ? s : clamp_val;
+    }
+    if (config.delayed_softmax) {
+        const float m = hmax<float>(merge(w, simd<float, KMAX>(-INFINITY), sel));
+        const simd<float, KMAX> ex = merge(exp(w - m), simd<float, KMAX>(0.0f), sel);
+        w = ex / reduce<float>(ex, std::plus<>());
+    }
+    w *= scale_val;
+
+    const simd<uint32_t, KMAX> off = simd<uint32_t, KMAX>(0, 4);
+    scatter<float, KMAX>(weights, off, w, sel);
+    scatter<int32_t, KMAX>(ids, off, wi, sel);
+}
+
+template <int n_experts>
+static void launch_topk_moe_esimd(queue_ptr stream, const float * logits, float * weights, int32_t * ids, int n_rows,
+                                  int n_expert_used, float clamp_val, float scale_val, const topk_moe_config & config) {
+    stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) n_rows), sycl::range<1>(1)),
+                         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                             const int row = (int) it.get_global_id(0);
+                             topk_moe_esimd_row<n_experts>(logits + (size_t) n_experts * row,
+                                                           weights + (size_t) n_expert_used * row,
+                                                           ids + (size_t) n_experts * row, n_expert_used,
+                                                           clamp_val, scale_val, config);
+                         });
+}
+#endif // GGML_SYCL_DMMV_HAS_ESIMD
+
+// The cost grows with k (~2.0 us + 0.13 us per winner at 512 experts on a B60), while radix costs a
+// fixed ~4.5-6 us per row whatever k is, but pays a whole work-group per row: at 1024 rows it is 40 us
+// (256 experts) and 85 us (512 experts) against 3.5-9.3 us here. So this kernel takes k <= 16 at any row
+// count, and k > 16 only from 16 rows on where radix would take the row; a few rows with a large k stay
+// with radix (512 experts, k = 32, 1 row: radix 5.1 us, this 6.0). Below 256 experts the alternative is
+// topk_moe_kernel (128 experts, k = 32: 16.7 us, this 5.1), so this kernel keeps those. Rows longer than
+// 512 experts are not instantiated here.
+// GGML_SYCL_TOPK_MOE_ESIMD=0 falls back to the SPMD kernels.
+static bool try_launch_topk_moe_esimd(queue_ptr stream, const float * logits, float * weights, int32_t * ids,
+                                      int n_rows, int n_experts, int n_expert_used, float clamp_val,
+                                      float scale_val, const topk_moe_config & config) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    static const int enabled = ggml_sycl_get_env("GGML_SYCL_TOPK_MOE_ESIMD", 1);
+    const bool radix_row = g_ggml_sycl_topk_moe_radix && n_experts >= SYCL_TOP_K_RADIX_BUCKETS;
+    if (!enabled || !g_ggml_sycl_enable_esimd || n_expert_used > 32 || (radix_row && n_expert_used > 16 && n_rows < 16)) {
+        return false;
+    }
+    switch (n_experts) {
+        case 128: launch_topk_moe_esimd<128>(stream, logits, weights, ids, n_rows, n_expert_used, clamp_val, scale_val, config); return true;
+        case 256: launch_topk_moe_esimd<256>(stream, logits, weights, ids, n_rows, n_expert_used, clamp_val, scale_val, config); return true;
+        case 512: launch_topk_moe_esimd<512>(stream, logits, weights, ids, n_rows, n_expert_used, clamp_val, scale_val, config); return true;
+        default:  return false;
+    }
+#else
+    GGML_UNUSED(stream); GGML_UNUSED(logits); GGML_UNUSED(weights); GGML_UNUSED(ids); GGML_UNUSED(n_rows);
+    GGML_UNUSED(n_experts); GGML_UNUSED(n_expert_used); GGML_UNUSED(clamp_val); GGML_UNUSED(scale_val);
+    GGML_UNUSED(config);
+    return false;
+#endif
+}
+
 static void ggml_sycl_op_topk_moe(ggml_backend_sycl_context &     ctx,
                                   const ggml_tensor *             logits,
                                   ggml_tensor *                   weights,
@@ -388,6 +506,11 @@ static void ggml_sycl_op_topk_moe(ggml_backend_sycl_context &     ctx,
 
     queue_ptr stream = ctx.stream();
     ggml_sycl_set_device(ctx.device);
+
+    if (try_launch_topk_moe_esimd(stream, logits_d, weights_d, ids_d, n_rows, n_experts, n_expert_used, clamp_val,
+                                  scale_val, config)) {
+        return;
+    }
 
     // Below 256 experts the group would be wider than the row and the iterative argmax scans at
     // most 16 registers per lane, so the radix path only pays for itself at the top of the range.
