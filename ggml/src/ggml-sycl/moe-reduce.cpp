@@ -12,13 +12,43 @@ static void moe_weighted_reduction_f32_sycl(const float * experts, const float *
                                             const int64_t stride_token, const int64_t stride_w_expert,
                                             const int64_t stride_w_token, const int64_t stride_dst_token,
                                             queue_ptr stream) {
+    // whole 16 B vectors when every row allows it, 4 columns per work-item
+    if (n_embd % 4 == 0 && ((uintptr_t) experts | (uintptr_t) dst) % 16 == 0 &&
+        (stride_expert | stride_token | stride_dst_token) % 4 == 0) {
+        constexpr int wg    = 128;
+        const int64_t n_vec = n_embd / 4;
+        stream->parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, (size_t) ((n_vec + wg - 1) / wg * wg)), sycl::range<2>(1, wg)),
+            [=](sycl::nd_item<2> item) {
+                const int64_t col = (int64_t) item.get_global_id(1);
+                if (col >= n_vec) {
+                    return;
+                }
+                // the group id keeps the weight address uniform: one load per sub-group
+                const int64_t        token = (int64_t) item.get_group(0);
+                const float *        e     = experts + token * stride_token + col * 4;
+                const float *        w     = weights + token * stride_w_token;
+                float                sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int expert = 0; expert < n_expert_used; ++expert) {
+                    const sycl::float4 v  = *(const sycl::float4 *) (e + expert * stride_expert);
+                    const float        we = w[expert * stride_w_expert];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        sum[k] += v[k] * we;
+                    }
+                }
+                *(sycl::float4 *) (dst + token * stride_dst_token + col * 4) = sycl::float4(sum[0], sum[1], sum[2], sum[3]);
+            });
+        return;
+    }
+
     constexpr int block = 256;
     const size_t  cols  = (size_t) ((n_embd + block - 1) / block);
 
     stream->parallel_for(
         sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, cols * block), sycl::range<2>(1, block)),
         [=](sycl::nd_item<2> item) {
-            const int64_t token = (int64_t) item.get_global_id(0);
+            const int64_t token = (int64_t) item.get_group(0);
             const int64_t col   = (int64_t) item.get_global_id(1);
             if (col >= n_embd) {
                 return;
