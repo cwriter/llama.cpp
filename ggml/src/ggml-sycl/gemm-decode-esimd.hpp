@@ -248,13 +248,18 @@ template <int MR> ESIMD_INLINE simd<uint32_t, MR> dword_of(simd<uint32_t, MR> * 
     return r;
 }
 
-// a row group's 32 k-ordered code bytes a row as f32, in [k half][row][16 k]
-ESIMD_INLINE simd<float, GG_RC * GG_QK> byte_codes(simd<uint32_t, GG_RC * 8> q) {
-    auto                       bm = q.template bit_cast_view<uint8_t, GG_RC, GG_QK>();
+// a row group's 32 k-ordered code bytes (C: int8_t or uint8_t) a row as f32, in [k half][row][16 k]
+template <typename C = uint8_t> ESIMD_INLINE simd<float, GG_RC * GG_QK> byte_codes(simd<uint32_t, GG_RC * 8> q) {
+    auto                       bm = q.template bit_cast_view<C, GG_RC, GG_QK>();
     simd<float, GG_RC * GG_QK> v;
     v.template select<GG_RC * 16, 1>(0)          = bm.template select<GG_RC, 1, 16, 1>(0, 0);
     v.template select<GG_RC * 16, 1>(GG_RC * 16) = bm.template select<GG_RC, 1, 16, 1>(0, 16);
     return v;
+}
+
+// code - B in each byte of q, as int8. B and the codes are below 128: bit 7 takes the borrow, so none leaves its byte
+template <int B> ESIMD_INLINE simd<uint32_t, GG_RC * 8> bytes_minus(simd<uint32_t, GG_RC * 8> q) {
+    return ((q | 0x80808080u) - B * 0x01010101u) ^ 0x80808080u;
 }
 
 // T (f16 or bf16) of d * code - m in f32, each row's d and m over its 16 values of a k half: the expression of
@@ -267,59 +272,18 @@ ESIMD_INLINE simd<T, GG_RC * 16> scale_min_half(simd<float, GG_RC * 16> v, simd<
 }
 
 // the two k halves of a row group, the code bytes times one (d, m) per row and half
-template <typename T = sycl::half>
+template <typename T = sycl::half, typename C = uint8_t>
 ESIMD_INLINE a_vals<T> halves_dm(simd<uint32_t, GG_RC * 8> q, simd<float, GG_RC> d0, simd<float, GG_RC> m0,
-                                simd<float, GG_RC> d1, simd<float, GG_RC> m1, const float bias = 0.0f) {
-    simd<float, GG_RC * GG_QK> c = byte_codes(q);
-    if (bias != 0.0f) {
-        c -= bias;
-    }
+                                simd<float, GG_RC> d1, simd<float, GG_RC> m1) {
+    simd<float, GG_RC * GG_QK> c = byte_codes<C>(q);
     a_vals<T> v;
     v.template select<GG_RC * 16, 1>(0)          = scale_min_half<T>(c.template select<GG_RC * 16, 1>(0), d0, m0);
     v.template select<GG_RC * 16, 1>(GG_RC * 16) = scale_min_half<T>(c.template select<GG_RC * 16, 1>(GG_RC * 16), d1, m1);
     return v;
 }
 
-// a row group's 32 values from grid dwords (byte b of entry e is k = 4e + b) and a sign dword per
-// row (bit k negates k), times d: the expression of the iq3 stages
-template <typename T = sycl::half>
-ESIMD_INLINE a_vals<T> grid_signed(simd<uint32_t, GG_RC * 8> ge, simd<uint32_t, GG_RC> signs, simd<float, GG_RC> d) {
-    auto                       gm = ge.template bit_cast_view<uint32_t, GG_RC, 8>();
-    simd<uint32_t, GG_RC * 16> sg = signs.template replicate_vs_w_hs<GG_RC, 1, 16, 0>(0);
-    simd<uint32_t, GG_RC * 16> k(0, 1);
-    k &= 15;
-    a_vals<T> v;
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        simd<uint32_t, GG_RC * 4> eh = gm.template select<GG_RC, 1, 4, 1>(0, 4 * h);
-        simd<float, GG_RC * 16>   f  = eh.template bit_cast_view<uint8_t>();
-        f.merge(-f, ((sg >> (k + 16 * h)) & 1) != 0);
-        v.template select<GG_RC * 16, 1>(h * GG_RC * 16) = scale_half<T>(f, d);
-    }
-    return v;
-}
-
-// grid_signed with a scale per k half: d0 for values 0..15, d1 for 16..31 (iq2_s)
-template <typename T = sycl::half>
-ESIMD_INLINE a_vals<T> grid_signed2(simd<uint32_t, GG_RC * 8> ge, simd<uint32_t, GG_RC> signs, simd<float, GG_RC> d0,
-                                   simd<float, GG_RC> d1) {
-    auto                       gm = ge.template bit_cast_view<uint32_t, GG_RC, 8>();
-    simd<uint32_t, GG_RC * 16> sg = signs.template replicate_vs_w_hs<GG_RC, 1, 16, 0>(0);
-    simd<uint32_t, GG_RC * 16> k(0, 1);
-    k &= 15;
-    a_vals<T> v;
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        simd<uint32_t, GG_RC * 4> eh = gm.template select<GG_RC, 1, 4, 1>(0, 4 * h);
-        simd<float, GG_RC * 16>   f  = eh.template bit_cast_view<uint8_t>();
-        f.merge(-f, ((sg >> (k + 16 * h)) & 1) != 0);
-        v.template select<GG_RC * 16, 1>(h * GG_RC * 16) = scale_half<T>(f, h == 0 ? d0 : d1);
-    }
-    return v;
-}
-
 // int8 A operand of a row group from grid dwords ([row][8 entries], byte b of entry e is k = 4e + b) and a sign
-// dword per row (bit k negates k): the same values as grid_signed before its scale, as [row][32 k] int8. Four bytes
+// dword per row (bit k negates k): as [row][32 k] int8. Four bytes
 // at a time: (b ^ 0xff) + 1 negates a byte without a carry out of it, as no grid value is 0.
 ESIMD_INLINE simd<int8_t, GG_RC * GG_QK> grid_signed_i8(simd<uint32_t, GG_RC * 8> ge, simd<uint32_t, GG_RC> signs) {
     simd<uint32_t, GG_RC * 8> sg = signs.template replicate_vs_w_hs<GG_RC, 1, 8, 0>(0);
@@ -329,6 +293,25 @@ ESIMD_INLINE simd<int8_t, GG_RC * GG_QK> grid_signed_i8(simd<uint32_t, GG_RC * 8
     simd<uint32_t, GG_RC * 8> x = (m | (m << 7) | (m << 14) | (m << 21)) & 0x01010101u; // bit i to byte i
     simd<uint32_t, GG_RC * 8> v = (ge ^ (x * 0xffu)) + x;
     return v.template bit_cast_view<int8_t>();
+}
+
+// a row group's 32 values from grid dwords (byte b of entry e is k = 4e + b) and a sign dword per
+// row (bit k negates k), times d0 for values 0..15 and d1 for 16..31: the expression of the iq2_s and iq3 stages
+template <typename T = sycl::half>
+ESIMD_INLINE a_vals<T> grid_signed2(simd<uint32_t, GG_RC * 8> ge, simd<uint32_t, GG_RC> signs, simd<float, GG_RC> d0,
+                                   simd<float, GG_RC> d1) {
+    simd<int8_t, GG_RC * GG_QK> c  = grid_signed_i8(ge, signs);
+    auto                        cm = c.template bit_cast_view<int8_t, GG_RC, GG_QK>();
+    a_vals<T>                   v;
+    v.template select<GG_RC * 16, 1>(0)          = scale_half<T>(cm.template select<GG_RC, 1, 16, 1>(0, 0), d0);
+    v.template select<GG_RC * 16, 1>(GG_RC * 16) = scale_half<T>(cm.template select<GG_RC, 1, 16, 1>(0, 16), d1);
+    return v;
+}
+
+// grid_signed2 with one scale per row (iq3)
+template <typename T = sycl::half>
+ESIMD_INLINE a_vals<T> grid_signed(simd<uint32_t, GG_RC * 8> ge, simd<uint32_t, GG_RC> signs, simd<float, GG_RC> d) {
+    return grid_signed2<T>(ge, signs, d, d);
 }
 } // namespace gg_esimd
 
@@ -472,15 +455,19 @@ template <int MR, bool HI, bool MIN> struct gg_esimd_nibble {
     template <int g, typename T = sycl::half> static ESIMD_INLINE gg_esimd::a_vals<T> decode(raw & r) {
         using namespace gg_esimd;
         constexpr int              N = GG_RC * 16;
-        simd<uint32_t, N>          b = r.q.template select<GG_RC * 4, 1>(g * GG_RC * 4).template bit_cast_view<uint8_t>();
-        simd<uint32_t, N>          c[2] = { b & 0xfu, b >> 4 };
+        simd<uint16_t, N>          b = r.q.template select<GG_RC * 4, 1>(g * GG_RC * 4).template bit_cast_view<uint8_t>();
+        simd<uint16_t, N>          c[2] = { b & uint16_t(0xf), b >> uint16_t(4) };
         if constexpr (HI) {
-            simd<uint32_t, GG_RC> qhr = r.qh.template select<GG_RC, 1>(g * GG_RC);
-            simd<uint32_t, N>     qh  = qhr.template replicate_vs_w_hs<GG_RC, 1, 16, 0>(0);
-            simd<uint32_t, N>     k(0, 1);
-            k &= 15;
-            c[0] |= ((qh >> k) & 1u) << 4;
-            c[1] |= ((qh >> (k + 16)) & 1u) << 4;
+            // word h of a row's dword holds the 5th bits of k half h
+            simd<uint32_t, GG_RC>     qhr = r.qh.template select<GG_RC, 1>(g * GG_RC);
+            simd<uint16_t, GG_RC * 2> qhw = qhr.template bit_cast_view<uint16_t>();
+            const simd<uint16_t, N>   bit = (simd<uint16_t, 16>(1) << simd<uint16_t, 16>(0, 1)).template replicate<GG_RC>();
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                simd<uint16_t, GG_RC> w = qhw.template select<GG_RC, 2>(h);
+                simd<uint16_t, N>     qh = w.template replicate_vs_w_hs<GG_RC, 1, 16, 0>(0);
+                c[h].merge(c[h] | uint16_t(16), (qh & bit) != 0);
+            }
         }
         using E = std::conditional_t<!MIN && std::is_same_v<T, sycl::half>, sycl::half, float>;
         simd<sycl::half, GG_RC> dg = r.d.template select<GG_RC, 1>(g * GG_RC);
@@ -489,9 +476,9 @@ template <int MR, bool HI, bool MIN> struct gg_esimd_nibble {
         a_vals<T>               v;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            simd<int32_t, N> ci = c[h];
+            simd<int16_t, N> ci = c[h];
             if constexpr (!MIN) {
-                ci -= HI ? 16 : 8;
+                ci -= int16_t(HI ? 16 : 8);
             }
             simd<E, N> f = simd<E, N>(ci) * dr;
             if constexpr (MIN) {
@@ -971,8 +958,7 @@ template <int MR> struct gg_esimd_a<block_q6_K, MR> {
     template <int g, typename T = sycl::half> static ESIMD_INLINE gg_esimd::a_vals<T> decode(raw & r) {
         using namespace gg_esimd;
         simd<float, GG_RC> z = 0.0f;
-        return halves_dm<T>(r.q.template select<GG_RC * 8, 1>(g * GG_RC * 8), r.d0.template select<GG_RC, 1>(g * GG_RC), z,
-                         r.d1.template select<GG_RC, 1>(g * GG_RC), z, 32.0f);
+        return halves_dm<T, int8_t>(bytes_minus<32>(r.q.template select<GG_RC * 8, 1>(g * GG_RC * 8)), r.d0.template select<GG_RC, 1>(g * GG_RC), z, r.d1.template select<GG_RC, 1>(g * GG_RC), z);
     }
 };
 
@@ -1072,8 +1058,8 @@ template <int MR> struct gg_esimd_a<block_q3_K, MR> {
     template <int g, typename T = sycl::half> static ESIMD_INLINE gg_esimd::a_vals<T> decode(raw & r) {
         using namespace gg_esimd;
         simd<float, GG_RC> z = 0.0f;
-        return halves_dm<T>(r.q.template select<GG_RC * 8, 1>(g * GG_RC * 8), r.d0.template select<GG_RC, 1>(g * GG_RC), z,
-                         r.d1.template select<GG_RC, 1>(g * GG_RC), z, 4.0f);
+        return halves_dm<T, int8_t>(bytes_minus<4>(r.q.template select<GG_RC * 8, 1>(g * GG_RC * 8)), r.d0.template select<GG_RC, 1>(g * GG_RC), z,
+                         r.d1.template select<GG_RC, 1>(g * GG_RC), z);
     }
 };
 

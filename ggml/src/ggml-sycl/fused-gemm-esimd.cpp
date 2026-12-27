@@ -96,6 +96,7 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A, bool sha
         simd_mask<BN>      cm    = simd<int32_t, BN>(0, 1) < ncols;
         simd<int32_t, BN>  i1 = 0, i2 = 0, r1 = 0; // r1: the dst row slot, i1 % ne1
         simd<float, BN>    wt = 0.0f;
+        simd<uint64_t, BN> cb = 0; // byte offset of each column's dst row from dst_rows.base
         if (dst_rows.map) {
             const int32_t *    mp = (const int32_t *) (dst_rows.map + tile.n0);
             simd<uint32_t, BN> mo(0, sizeof(mmid_row_mapping));
@@ -108,6 +109,9 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A, bool sha
                 simd<uint32_t, BN> wo = simd<uint32_t, BN>(i1) * (uint32_t) dst_rows.w_nb1 +
                                         simd<uint32_t, BN>(i2) * (uint32_t) dst_rows.w_nb2;
                 wt = gather<float, BN>((const float *) dst_rows.w, wo, cm);
+                cb = simd<uint64_t, BN>(i2) * (uint64_t) dst_rows.nb2;
+            } else {
+                cb = simd<uint64_t, BN>(r1) * (uint64_t) dst_rows.nb1 + simd<uint64_t, BN>(i2) * (uint64_t) dst_rows.nb2;
             }
         }
 
@@ -163,7 +167,7 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A, bool sha
             const int n = tile.n0 + c;
             if (dst_rows.map) {
                 if (dst_rows.w) {
-                    float * out = (float *) (dst_rows.base + i2[c] * dst_rows.nb2) + m0;
+                    float * out = (float *) (dst_rows.base + cb[c]) + m0;
                     simd<uint32_t, 16> off(0, sizeof(float));
 #pragma unroll
                     for (int u = 0; u < MR / 16; ++u) {
@@ -171,7 +175,7 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A, bool sha
                                                                   col.template select<16, 1>(u * 16) * (float) wt[c]);
                     }
                 } else {
-                    float * out = (float *) (dst_rows.base + (size_t) r1[c] * dst_rows.nb1 + i2[c] * dst_rows.nb2) + m0;
+                    float * out = (float *) (dst_rows.base + cb[c]) + m0;
                     block_store<float, MR>(out, col, element_aligned_tag{});
                 }
             } else {
