@@ -441,6 +441,8 @@ static void qsa_top_k_list(ggml_backend_sycl_context & ctx, const ggml_tensor * 
     const char *  extra_d  = extra ? (const char *) extra->data : nullptr;
 
     constexpr int WG = 256;
+    // work-item ids are below 2^31, so fastdiv is exact
+    const sycl::uint3 div_blk = init_fastdiv_values(n_blk);
     ctx.stream()->parallel_for(
         sycl::nd_range<2>(sycl::range<2>(n_rows, ((width + WG - 1) / WG) * WG), sycl::range<2>(1, WG)),
         [=](sycl::nd_item<2> it) {
@@ -448,14 +450,17 @@ static void qsa_top_k_list(ggml_backend_sycl_context & ctx, const ggml_tensor * 
             if (w >= width) {
                 return;
             }
-            const int64_t r  = (int64_t) it.get_global_id(0);
-            const int64_t i1 = r % ne1;
-            const int64_t i2 = (r / ne1) % ne2;
-            const int64_t i3 = r / (ne1 * ne2);
-            int32_t       c  = -1;
+            // the row is the group id: uniform, split once in 32 bits
+            const uint32_t r  = (uint32_t) it.get_group(0);
+            const uint32_t r1 = r / (uint32_t) ne1;
+            const int64_t  i1 = r - r1 * (uint32_t) ne1;
+            const int64_t  i2 = r1 % (uint32_t) ne2;
+            const int64_t  i3 = r1 / (uint32_t) ne2;
+            int32_t        c  = -1;
             if (w < n_cell) {
-                const int64_t i = w / n_blk;
-                const int64_t k = w - i * n_blk;
+                const sycl::uint2 ik = fast_div_modulo((uint32_t) w, div_blk);
+                const int64_t     i  = ik.x();
+                const int64_t     k  = ik.y();
                 const int32_t p = *(const int32_t *) (top_k_d + i * sk0 + i1 * sk1 + i2 * sk2 + i3 * sk3);
                 bool live = p >= 0 && p < n_pick;
                 if (live && picked) {

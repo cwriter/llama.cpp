@@ -376,6 +376,8 @@ static void qsa_kpool_write(const qsa_kpool_chain & c, const ggml_tensor * sr, d
     const int     n_blk   = width / QK8_0;
     const int     n       = n_rows * n_blk;
     constexpr int wg      = 64;
+    // n is below 2^31, so fastdiv is exact
+    const sycl::uint3 div_blk = init_fastdiv_values(n_blk);
 
     // one work-item per output block
     stream->parallel_for(sycl::nd_range<1>(((n + wg - 1) / wg) * wg, wg), [=](sycl::nd_item<1> it) {
@@ -383,12 +385,27 @@ static void qsa_kpool_write(const qsa_kpool_chain & c, const ggml_tensor * sr, d
         if (i >= n) {
             return;
         }
-        const int r = i / n_blk;
-        const int b = i % n_blk;
-        float     v[QK8_0];
-        for (int j = 0; j < QK8_0; ++j) {
-            const int e = b * QK8_0 + j;
-            v[j]        = e < nx ? x[r * sx + e] : fill;
+        const sycl::uint2 rb = fast_div_modulo((uint32_t) i, div_blk);
+        const int         r  = (int) rb.x();
+        const int         b  = (int) rb.y();
+        const int         e0 = b * QK8_0;
+        const float *     xb = x + r * sx + e0;
+        float             v[QK8_0];
+        // whole blocks of x are plain loads that the compiler merges; only a block that straddles nx tests each value
+        if (e0 + QK8_0 <= nx) {
+#pragma unroll
+            for (int j = 0; j < QK8_0; ++j) {
+                v[j] = xb[j];
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < QK8_0; ++j) {
+                v[j] = fill;
+            }
+#pragma nounroll
+            for (int j = 0; j < nx - e0; ++j) {
+                v[j] = xb[j];
+            }
         }
         qsa_kpool_store_block(v, dst + (size_t) idx[r] * row + (size_t) b * sizeof(block_q8_0));
     });
@@ -421,21 +438,22 @@ static void qsa_kpool_pool(const qsa_kpool_chain & c, const ggml_tensor * sr, dp
 
     const ggml_sycl_rope_pair_params p = ggml_sycl_rope_pair_init(ro);
 
-    // one work-group per pooled key, one work-item per element
+    // one work-group per pooled key, one work-item per element, one sub-group per q8_0 block
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> xs(sycl::range<1>(D), cgh);
-        sycl::local_accessor<float, 1> ys(sycl::range<1>(D), cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) n_new * D, D), [=](sycl::nd_item<1> it) {
-            const int t  = (int) it.get_local_id(0);
-            const int ip = (int) it.get_group(0);
-            const int b  = t / QK8_0;
+        cgh.parallel_for(sycl::nd_range<1>((size_t) n_new * D, D), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(QK8_0)]] {
+            const auto sg   = it.get_sub_group();
+            const int  lane = (int) sg.get_local_linear_id();
+            const int  b    = (int) sg.get_group_linear_id();
+            const int  t    = b * QK8_0 + lane;
+            const int  ip   = (int) it.get_group(0);
 
             // the members' raw keys, summed in the graph's order, then the scale
             float acc = 0.0f;
             for (int m = 0; m < kpool; ++m) {
                 const char * blk = cache + (size_t) gidx[ip * kpool + m] * crow + (size_t) b * sizeof(block_q8_0);
                 const float  d   = (float) *(const sycl::half *) blk;
-                const float  v   = ((const int8_t *) (blk + sizeof(sycl::half)))[t % QK8_0] * d;
+                const float  v   = ((const int8_t *) (blk + sizeof(sycl::half)))[lane] * d;
                 acc              = m == 0 ? v : acc + v;
             }
             const float x = acc * s_scale + b_scale;
@@ -443,31 +461,34 @@ static void qsa_kpool_pool(const qsa_kpool_chain & c, const ggml_tensor * sr, dp
             // rms norm * w
             const float sum   = sycl::reduce_over_group(it.get_group(), x * x, sycl::plus<float>());
             const float scale = sycl::rsqrt(sum / D + eps);
-            xs[t]             = x * scale * w[t];
+            const float xt    = x * scale * w[t];
+            xs[t]             = xt;
             sycl::group_barrier(it.get_group());
 
-            // rope: the work-item of the first channel of a rotated pair writes both
-            const int n_dims = p.n_dims;
+            // rope: each work-item computes its own channel of the pair
+            const int n_half = p.n_dims / 2;
             const int n_offs = p.n_offs;
-            if (t < n_offs || t >= n_offs + n_dims) {
-                ys[t] = xs[t];
-            } else if (t < n_offs + n_dims / 2) {
+            float     y      = xt;
+            if (t >= n_offs && t < n_offs + p.n_dims) {
+                const bool second = t >= n_offs + n_half;
+                const int  j      = t - n_offs - (second ? n_half : 0);
                 float cos_theta, sin_theta;
-                ggml_sycl_rope_pair_cs(p, pos, n_new, ip, t - n_offs, ff, cos_theta, sin_theta);
-                const float x0       = xs[t];
-                const float x1       = xs[t + n_dims / 2];
-                ys[t]                = x0 * cos_theta - x1 * sin_theta;
-                ys[t + n_dims / 2]   = x0 * sin_theta + x1 * cos_theta;
+                ggml_sycl_rope_pair_cs(p, pos, n_new, ip, j, ff, cos_theta, sin_theta);
+                const float xo = xs[second ? t - n_half : t + n_half];
+                const float x0 = second ? xo : xt;
+                const float x1 = second ? xt : xo;
+                y              = second ? x0 * sin_theta + x1 * cos_theta : x0 * cos_theta - x1 * sin_theta;
             }
-            sycl::group_barrier(it.get_group());
 
-            if (t % QK8_0 == 0) {
-                float v[QK8_0];
-                for (int j = 0; j < QK8_0; ++j) {
-                    v[j] = ys[t + j];
-                }
-                qsa_kpool_store_block(v, dst + (size_t) rep[ip] * drow + (size_t) b * sizeof(block_q8_0));
+            // the block, rounded as qsa_kpool_store_block() does it
+            const float amax = sycl::reduce_over_group(sg, sycl::fabs(y), sycl::maximum<float>());
+            const float d    = amax / ((1 << 7) - 1);
+            const float id   = d ? 1.0f / d : 0.0f;
+            char *      blk  = dst + (size_t) rep[ip] * drow + (size_t) b * sizeof(block_q8_0);
+            if (lane == 0) {
+                *(sycl::half *) blk = (sycl::half) d;
             }
+            ((int8_t *) (blk + sizeof(sycl::half)))[lane] = (int8_t) sycl::round(y * id);
         });
     });
 }

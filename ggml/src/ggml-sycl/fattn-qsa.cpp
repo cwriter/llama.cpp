@@ -130,33 +130,62 @@ static void k_qsa_bits(const char * idx, const char * mask, uint32_t * bits, int
                        int64_t n_tps, int64_t width, int64_t words, size_t i_nb1, size_t i_nb2, size_t m_nb1,
                        size_t m_nb3, const sycl::nd_item<2> & it) {
     const int64_t w = (int64_t) it.get_global_id(1);
-    if (w >= width) {
-        return;
+    // the row is the group id: uniform, split once in 32 bits
+    const int64_t r = (int64_t) it.get_group(0);
+    const int64_t s = (uint32_t) r / (uint32_t) n_tps;
+    const int64_t t = r - s * n_tps;
+
+    // the word of the row's bits this pick sets, -1 for none
+    auto pick = [&](uint32_t & bit) -> int32_t {
+        if (w >= width) {
+            return -1;
+        }
+        const int64_t c = *(const int32_t *) (idx + w * sizeof(int32_t) + t * i_nb1 + s * i_nb2);
+        if (c < 0 || c >= n_kv) {
+            return -1;
+        }
+        bit = 1u << (c & 31);
+        if constexpr (MBITS) {
+            const uint32_t m = ((const uint32_t *) (mask + r * m_nb1))[c >> 5];
+            if ((m & bit) == 0) {
+                return -1;
+            }
+        } else {
+            const float m = (float) ((const sycl::half *) (mask + t * m_nb1 + s * m_nb3))[c];
+            if (!sycl::isfinite(m)) {
+                return -1;
+            }
+            if (m != 0.0f) {
+                *odd = 1;
+            }
+        }
+        return (int32_t) (c >> 5);
+    };
+    uint32_t bit  = 0;
+    int32_t  word = pick(bit);
+
+    // the cells of a pool are neighbours in the list and mostly share a word: merge them into the
+    // lower lane first, atomics on one address are done one by one
+    const auto     sg   = it.get_sub_group();
+    const uint32_t lane = sg.get_local_linear_id();
+#pragma unroll
+    for (uint32_t step = 1; step <= 2; step <<= 1) {
+        const int32_t  word2 = sycl::permute_group_by_xor(sg, word, step);
+        const uint32_t bit2  = sycl::permute_group_by_xor(sg, bit, step);
+        if (word >= 0 && word == word2) {
+            if (lane & step) {
+                word = -1;
+            } else {
+                bit |= bit2;
+            }
+        }
     }
-    const int64_t r = (int64_t) it.get_global_id(0);
-    const int64_t t = r % n_tps;
-    const int64_t s = r / n_tps;
-    const int64_t c = *(const int32_t *) (idx + w * sizeof(int32_t) + t * i_nb1 + s * i_nb2);
-    if (c < 0 || c >= n_kv) {
+    if (word < 0) {
         return;
-    }
-    if constexpr (MBITS) {
-        const uint32_t m = ((const uint32_t *) (mask + r * m_nb1))[c >> 5];
-        if (((m >> (c & 31)) & 1u) == 0) {
-            return;
-        }
-    } else {
-        const float m = (float) ((const sycl::half *) (mask + t * m_nb1 + s * m_nb3))[c];
-        if (!sycl::isfinite(m)) {
-            return;
-        }
-        if (m != 0.0f) {
-            *odd = 1;
-        }
     }
     sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                     sycl::access::address_space::global_space> ref(bits[r * words + (c >> 5)]);
-    ref.fetch_or(1u << (c & 31));
+                     sycl::access::address_space::global_space> ref(bits[r * words + word]);
+    ref.fetch_or(bit);
 }
 
 // One work-group per tile: OR the rows of the tile, then write the set cells in ascending order

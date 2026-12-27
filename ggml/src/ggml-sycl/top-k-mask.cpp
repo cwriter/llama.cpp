@@ -407,52 +407,104 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     const bool   use_slm    = n_top <= 4096;
     const size_t slm_elems  = use_slm ? static_cast<size_t>(std::max<int64_t>(1, n_top)) : 1;
 
+    // the ids of a launch are below 2^31, so fastdiv is exact and list positions fit in 32 bits
+    const int64_t n_list = n_top * n_blk;
+    GGML_ASSERT(ggml_sycl_fits_fastdiv(n_list) && n_blk > 0);
+    const sycl::uint3 div_blk = init_fastdiv_values(n_blk);
+
     stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<int32_t, 1> picks(sycl::range<1>(slm_elems), cgh);
+        // padded with INT32_MAX, which never ranks before a pick
+        sycl::local_accessor<sycl::int4, 1> picks(sycl::range<1>((slm_elems + 3) / 4), cgh);
+        sycl::local_accessor<int32_t, 1>    part_rank(sycl::range<1>(block_size), cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(nrows), n_blocks_y * block_size),
                               sycl::range<2>(1, block_size)),
             [=](sycl::nd_item<2> item) {
-                const int64_t ir  = item.get_group(0);
-                const int64_t by  = item.get_group(1);
-                const int64_t tid = item.get_local_id(1);
-                const int64_t wg  = item.get_local_range(1);
-                const int64_t i1  = ir % ne1;
-                const int64_t i2  = (ir / ne1) % ne2;
-                const int64_t i3  = ir / (ne1 * ne2);
+                const uint32_t ir  = item.get_group(0);
+                const int      tid = item.get_local_id(1);
+                const int      wg  = item.get_local_range(1);
+                const int      e0  = item.get_group(1) * wg;
+                const uint32_t ir1 = ir / (uint32_t) ne1;
+                const int64_t  i1  = ir - ir1 * (uint32_t) ne1;
+                const int64_t  i2  = ir1 % (uint32_t) ne2;
+                const int64_t  i3  = ir1 / (uint32_t) ne2;
 
                 T             * dst_row   = dst_d   + i1 * sd1 + i2 * sd2 + i3 * sd3;
                 const int32_t * top_k_row = top_k_d + i1 * sk1 + i2 * sk2 + i3 * sk3;
 
-                if (use_slm) {
-                    for (int64_t j = tid; j < n_top; j += wg) {
-                        picks[j] = top_k_row[j * sk0];
+                const int32_t * picks_d =
+                    reinterpret_cast<const int32_t *>(picks.get_multi_ptr<sycl::access::decorated::no>().get());
+
+                // picks j*4 .. j*4+3 of the row
+                auto pick4_mem = [&](int j) {
+                    sycl::int4 v(INT32_MAX);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        if (4 * j + q < n_top) {
+                            v[q] = top_k_row[(4 * j + q) * sk0];
+                        }
+                    }
+                    return v;
+                };
+
+                // The slots of a pick share its rank. The group ranks each of its nk picks once: parts items per
+                // pick, each against a slice of the row's picks.
+                int k0 = 0;
+                int nk = 0;
+                int nr = 0;
+                if (e0 < n_list) {
+                    const int n4 = (n_top + 3) / 4;
+                    k0           = fastdiv(e0, div_blk);
+                    nk           = (int) fastdiv(sycl::min(e0 + wg, (int) n_list) - 1, div_blk) - k0 + 1;
+                    if (use_slm) {
+                        for (int j = tid; j < n4; j += wg) {
+                            picks[j] = pick4_mem(j);
+                        }
+                        sycl::group_barrier(item.get_group());
+                    }
+                    const int parts = (uint32_t) wg / (uint32_t) nk;
+                    nr              = parts * nk;
+                    const int slice = (uint32_t) (n4 + parts - 1) / (uint32_t) parts;
+                    const int part  = (uint32_t) tid / (uint32_t) nk;
+                    if (part < parts) {
+                        const int     k  = k0 + tid - part * nk;
+                        const int32_t p  = use_slm ? picks_d[k] : top_k_row[k * sk0];
+                        const int     j1 = sycl::min((part + 1) * slice, n4);
+                        int           r  = 0;
+                        for (int j = part * slice; j < j1; ++j) {
+                            const sycl::int4 pj = use_slm ? picks[j] : pick4_mem(j);
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                r += (pj[q] < p || (pj[q] == p && 4 * j + q < k)) ? 1 : 0;
+                            }
+                        }
+                        part_rank[tid] = r;
                     }
                     sycl::group_barrier(item.get_group());
                 }
 
-                const int64_t e = by * wg + tid;
+                const int e = e0 + tid;
                 if (e < n_res) {
                     int32_t c = -1;
                     int64_t d = e;
-                    if (e < n_top * n_blk) {
-                        const int64_t k = e / n_blk;
-                        const int32_t p = use_slm ? picks[k] : top_k_row[k * sk0];
-                        int64_t r = 0;
-                        for (int64_t j = 0; j < n_top; ++j) {
-                            const int32_t pj = use_slm ? picks[j] : top_k_row[j * sk0];
-                            r += (pj < p || (pj == p && j < k)) ? 1 : 0;
+                    if (e < n_list) {
+                        const sycl::uint2 kb = fast_div_modulo((uint32_t) e, div_blk);
+                        const int         k  = kb.x();
+                        const int32_t     p  = use_slm ? picks_d[k] : top_k_row[k * sk0];
+                        int               r  = 0;
+                        for (int i = k - k0; i < nr; i += nk) {
+                            r += part_rank[i];
                         }
-                        d = r * n_blk + (e % n_blk);
+                        d = r * n_blk + kb.y();
                         bool live = (p >= 0 && p < n_pick);
                         if (live && score_d) {
                             live = score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY;
                         }
                         if (live) {
-                            c = blocks_d ? blocks_d[(e % n_blk) * sb0 + p * sb1] : p;
+                            c = blocks_d ? blocks_d[kb.y() * sb0 + p * sb1] : p;
                         }
-                    } else if (e < n_top * n_blk + n_extra) {
-                        c = extra_d[(e - n_top * n_blk) * se0 + i1 * se1 + i2 * se2 + i3 * se3];
+                    } else if (e < n_list + n_extra) {
+                        c = extra_d[(e - n_list) * se0 + i1 * se1 + i2 * se2 + i3 * se3];
                     }
                     if (c < 0 || c >= n_kv) {
                         c = -1;

@@ -276,6 +276,9 @@ bool ggml_sycl_qsa_live(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, i
     const float   s_tail = c.s_tail, b_tail = c.b_tail, lo_tail = c.lo_tail, hi_tail = c.hi_tail;
     const float   s_dump = c.s_dump, b_dump = c.b_dump;
     constexpr int wg     = 256;
+    // n is below 2^31, so fastdiv is exact
+    const sycl::uint3 div_sel   = init_fastdiv_values(n_sel);
+    const sycl::uint3 div_kpool = init_fastdiv_values(kpool);
 
     ctx.stream()->parallel_for(sycl::nd_range<1>(((n + wg - 1) / wg) * wg, wg), [=](sycl::nd_item<1> it) {
         // the graph rounds after every op, so no contraction across them
@@ -284,11 +287,12 @@ bool ggml_sycl_qsa_live(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, i
         if (i >= n) {
             return;
         }
-        const int s = i % n_sel;
-        const int r = i / n_sel;
+        const sycl::uint2 rs = fast_div_modulo((uint32_t) i, div_sel);
+        const int s = (int) rs.y();
+        const int r = (int) rs.x();
         float live;
         if (s < n_pool) {
-            const float x = sycl::fma(score[r * n_top + s / kpool], s_pool, b_pool);
+            const float x = sycl::fma(score[r * n_top + (int) fastdiv((uint32_t) s, div_kpool)], s_pool, b_pool);
             live          = x < lo_pool ? lo_pool : (x > hi_pool ? hi_pool : x);
         } else {
             const float x = sycl::fma((float) tail[r * n_tail + s - n_pool], s_tail, b_tail);
