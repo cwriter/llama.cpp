@@ -143,28 +143,6 @@ void ggml_sycl_kq_mask_unpack(void * vdst, const void * vsrc, int64_t ne0, int64
     }
 }
 
-void ggml_sycl_kq_mask_to_f16(const void * vbits, sycl::half * y, int64_t ne0, int64_t nrows,
-                              queue_ptr stream) {
-    const size_t rbyte  = ggml_sycl_kq_mask_row_bytes(ne0);
-    const char * bits   = (const char *) vbits;
-    const int64_t total = ne0 * nrows;
-    constexpr int WG    = 256;
-    const int64_t ngrp  = (total + WG - 1) / WG;
-    stream->parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(ngrp * WG), sycl::range<1>(WG)),
-        [=](sycl::nd_item<1> item) {
-            const int64_t i = item.get_global_linear_id();
-            if (i >= total) {
-                return;
-            }
-            const int64_t r = i / ne0;
-            const int64_t c = i - r * ne0;
-            const uint32_t * in = (const uint32_t *) (bits + (size_t) r * rbyte);
-            y[i] = ((in[c >> 5] >> (c & 31)) & 1u) ? (sycl::half) 0.0f
-                                                   : (sycl::half) (-INFINITY);
-        });
-}
-
 // ---------------------------------------------------------------------------------------------
 // taught readers
 // ---------------------------------------------------------------------------------------------
@@ -194,22 +172,25 @@ static const ggml_tensor * kq_mask_owner(const ggml_tensor * t) {
 template <typename TA, typename TD>
 static void kq_mask_add_bits_launch(const char * a, const char * bits, char * d, const int64_t ne[4],
                                     const size_t nba[4], const size_t nbd[4], size_t rbyte, queue_ptr stream) {
-    const int64_t ne0 = ne[0], ne1 = ne[1], ne2 = ne[2];
-    const int64_t nrows = ne[1] * ne[2] * ne[3];
+    const int64_t ne0 = ne[0], ne1 = ne[1];
+    const int64_t nplanes = ne[2] * ne[3];
+    GGML_ASSERT(ggml_sycl_fits_fastdiv(nplanes));
+    const sycl::uint3 ne2_fd = init_fastdiv_values(std::max<int64_t>(ne[2], 1));
     const size_t  a1 = nba[1], a2 = nba[2], a3 = nba[3];
     const size_t  d1 = nbd[1], d2 = nbd[2], d3 = nbd[3];
     constexpr int WG = 256;
     const int64_t ngx = (ne0 + WG - 1) / WG;
-    stream->parallel_for(sycl::nd_range<2>(sycl::range<2>(nrows, ngx * WG), sycl::range<2>(1, WG)),
-                         [=](sycl::nd_item<2> it) {
-                             const int64_t c = it.get_global_id(1);
+    stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(nplanes, ne1, ngx * WG), sycl::range<3>(1, 1, WG)),
+                         [=](sycl::nd_item<3> it) {
+                             const int64_t c = it.get_global_id(2);
                              if (c >= ne0) {
                                  return;
                              }
-                             const int64_t r  = it.get_global_id(0);
-                             const int64_t i1 = r % ne1;
-                             const int64_t i2 = (r / ne1) % ne2;
-                             const int64_t i3 = r / (ne1 * ne2);
+                             const sycl::uint2 i32 = fast_div_modulo((uint32_t) it.get_group(0), ne2_fd);
+                             const int64_t     i1  = it.get_group(1);
+                             const int64_t     i2  = i32.y();
+                             const int64_t     i3  = i32.x();
+                             const int64_t     r   = it.get_group(0) * ne1 + i1;
                              const TA x = *(const TA *) (a + i1 * a1 + i2 * a2 + i3 * a3 + c * sizeof(TA));
                              const float m = kq_mask_bit(bits, rbyte, r, c) ? 0.0f : -INFINITY;
                              *(TD *) (d + i1 * d1 + i2 * d2 + i3 * d3 + c * sizeof(TD)) = (TD) ((float) x + m);
@@ -290,6 +271,11 @@ static void kq_mask_unpack_launch(const char * bits, TD * y, int64_t ne0, int64_
                              const int64_t r = it.get_global_id(0);
                              y[r * ne0 + c]  = (TD) (kq_mask_bit(bits, rbyte, r, c) ? 0.0f : -INFINITY);
                          });
+}
+
+void ggml_sycl_kq_mask_to_f16(const void * vbits, sycl::half * y, int64_t ne0, int64_t nrows,
+                              queue_ptr stream) {
+    kq_mask_unpack_launch((const char *) vbits, y, ne0, nrows, ggml_sycl_kq_mask_row_bytes(ne0), stream);
 }
 
 // the CPY dst when `src` is the whole packed mask and the copy is one this kernel covers

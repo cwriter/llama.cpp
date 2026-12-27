@@ -190,27 +190,23 @@ static void concat_T_sycl_non_cont(
   const int64_t block_ne0 = ne0_pad < SYCL_CONCAT_BLOCK_SIZE ? ne0_pad : (int64_t) SYCL_CONCAT_BLOCK_SIZE;
   sycl::range<3> blockDim(1, 1, block_ne0);
 
+  // src1 starts at the end of src0 along dim: shift its base once instead of its index per element
+  const uint64_t src1_shift = dim == 0 ? ne00 * nb10 : (dim == 1 ? ne01 * nb11 : (dim == 2 ? ne02 * nb12 : ne03 * nb13));
+
   stream->parallel_for(sycl::nd_range<3>(gridDim * blockDim, blockDim), [=](sycl::nd_item<3> item_ct1) {
       int64_t i3 = item_ct1.get_group(0);
       int64_t i2 = item_ct1.get_group(1);
       int64_t i1 = item_ct1.get_group(2);
 
-      int64_t o[4] = { 0, 0, 0, 0 };
-      o[dim]       = dim == 0 ? ne00 : (dim == 1 ? ne01 : (dim == 2 ? ne02 : ne03));
-
-      const T * x;
+      const bool   in_src0 = i1 < ne01 && i2 < ne02 && i3 < ne03;
+      const char * row0    = src0 + i3 * nb03 + i2 * nb02 + i1 * nb01;
+      const char * row1    = src1 + (i3 * nb13 + i2 * nb12 + i1 * nb11 - src1_shift);
+      char *       row     = dst + i3 * nb3 + i2 * nb2 + i1 * nb1;
 
       for (int i0 = item_ct1.get_local_id(2); i0 < ne0; i0 += item_ct1.get_local_range(2)) {
-          if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
-              x = (const T *) (src0 + (i3) *nb03 + (i2) *nb02 + (i1) *nb01 + (i0) *nb00);
-          } else {
-              x = (const T *) (src1 + (i3 - o[3]) * nb13 + (i2 - o[2]) * nb12 + (i1 - o[1]) * nb11 +
-                                   (i0 - o[0]) * nb10);
-          }
+          const T * x = (const T *) (in_src0 && i0 < ne00 ? row0 + i0 * nb00 : row1 + i0 * nb10);
 
-          T *y = (T *)(dst + i3 * nb3 + i2 * nb2 + i1 * nb1 + i0 * nb0);
-
-          *y = *x;
+          *(T *) (row + i0 * nb0) = *x;
       }
   });
 }

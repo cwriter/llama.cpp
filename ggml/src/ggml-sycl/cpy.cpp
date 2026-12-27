@@ -152,10 +152,47 @@ static void cpy_1_bf16_f8_e4m3(const char * cxi, char * cdsti) {
 }
 #endif
 
+// a tensor dim with its fastdiv constants. The copies index with int, so every dividend is below 2^31
+struct cpy_dim {
+    sycl::uint3 fd;
+    cpy_dim(int64_t ne) : fd(init_fastdiv_values(std::max<int64_t>(ne, 1))) {}
+};
+
+// indices of element i of the flattened tensor, x the innermost
+static __dpct_inline__ sycl::int4 cpy_unravel(int i, const cpy_dim & ne0, const cpy_dim & ne1, const cpy_dim & ne2) {
+    const sycl::uint2 d0 = fast_div_modulo((uint32_t) i, ne0.fd);
+    const sycl::uint2 d1 = fast_div_modulo(d0.x(), ne1.fd);
+    const sycl::uint2 d2 = fast_div_modulo(d1.x(), ne2.fd);
+    return sycl::int4(d0.y(), d1.y(), d2.y(), d2.x());
+}
+
+// byte offset of those indices, nb0 is the size of a block of qk values
+static __dpct_inline__ int64_t cpy_offset(const sycl::int4 & i, int qk, int nb0, int nb1, int nb2, int nb3) {
+    return (int64_t) (i.x() / qk) * nb0 + (int64_t) i.y() * nb1 + (int64_t) i.z() * nb2 + (int64_t) i.w() * nb3;
+}
+
+// cpy_blck_f32_q8_0() with the values read once and the block, 2 B aligned, written as shorts
+static void cpy_blck_f32_q8_0_wide(const char * cxi, char * cdsti) {
+    float xf[QK8_0];
+#pragma unroll
+    for (int j = 0; j < QK8_0; ++j) {
+        xf[j] = ((const float *) cxi)[j];
+    }
+    block_q8_0 b;
+    cpy_blck_f32_q8_0((const char *) xf, (char *) &b);
+
+    block_q8_0 * dsti = (block_q8_0 *) cdsti;
+    dsti->d           = b.d;
+#pragma unroll
+    for (int j = 0; j < QK8_0; j += 2) {
+        *(uint16_t *) (dsti->qs + j) = (uint16_t) ((uint8_t) b.qs[j] | (uint8_t) b.qs[j + 1] << 8);
+    }
+}
+
 template <cpy_kernel_t cpy_1>
-static void cpy_f32_f16(const char * cx, char * cdst, const int ne, const int ne00, const int ne01, const int ne02,
-                        const int nb00, const int nb01, const int nb02, const int nb03, const int ne10, const int ne11,
-                        const int ne12, const int nb10, const int nb11, const int nb12, const int nb13,
+static void cpy_f32_f16(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01, const cpy_dim ne02,
+                        const int nb00, const int nb01, const int nb02, const int nb03, const cpy_dim ne10, const cpy_dim ne11,
+                        const cpy_dim ne12, const int nb10, const int nb11, const int nb12, const int nb13,
                         const sycl::nd_item<3> & item_ct1) {
     const int i = item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2);
 
@@ -165,17 +202,11 @@ static void cpy_f32_f16(const char * cx, char * cdst, const int ne, const int ne
 
     // determine indices i02/i12, i01/i11, i00/i10 as a function of index i of flattened tensor
     // then combine those indices with the corresponding byte offsets to get the total offsets
-    const int i03      = i / (ne00 * ne01 * ne02);
-    const int i02      = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01      = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00      = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-    const int x_offset = i00 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
+    const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
+    const int64_t x_offset = cpy_offset(i0, 1, nb00, nb01, nb02, nb03);
 
-    const int i13        = i / (ne10 * ne11 * ne12);
-    const int i12        = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11        = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10        = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-    const int dst_offset = i10 * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
+    const int64_t dst_offset = cpy_offset(i1, 1, nb10, nb11, nb12, nb13);
 
     cpy_1(cx + x_offset, cdst + dst_offset);
 }
@@ -230,9 +261,9 @@ template <dequantize_kernel_t dequant, int qk> static void cpy_blck_q_f32(const 
 
 
 template <typename T, int qk>
-static void cpy_q_q(const char * cx, char * cdst, const int ne, const int ne00, const int ne01, const int ne02,
-                      const int nb00, const int nb01, const int nb02, const int nb03, const int ne10, const int ne11,
-                      const int ne12, const int nb10, const int nb11, const int nb12, const int nb13,
+static void cpy_q_q(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01, const cpy_dim ne02,
+                      const int nb00, const int nb01, const int nb02, const int nb03, const cpy_dim ne10, const cpy_dim ne11,
+                      const cpy_dim ne12, const int nb10, const int nb11, const int nb12, const int nb13,
                       const sycl::nd_item<3> & item_ct1) {
     const int i = (item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2)) * qk;
 
@@ -240,26 +271,20 @@ static void cpy_q_q(const char * cx, char * cdst, const int ne, const int ne00, 
         return;
     }
 
-    const int i03      = i / (ne00 * ne01 * ne02);
-    const int i02      = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01      = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00      = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-    const int x_offset = (i00 / qk) * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
+    const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
+    const int64_t x_offset = cpy_offset(i0, qk, nb00, nb01, nb02, nb03);
 
 
-    const int i13        = i / (ne10 * ne11 * ne12);
-    const int i12        = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11        = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10        = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-    const int dst_offset = (i10 / qk) * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
+    const int64_t dst_offset = cpy_offset(i1, qk, nb10, nb11, nb12, nb13);
 
     cpy_blck_q_q<T>(cx + x_offset, cdst + dst_offset);
 }
 
 template <cpy_kernel_t cpy_blck, int qk>
-static void cpy_f32_q(const char * cx, char * cdst, const int ne, const int ne00, const int ne01, const int ne02,
-                      const int nb00, const int nb01, const int nb02, const int nb03, const int ne10, const int ne11,
-                      const int ne12, const int nb10, const int nb11, const int nb12, const int nb13,
+static void cpy_f32_q(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01, const cpy_dim ne02,
+                      const int nb00, const int nb01, const int nb02, const int nb03, const cpy_dim ne10, const cpy_dim ne11,
+                      const cpy_dim ne12, const int nb10, const int nb11, const int nb12, const int nb13,
                       const sycl::nd_item<3> & item_ct1) {
     const int i = (item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2)) * qk;
 
@@ -268,25 +293,19 @@ static void cpy_f32_q(const char * cx, char * cdst, const int ne, const int ne00
     }
 
 
-    const int i03      = i / (ne00 * ne01 * ne02);
-    const int i02      = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01      = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00      = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-    const int x_offset = i00 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
+    const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
+    const int64_t x_offset = cpy_offset(i0, 1, nb00, nb01, nb02, nb03);
 
-    const int i13        = i / (ne10 * ne11 * ne12);
-    const int i12        = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11        = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10        = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-    const int dst_offset = (i10 / qk) * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
+    const int64_t dst_offset = cpy_offset(i1, qk, nb10, nb11, nb12, nb13);
 
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
 
 template <cpy_kernel_t cpy_blck, int qk>
-static void cpy_q_f32(const char * cx, char * cdst, const int ne, const int ne00, const int ne01, const int ne02,
-                      const int nb00, const int nb01, const int nb02, const int nb03, const int ne10, const int ne11,
-                      const int ne12, const int nb10, const int nb11, const int nb12, const int nb13,
+static void cpy_q_f32(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01, const cpy_dim ne02,
+                      const int nb00, const int nb01, const int nb02, const int nb03, const cpy_dim ne10, const cpy_dim ne11,
+                      const cpy_dim ne12, const int nb10, const int nb11, const int nb12, const int nb13,
                       const sycl::nd_item<3> & item_ct1) {
     const int i = (item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2)) * qk;
 
@@ -294,24 +313,18 @@ static void cpy_q_f32(const char * cx, char * cdst, const int ne, const int ne00
         return;
     }
 
-    const int i03      = i / (ne00 * ne01 * ne02);
-    const int i02      = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01      = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00      = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-    const int x_offset = (i00 / qk) * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
+    const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
+    const int64_t x_offset = cpy_offset(i0, qk, nb00, nb01, nb02, nb03);
 
-    const int i13        = i / (ne10 * ne11 * ne12);
-    const int i12        = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11        = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10        = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-    const int dst_offset = i10 * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
+    const int64_t dst_offset = cpy_offset(i1, 1, nb10, nb11, nb12, nb13);
 
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
 
-static void ggml_cpy_f16_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f16_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -327,9 +340,9 @@ static void ggml_cpy_f16_f32_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
-static void ggml_cpy_f32_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -381,9 +394,9 @@ static void ggml_cpy_transpose_sycl(const char * cx, char * cdst, const int64_t 
     });
 }
 
-static void ggml_cpy_f32_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_f16_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -399,9 +412,9 @@ static void ggml_cpy_f32_f16_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
-static void ggml_cpy_f32_i32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_i32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -415,9 +428,9 @@ static void ggml_cpy_f32_i32_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
-static void ggml_cpy_i32_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_i32_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -431,9 +444,9 @@ static void ggml_cpy_i32_f32_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
-static void ggml_cpy_f8_e4m3_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                          const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                          const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f8_e4m3_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                          const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                          const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                           const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -447,9 +460,9 @@ static void ggml_cpy_f8_e4m3_f8_e4m3_sycl(const char * cx, char * cdst, const in
     }
 }
 
-static void ggml_cpy_f8_e4m3_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f8_e4m3_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                      const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                      const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                       const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -463,9 +476,9 @@ static void ggml_cpy_f8_e4m3_f32_sycl(const char * cx, char * cdst, const int ne
     }
 }
 
-static void ggml_cpy_f32_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                      const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                      const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                       const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -479,9 +492,9 @@ static void ggml_cpy_f32_f8_e4m3_sycl(const char * cx, char * cdst, const int ne
     }
 }
 
-static void ggml_cpy_f8_e4m3_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f8_e4m3_f16_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                      const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                      const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                       const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -497,9 +510,9 @@ static void ggml_cpy_f8_e4m3_f16_sycl(const char * cx, char * cdst, const int ne
     }
 }
 
-static void ggml_cpy_f16_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                      const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                      const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f16_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                      const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                      const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                       const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -515,23 +528,23 @@ static void ggml_cpy_f16_f8_e4m3_sycl(const char * cx, char * cdst, const int ne
     }
 }
 
-static void ggml_cpy_f32_q8_0_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_q8_0_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK8_0 == 0);
     const int num_blocks = ceil_div(ne / QK8_0, SYCL_CPY_BLOCK_SIZE);
     stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE),
                                            sycl::range<3>(1, 1, SYCL_CPY_BLOCK_SIZE)),
                          [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]]{
-                             cpy_f32_q<cpy_blck_f32_q8_0, QK8_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
+                             cpy_f32_q<cpy_blck_f32_q8_0_wide, QK8_0>(cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03,
                                                                  ne10, ne11, ne12, nb10, nb11, nb12, nb13, item_ct1);
                          });
 }
 
-static void ggml_cpy_q8_0_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q8_0_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK8_0 == 0);
     const int num_blocks = ceil_div(ne / QK8_0, SYCL_CPY_BLOCK_SIZE);
@@ -550,31 +563,25 @@ static void ggml_cpy_q8_0_f32_sycl(const char * cx, char * cdst, const int ne, c
 // as a row base plus an element index instead, and leave the f32 side an ordinary flat offset.
 // Only the quantized side changes; the index arithmetic is the canonical kernels' verbatim.
 
-static void cpy_f32_q8_0_soa(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                             const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                             const int ne10, const int ne11, const int ne12, const int nb11, const int nb12,
+static void cpy_f32_q8_0_soa(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                             const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                             const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb11, const int nb12,
                              const int nb13, const sycl::nd_item<3> & item_ct1) {
     const int i = (item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2)) * QK8_0;
     if (i >= ne) {
         return;
     }
 
-    const int i03      = i / (ne00 * ne01 * ne02);
-    const int i02      = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01      = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00      = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-    const int x_offset = i00 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
+    const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
+    const int64_t x_offset = cpy_offset(i0, 1, nb00, nb01, nb02, nb03);
 
-    const int i13 = i / (ne10 * ne11 * ne12);
-    const int i12 = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11 = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10 = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
+    const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
 
     // nb10 is deliberately unused: the offset within the row is the layout's to decide
-    char * row_base = cdst + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    char * row_base = cdst + cpy_offset(i1, 1, 0, nb11, nb12, nb13);
     size_t span_off;
     int    iblk;
-    ggml_sycl_q8_0_locate<GGML_SYCL_LAYOUT_SOA_SPAN>(i10, span_off, iblk);
+    ggml_sycl_q8_0_locate<GGML_SYCL_LAYOUT_SOA_SPAN>(i1.x(), span_off, iblk);
     char * span = row_base + span_off;
 
     const float * xi   = (const float *) (cx + x_offset);
@@ -592,32 +599,26 @@ static void cpy_f32_q8_0_soa(const char * cx, char * cdst, const int ne, const i
     ggml_sycl_q8_0_soa_set_d(span, iblk, d);
 }
 
-static void cpy_q8_0_soa_f32(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                             const int ne02, const int nb01, const int nb02, const int nb03, const int ne10,
-                             const int ne11, const int ne12, const int nb10, const int nb11, const int nb12,
+static void cpy_q8_0_soa_f32(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                             const cpy_dim ne02, const int nb01, const int nb02, const int nb03, const cpy_dim ne10,
+                             const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11, const int nb12,
                              const int nb13, const sycl::nd_item<3> & item_ct1) {
     const int i = (item_ct1.get_local_range(2) * item_ct1.get_group(2) + item_ct1.get_local_id(2)) * QK8_0;
     if (i >= ne) {
         return;
     }
 
-    const int i03 = i / (ne00 * ne01 * ne02);
-    const int i02 = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-    const int i01 = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-    const int i00 = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
+    const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
 
     // nb00 is deliberately unused, as above
-    const char * row_base = cx + i01 * nb01 + i02 * nb02 + i03 * nb03;
+    const char * row_base = cx + cpy_offset(i0, 1, 0, nb01, nb02, nb03);
     size_t       span_off;
     int          iblk;
-    ggml_sycl_q8_0_locate<GGML_SYCL_LAYOUT_SOA_SPAN>(i00, span_off, iblk);
+    ggml_sycl_q8_0_locate<GGML_SYCL_LAYOUT_SOA_SPAN>(i0.x(), span_off, iblk);
     const char * span = row_base + span_off;
 
-    const int i13        = i / (ne10 * ne11 * ne12);
-    const int i12        = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-    const int i11        = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-    const int i10        = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-    const int dst_offset = i10 * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+    const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
+    const int64_t dst_offset = cpy_offset(i1, 1, nb10, nb11, nb12, nb13);
 
     using A = ggml_sycl_q8_0_access<GGML_SYCL_LAYOUT_SOA_SPAN>;
     const int8_t * qs    = A::qs(span, iblk);
@@ -628,9 +629,9 @@ static void cpy_q8_0_soa_f32(const char * cx, char * cdst, const int ne, const i
     }
 }
 
-static void ggml_cpy_f32_q8_0_soa_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                       const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                       const int ne10, const int ne11, const int ne12, const int nb11, const int nb12,
+static void ggml_cpy_f32_q8_0_soa_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                       const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                       const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb11, const int nb12,
                                        const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK8_0 == 0);
     const int num_blocks = ceil_div(ne / QK8_0, SYCL_CPY_BLOCK_SIZE);
@@ -642,9 +643,9 @@ static void ggml_cpy_f32_q8_0_soa_sycl(const char * cx, char * cdst, const int n
                          });
 }
 
-static void ggml_cpy_q8_0_soa_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                       const int ne02, const int nb01, const int nb02, const int nb03, const int ne10,
-                                       const int ne11, const int ne12, const int nb10, const int nb11, const int nb12,
+static void ggml_cpy_q8_0_soa_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                       const cpy_dim ne02, const int nb01, const int nb02, const int nb03, const cpy_dim ne10,
+                                       const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11, const int nb12,
                                        const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK8_0 == 0);
     const int num_blocks = ceil_div(ne / QK8_0, SYCL_CPY_BLOCK_SIZE);
@@ -656,9 +657,9 @@ static void ggml_cpy_q8_0_soa_f32_sycl(const char * cx, char * cdst, const int n
                          });
 }
 
-static void ggml_cpy_q2_0_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q2_0_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK2_0 == 0);
     const int num_blocks = ceil_div(ne / QK2_0, SYCL_CPY_BLOCK_SIZE);
@@ -671,9 +672,9 @@ static void ggml_cpy_q2_0_f32_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_f32_q4_0_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_q4_0_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK4_0 == 0);
     const int num_blocks = ceil_div(ne / QK4_0, SYCL_CPY_BLOCK_SIZE);
@@ -685,9 +686,9 @@ static void ggml_cpy_f32_q4_0_sycl(const char * cx, char * cdst, const int ne, c
                          });
 }
 
-static void ggml_cpy_q4_0_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q4_0_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK4_0 == 0);
     const int num_blocks = ceil_div(ne / QK4_0, SYCL_CPY_BLOCK_SIZE);
@@ -701,9 +702,9 @@ static void ggml_cpy_q4_0_f32_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_f32_q4_1_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_q4_1_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK4_1 == 0);
     const int num_blocks = ceil_div(ne / QK4_1, SYCL_CPY_BLOCK_SIZE);
@@ -715,9 +716,9 @@ static void ggml_cpy_f32_q4_1_sycl(const char * cx, char * cdst, const int ne, c
                          });
 }
 
-static void ggml_cpy_q4_1_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q4_1_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK4_1 == 0);
     const int num_blocks = ceil_div(ne / QK4_1, SYCL_CPY_BLOCK_SIZE);
@@ -731,9 +732,9 @@ static void ggml_cpy_q4_1_f32_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_f32_q5_0_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_q5_0_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK5_0 == 0);
     const int num_blocks = ceil_div(ne / QK5_0, SYCL_CPY_BLOCK_SIZE);
@@ -745,9 +746,9 @@ static void ggml_cpy_f32_q5_0_sycl(const char * cx, char * cdst, const int ne, c
                          });
 }
 
-static void ggml_cpy_q5_0_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q5_0_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK5_0 == 0);
     const int num_blocks = ceil_div(ne / QK5_0, SYCL_CPY_BLOCK_SIZE);
@@ -761,9 +762,9 @@ static void ggml_cpy_q5_0_f32_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_f32_q5_1_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_q5_1_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK5_1 == 0);
     const int num_blocks = ceil_div(ne / QK5_1, SYCL_CPY_BLOCK_SIZE);
@@ -775,9 +776,9 @@ static void ggml_cpy_f32_q5_1_sycl(const char * cx, char * cdst, const int ne, c
                          });
 }
 
-static void ggml_cpy_q5_1_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q5_1_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK5_1 == 0);
     const int num_blocks = ceil_div(ne / QK5_1, SYCL_CPY_BLOCK_SIZE);
@@ -791,9 +792,9 @@ static void ggml_cpy_q5_1_f32_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_mxfp4_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                    const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                    const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_mxfp4_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                    const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                    const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                     const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_MXFP4 == 0);
     const int num_blocks = ceil_div(ne / QK_MXFP4, SYCL_CPY_BLOCK_SIZE);
@@ -807,9 +808,9 @@ static void ggml_cpy_mxfp4_f32_sycl(const char * cx, char * cdst, const int ne, 
         });
 }
 
-static void ggml_cpy_f32_iq4_nl_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                     const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                     const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_iq4_nl_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                     const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                     const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                      const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK4_NL == 0);
     const int num_blocks = ceil_div(ne / QK4_NL, SYCL_CPY_BLOCK_SIZE);
@@ -855,9 +856,9 @@ static void cpy_blck_f16_q5_0(const char * cxi, char * cdsti) {
     cpy_blck_f32_q5_0((const char *) xf, cdsti);
 }
 
-static void ggml_cpy_f16_q4_0_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f16_q4_0_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK4_0 == 0);
     const int num_blocks = ceil_div(ne / QK4_0, SYCL_CPY_BLOCK_SIZE);
@@ -870,9 +871,9 @@ static void ggml_cpy_f16_q4_0_sycl(const char * cx, char * cdst, const int ne, c
                          });
 }
 
-static void ggml_cpy_f16_q4_1_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f16_q4_1_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK4_1 == 0);
     const int num_blocks = ceil_div(ne / QK4_1, SYCL_CPY_BLOCK_SIZE);
@@ -885,9 +886,9 @@ static void ggml_cpy_f16_q4_1_sycl(const char * cx, char * cdst, const int ne, c
                          });
 }
 
-static void ggml_cpy_f16_q5_0_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f16_q5_0_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK5_0 == 0);
     const int num_blocks = ceil_div(ne / QK5_0, SYCL_CPY_BLOCK_SIZE);
@@ -1096,9 +1097,9 @@ static void ggml_sycl_quantize_rows_sycl(const char * cx, char * cdst, const ggm
     }
 }
 
-static void ggml_cpy_f16_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f16_f16_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -1114,9 +1115,9 @@ static void ggml_cpy_f16_f16_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
-static void ggml_cpy_i16_i16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_i16_i16_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -1133,9 +1134,9 @@ static void ggml_cpy_i16_i16_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
-static void ggml_cpy_i32_i32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_i32_i32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     {
@@ -1152,9 +1153,9 @@ static void ggml_cpy_i32_i32_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
-static void ggml_cpy_q8_0_q8_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q8_0_q8_0(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK8_0 == 0);
     const int num_blocks = ceil_div(ne / QK8_0, SYCL_CPY_BLOCK_SIZE);
@@ -1167,9 +1168,9 @@ static void ggml_cpy_q8_0_q8_0(const char * cx, char * cdst, const int ne, const
 }
 
 
-static void ggml_cpy_q5_0_q5_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q5_0_q5_0(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK5_0 == 0);
     const int num_blocks = ceil_div(ne / QK5_0, SYCL_CPY_BLOCK_SIZE);
@@ -1182,9 +1183,9 @@ static void ggml_cpy_q5_0_q5_0(const char * cx, char * cdst, const int ne, const
 }
 
 
-static void ggml_cpy_q5_1_q5_1(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q5_1_q5_1(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK5_1 == 0);
     const int num_blocks = ceil_div(ne / QK5_1, SYCL_CPY_BLOCK_SIZE);
@@ -1198,9 +1199,9 @@ static void ggml_cpy_q5_1_q5_1(const char * cx, char * cdst, const int ne, const
 }
 
 
-static void ggml_cpy_q4_0_q4_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q4_0_q4_0(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK4_0 == 0);
     const int num_blocks = ceil_div(ne / QK4_0, SYCL_CPY_BLOCK_SIZE);
@@ -1212,9 +1213,9 @@ static void ggml_cpy_q4_0_q4_0(const char * cx, char * cdst, const int ne, const
 }
 
 
-static void ggml_cpy_q4_1_q4_1(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q4_1_q4_1(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
 
     GGML_ASSERT(ne % QK4_1 == 0);
@@ -1226,9 +1227,9 @@ static void ggml_cpy_q4_1_q4_1(const char * cx, char * cdst, const int ne, const
         });
 }
 
-static void ggml_cpy_q1_0_q1_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q1_0_q1_0(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK1_0 == 0);
     const int num_blocks = ceil_div(ne / QK1_0, SYCL_CPY_BLOCK_SIZE);
@@ -1239,9 +1240,9 @@ static void ggml_cpy_q1_0_q1_0(const char * cx, char * cdst, const int ne, const
         });
 }
 
-static void ggml_cpy_q2_0_q2_0(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q2_0_q2_0(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK2_0 == 0);
     const int num_blocks = ceil_div(ne / QK2_0, SYCL_CPY_BLOCK_SIZE);
@@ -1252,9 +1253,9 @@ static void ggml_cpy_q2_0_q2_0(const char * cx, char * cdst, const int ne, const
         });
 }
 
-static void ggml_cpy_mxfp4_mxfp4(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_mxfp4_mxfp4(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_MXFP4 == 0);
     const int num_blocks = ceil_div(ne / QK_MXFP4, SYCL_CPY_BLOCK_SIZE);
@@ -1265,9 +1266,9 @@ static void ggml_cpy_mxfp4_mxfp4(const char * cx, char * cdst, const int ne, con
         });
 }
 
-static void ggml_cpy_nvfp4_nvfp4(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_nvfp4_nvfp4(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_NVFP4 == 0);
     const int num_blocks = ceil_div(ne / QK_NVFP4, SYCL_CPY_BLOCK_SIZE);
@@ -1278,9 +1279,9 @@ static void ggml_cpy_nvfp4_nvfp4(const char * cx, char * cdst, const int ne, con
         });
 }
 
-static void ggml_cpy_q2_K_q2_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q2_K_q2_K(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1291,9 +1292,9 @@ static void ggml_cpy_q2_K_q2_K(const char * cx, char * cdst, const int ne, const
         });
 }
 
-static void ggml_cpy_q3_K_q3_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q3_K_q3_K(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1304,9 +1305,9 @@ static void ggml_cpy_q3_K_q3_K(const char * cx, char * cdst, const int ne, const
         });
 }
 
-static void ggml_cpy_q4_K_q4_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q4_K_q4_K(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1317,9 +1318,9 @@ static void ggml_cpy_q4_K_q4_K(const char * cx, char * cdst, const int ne, const
         });
 }
 
-static void ggml_cpy_q5_K_q5_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q5_K_q5_K(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1330,9 +1331,9 @@ static void ggml_cpy_q5_K_q5_K(const char * cx, char * cdst, const int ne, const
         });
 }
 
-static void ggml_cpy_q6_K_q6_K(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_q6_K_q6_K(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1343,9 +1344,9 @@ static void ggml_cpy_q6_K_q6_K(const char * cx, char * cdst, const int ne, const
         });
 }
 
-static void ggml_cpy_iq2_xxs_iq2_xxs(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_iq2_xxs_iq2_xxs(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1356,9 +1357,9 @@ static void ggml_cpy_iq2_xxs_iq2_xxs(const char * cx, char * cdst, const int ne,
         });
 }
 
-static void ggml_cpy_iq2_xs_iq2_xs(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_iq2_xs_iq2_xs(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1369,9 +1370,9 @@ static void ggml_cpy_iq2_xs_iq2_xs(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_iq2_s_iq2_s(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_iq2_s_iq2_s(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1382,9 +1383,9 @@ static void ggml_cpy_iq2_s_iq2_s(const char * cx, char * cdst, const int ne, con
         });
 }
 
-static void ggml_cpy_iq3_xxs_iq3_xxs(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_iq3_xxs_iq3_xxs(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1395,9 +1396,9 @@ static void ggml_cpy_iq3_xxs_iq3_xxs(const char * cx, char * cdst, const int ne,
         });
 }
 
-static void ggml_cpy_iq1_s_iq1_s(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_iq1_s_iq1_s(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1408,9 +1409,9 @@ static void ggml_cpy_iq1_s_iq1_s(const char * cx, char * cdst, const int ne, con
         });
 }
 
-static void ggml_cpy_iq1_m_iq1_m(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_iq1_m_iq1_m(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1421,9 +1422,9 @@ static void ggml_cpy_iq1_m_iq1_m(const char * cx, char * cdst, const int ne, con
         });
 }
 
-static void ggml_cpy_iq4_nl_iq4_nl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_iq4_nl_iq4_nl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK4_NL == 0);
     const int num_blocks = ceil_div(ne / QK4_NL, SYCL_CPY_BLOCK_SIZE);
@@ -1434,9 +1435,9 @@ static void ggml_cpy_iq4_nl_iq4_nl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_iq3_s_iq3_s(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_iq3_s_iq3_s(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1447,9 +1448,9 @@ static void ggml_cpy_iq3_s_iq3_s(const char * cx, char * cdst, const int ne, con
         });
 }
 
-static void ggml_cpy_iq4_xs_iq4_xs(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                   const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                   const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_iq4_xs_iq4_xs(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                   const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                   const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                    const int nb12, const int nb13, queue_ptr stream) {
     GGML_ASSERT(ne % QK_K == 0);
     const int num_blocks = ceil_div(ne / QK_K, SYCL_CPY_BLOCK_SIZE);
@@ -1461,9 +1462,9 @@ static void ggml_cpy_iq4_xs_iq4_xs(const char * cx, char * cdst, const int ne, c
 }
 
 #ifdef GGML_SYCL_HAS_BF16
-static void ggml_cpy_f32_bf16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f32_bf16_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     stream->parallel_for(
@@ -1475,9 +1476,9 @@ static void ggml_cpy_f32_bf16_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_bf16_f32_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_bf16_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     stream->parallel_for(
@@ -1489,9 +1490,9 @@ static void ggml_cpy_bf16_f32_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_bf16_bf16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_bf16_bf16_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     stream->parallel_for(
@@ -1503,9 +1504,9 @@ static void ggml_cpy_bf16_bf16_sycl(const char * cx, char * cdst, const int ne, 
         });
 }
 
-static void ggml_cpy_f16_bf16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f16_bf16_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     stream->parallel_for(
@@ -1517,9 +1518,9 @@ static void ggml_cpy_f16_bf16_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_bf16_f16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                  const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                  const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_bf16_f16_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                  const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                  const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                   const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     stream->parallel_for(
@@ -1531,9 +1532,9 @@ static void ggml_cpy_bf16_f16_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-static void ggml_cpy_f8_e4m3_bf16_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                       const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                       const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_f8_e4m3_bf16_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                       const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                       const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                        const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     stream->parallel_for(
@@ -1545,9 +1546,9 @@ static void ggml_cpy_f8_e4m3_bf16_sycl(const char * cx, char * cdst, const int n
         });
 }
 
-static void ggml_cpy_bf16_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const int ne00, const int ne01,
-                                       const int ne02, const int nb00, const int nb01, const int nb02, const int nb03,
-                                       const int ne10, const int ne11, const int ne12, const int nb10, const int nb11,
+static void ggml_cpy_bf16_f8_e4m3_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
+                                       const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
+                                       const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
                                        const int nb12, const int nb13, queue_ptr stream) {
     const int num_blocks = (ne + SYCL_CPY_BLOCK_SIZE - 1) / SYCL_CPY_BLOCK_SIZE;
     stream->parallel_for(

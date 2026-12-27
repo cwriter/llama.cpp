@@ -12,33 +12,42 @@
 #include "ggml.h"
 #include "ggml-impl.h"
 
+// fastdiv constants of the dims of one tensor. The kernels index with int, so every dividend is below 2^31
+struct bcast_fastdiv {
+    sycl::uint3 ne0;
+    sycl::uint3 ne1;
+    sycl::uint3 ne2;
+    sycl::uint3 ne3;
+
+    explicit bcast_fastdiv(const int64_t ne[4]) :
+        ne0(init_fastdiv_values(ne[0])), ne1(init_fastdiv_values(ne[1])),
+        ne2(init_fastdiv_values(ne[2])), ne3(init_fastdiv_values(ne[3])) {}
+};
+
 template<float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t>
 static void k_bin_bcast(const src0_t * src0, const src1_t * src1, dst_t * dst,
         int ne0, int ne1, int ne2, int ne3,
-        int ne11, int ne12, int ne13,
         /*int s0, */ int s1,  int s2,  int s3,
         int s00, int s01, int s02, int s03,
         int s10, int s11, int s12, int s13,
-        const sycl::uint3 ne10_fd,
+        const bcast_fastdiv & fd, const bcast_fastdiv & fd1,
         const sycl::nd_item<3> &item_ct1) {
     const int i0s = item_ct1.get_local_range(2) * item_ct1.get_group(2) +
                     item_ct1.get_local_id(2);
     const int i1 = (item_ct1.get_local_range(1) * item_ct1.get_group(1) +
                     item_ct1.get_local_id(1));
-    const int i2 = (item_ct1.get_local_range(0) * item_ct1.get_group(0) +
-                    item_ct1.get_local_id(0)) /
-                   ne3;
-    const int i3 = (item_ct1.get_local_range(0) * item_ct1.get_group(0) +
-                    item_ct1.get_local_id(0)) %
-                   ne3;
+    const sycl::uint2 i2_i3 = fast_div_modulo((uint32_t) (item_ct1.get_local_range(0) * item_ct1.get_group(0) +
+                                                        item_ct1.get_local_id(0)), fd.ne3);
+    const int i2 = i2_i3.x();
+    const int i3 = i2_i3.y();
 
     if (i0s >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
         return;
     }
 
-    const int i11 = i1 % ne11;
-    const int i12 = i2 % ne12;
-    const int i13 = i3 % ne13;
+    const int i11 = (int) fastmodulo((uint32_t) i1, fd1.ne1);
+    const int i12 = (int) fastmodulo((uint32_t) i2, fd1.ne2);
+    const int i13 = (int) fastmodulo((uint32_t) i3, fd1.ne3);
 
     const size_t i_src0 =  i3*s03 +  i2*s02 +  i1*s01;
     const size_t i_src1 = i13*s13 + i12*s12 + i11*s11;
@@ -50,7 +59,7 @@ static void k_bin_bcast(const src0_t * src0, const src1_t * src1, dst_t * dst,
 
     for (int i0 = i0s; i0 < ne0;
          i0 += item_ct1.get_local_range(2) * item_ct1.get_group_range(2)) {
-        const int i10 = (int) fast_div_modulo((uint32_t) i0, ne10_fd).y();
+        const int i10 = (int) fastmodulo((uint32_t) i0, fd1.ne0);
         const float a = src0 ? ggml_sycl_cast<float>(src0_row[i0*s00]) : 0.0f;
         const float b = ggml_sycl_cast<float>(src1_row[i10*s10]);
         dst_row[i0] = ggml_sycl_cast<dst_t>(bin_op(a, b));
@@ -60,28 +69,30 @@ static void k_bin_bcast(const src0_t * src0, const src1_t * src1, dst_t * dst,
 template<float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t>
 static void k_bin_bcast_unravel(const src0_t * src0, const src1_t * src1, dst_t * dst,
         int ne0, int ne1, int ne2, int ne3,
-        int ne11, int ne12, int ne13,
         /*int s0, */ int s1,  int s2,  int s3,
         int s00, int s01, int s02, int s03,
         int s10, int s11, int s12, int s13,
-        const sycl::uint3 ne10_fd,
+        const bcast_fastdiv & fd, const bcast_fastdiv & fd1,
         const sycl::nd_item<3> &item_ct1) {
 
     const int i = item_ct1.get_local_range(2) * item_ct1.get_group(2) +
                   item_ct1.get_local_id(2);
 
-    const int i3 = i/(ne2*ne1*ne0);
-    const int i2 = (i/(ne1*ne0)) % ne2;
-    const int i1 = (i/ne0) % ne1;
-    const int i0 = i % ne0;
+    const sycl::uint2 d0 = fast_div_modulo((uint32_t) i, fd.ne0);
+    const sycl::uint2 d1 = fast_div_modulo(d0.x(), fd.ne1);
+    const sycl::uint2 d2 = fast_div_modulo(d1.x(), fd.ne2);
+    const int i3 = d2.x();
+    const int i2 = d2.y();
+    const int i1 = d1.y();
+    const int i0 = d0.y();
 
     if (i0 >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
         return;
     }
 
-    const int i11 = i1 % ne11;
-    const int i12 = i2 % ne12;
-    const int i13 = i3 % ne13;
+    const int i11 = (int) fastmodulo((uint32_t) i1, fd1.ne1);
+    const int i12 = (int) fastmodulo((uint32_t) i2, fd1.ne2);
+    const int i13 = (int) fastmodulo((uint32_t) i3, fd1.ne3);
 
     const size_t i_src0 =  i3*s03 +  i2*s02 +  i1*s01;
     const size_t i_src1 = i13*s13 + i12*s12 + i11*s11;
@@ -91,7 +102,7 @@ static void k_bin_bcast_unravel(const src0_t * src0, const src1_t * src1, dst_t 
     const src1_t * src1_row = src1 + i_src1;
     dst_t * dst_row = dst + i_dst;
 
-    const int i10 = (int) fast_div_modulo((uint32_t) i0, ne10_fd).y();
+    const int i10 = (int) fastmodulo((uint32_t) i0, fd1.ne0);
     const float a = src0 ? ggml_sycl_cast<float>(src0_row[i0*s00]) : 0.0f;
     const float b = ggml_sycl_cast<float>(src1_row[i10*s10]);
     dst_row[i0] = ggml_sycl_cast<dst_t>(bin_op(a, b));
@@ -157,11 +168,8 @@ struct bin_bcast_sycl {
             int64_t ne2 = cne[2];
             int64_t ne3 = cne[3];
 
-            const sycl::uint3 ne10_fd = init_fastdiv_values((uint32_t) cne1[0]);
-
-            int64_t ne11 = cne1[1];
-            int64_t ne12 = cne1[2];
-            int64_t ne13 = cne1[3];
+            const bcast_fastdiv fd(cne);
+            const bcast_fastdiv fd1(cne1);
 
             size_t nb0 = cnb[0];
             size_t nb1 = cnb[1];
@@ -243,8 +251,8 @@ struct bin_bcast_sycl {
                         [=](sycl::nd_item<3> item_ct1) {
                             k_bin_bcast_unravel<bin_op>(
                                 src0_dd, src1_dd, dst_dd, ne0, ne1, ne2, ne3,
-                                ne11, ne12, ne13, s1, s2, s3, s00, s01, s02,
-                                s03, s10, s11, s12, s13, ne10_fd, item_ct1);
+                                s1, s2, s3, s00, s01, s02,
+                                s03, s10, s11, s12, s13, fd, fd1, item_ct1);
                         });
                 }
             } else {
@@ -261,9 +269,9 @@ struct bin_bcast_sycl {
                     sycl::nd_range<3>(block_nums * block_dims, block_dims),
                     [=](sycl::nd_item<3> item_ct1) {
                         k_bin_bcast<bin_op>(src0_dd, src1_dd, dst_dd, ne0, ne1,
-                                            ne2, ne3, ne11, ne12, ne13,
+                                            ne2, ne3,
                                             s1, s2, s3, s00, s01, s02, s03, s10, s11, s12, s13,
-                                            ne10_fd, item_ct1);
+                                            fd, fd1, item_ct1);
                     });
             }
         }
@@ -402,35 +410,31 @@ template<float (*bin_op)(const float, const float), typename src0_t, typename sr
          typename dst_t, float (*bin_op2)(const float, const float) = bin_op>
 static void k_bin_bcast3(const src0_t * src0, const src1_t * src1, const src2_t * src2, dst_t * dst,
         int ne0, int ne1, int ne2, int ne3,
-        int ne11, int ne12, int ne13,
-        int ne21, int ne22, int ne23,
         int s1, int s2, int s3,
         int s00, int s01, int s02, int s03,
         int s10, int s11, int s12, int s13,
         int s20, int s21, int s22, int s23,
-        const sycl::uint3 ne10_fd, const sycl::uint3 ne20_fd,
+        const bcast_fastdiv & fd, const bcast_fastdiv & fd1, const bcast_fastdiv & fd2,
         const sycl::nd_item<3> & item_ct1) {
     const int i0s = item_ct1.get_local_range(2) * item_ct1.get_group(2) +
                     item_ct1.get_local_id(2);
     const int i1 = (item_ct1.get_local_range(1) * item_ct1.get_group(1) +
                     item_ct1.get_local_id(1));
-    const int i2 = (item_ct1.get_local_range(0) * item_ct1.get_group(0) +
-                    item_ct1.get_local_id(0)) /
-                   ne3;
-    const int i3 = (item_ct1.get_local_range(0) * item_ct1.get_group(0) +
-                    item_ct1.get_local_id(0)) %
-                   ne3;
+    const sycl::uint2 i2_i3 = fast_div_modulo((uint32_t) (item_ct1.get_local_range(0) * item_ct1.get_group(0) +
+                                                        item_ct1.get_local_id(0)), fd.ne3);
+    const int i2 = i2_i3.x();
+    const int i3 = i2_i3.y();
 
     if (i0s >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
         return;
     }
 
-    const int i11 = i1 % ne11;
-    const int i12 = i2 % ne12;
-    const int i13 = i3 % ne13;
-    const int i21 = i1 % ne21;
-    const int i22 = i2 % ne22;
-    const int i23 = i3 % ne23;
+    const int i11 = (int) fastmodulo((uint32_t) i1, fd1.ne1);
+    const int i12 = (int) fastmodulo((uint32_t) i2, fd1.ne2);
+    const int i13 = (int) fastmodulo((uint32_t) i3, fd1.ne3);
+    const int i21 = (int) fastmodulo((uint32_t) i1, fd2.ne1);
+    const int i22 = (int) fastmodulo((uint32_t) i2, fd2.ne2);
+    const int i23 = (int) fastmodulo((uint32_t) i3, fd2.ne3);
 
     const size_t i_src0 = i3 * s03 + i2 * s02 + i1 * s01;
     const size_t i_src1 = i13 * s13 + i12 * s12 + i11 * s11;
@@ -444,8 +448,8 @@ static void k_bin_bcast3(const src0_t * src0, const src1_t * src1, const src2_t 
 
     for (int i0 = i0s; i0 < ne0;
          i0 += item_ct1.get_local_range(2) * item_ct1.get_group_range(2)) {
-        const int   i10 = (int) fast_div_modulo((uint32_t) i0, ne10_fd).y();
-        const int   i20 = (int) fast_div_modulo((uint32_t) i0, ne20_fd).y();
+        const int   i10 = (int) fastmodulo((uint32_t) i0, fd1.ne0);
+        const int   i20 = (int) fastmodulo((uint32_t) i0, fd2.ne0);
         const float acc = bin_op((float) src0_row[i0 * s00], (float) src1_row[i10 * s10]);
         dst_row[i0]     = (dst_t) bin_op2(acc, (float) src2_row[i20 * s20]);
     }
@@ -455,40 +459,41 @@ template<float (*bin_op)(const float, const float), typename src0_t, typename sr
          typename dst_t, float (*bin_op2)(const float, const float) = bin_op>
 static void k_bin_bcast3_unravel(const src0_t * src0, const src1_t * src1, const src2_t * src2, dst_t * dst,
         int ne0, int ne1, int ne2, int ne3,
-        int ne11, int ne12, int ne13,
-        int ne21, int ne22, int ne23,
         int s1, int s2, int s3,
         int s00, int s01, int s02, int s03,
         int s10, int s11, int s12, int s13,
         int s20, int s21, int s22, int s23,
-        const sycl::uint3 ne10_fd, const sycl::uint3 ne20_fd,
+        const bcast_fastdiv & fd, const bcast_fastdiv & fd1, const bcast_fastdiv & fd2,
         const sycl::nd_item<3> & item_ct1) {
     const int i = item_ct1.get_local_range(2) * item_ct1.get_group(2) +
                   item_ct1.get_local_id(2);
 
-    const int i3 = i / (ne2 * ne1 * ne0);
-    const int i2 = (i / (ne1 * ne0)) % ne2;
-    const int i1 = (i / ne0) % ne1;
-    const int i0 = i % ne0;
+    const sycl::uint2 d0 = fast_div_modulo((uint32_t) i, fd.ne0);
+    const sycl::uint2 d1 = fast_div_modulo(d0.x(), fd.ne1);
+    const sycl::uint2 d2 = fast_div_modulo(d1.x(), fd.ne2);
+    const int i3 = d2.x();
+    const int i2 = d2.y();
+    const int i1 = d1.y();
+    const int i0 = d0.y();
 
     if (i0 >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
         return;
     }
 
-    const int i11 = i1 % ne11;
-    const int i12 = i2 % ne12;
-    const int i13 = i3 % ne13;
-    const int i21 = i1 % ne21;
-    const int i22 = i2 % ne22;
-    const int i23 = i3 % ne23;
+    const int i11 = (int) fastmodulo((uint32_t) i1, fd1.ne1);
+    const int i12 = (int) fastmodulo((uint32_t) i2, fd1.ne2);
+    const int i13 = (int) fastmodulo((uint32_t) i3, fd1.ne3);
+    const int i21 = (int) fastmodulo((uint32_t) i1, fd2.ne1);
+    const int i22 = (int) fastmodulo((uint32_t) i2, fd2.ne2);
+    const int i23 = (int) fastmodulo((uint32_t) i3, fd2.ne3);
 
     const size_t i_src0 = i3 * s03 + i2 * s02 + i1 * s01;
     const size_t i_src1 = i13 * s13 + i12 * s12 + i11 * s11;
     const size_t i_src2 = i23 * s23 + i22 * s22 + i21 * s21;
     const size_t i_dst  = i3 * s3 + i2 * s2 + i1 * s1;
 
-    const int   i10 = (int) fast_div_modulo((uint32_t) i0, ne10_fd).y();
-    const int   i20 = (int) fast_div_modulo((uint32_t) i0, ne20_fd).y();
+    const int   i10 = (int) fastmodulo((uint32_t) i0, fd1.ne0);
+    const int   i20 = (int) fastmodulo((uint32_t) i0, fd2.ne0);
     const float acc = bin_op((float) src0[i_src0 + i0 * s00], (float) src1[i_src1 + i10 * s10]);
     dst[i_dst + i0] = (dst_t) bin_op2(acc, (float) src2[i_src2 + i20 * s20]);
 }
@@ -553,16 +558,6 @@ static void launch_bin_bcast3(ggml_backend_sycl_context & ctx, const ggml_tensor
         int64_t ne2 = cne[2];
         int64_t ne3 = cne[3];
 
-        int64_t ne10 = cne1[0];
-        int64_t ne11 = cne1[1];
-        int64_t ne12 = cne1[2];
-        int64_t ne13 = cne1[3];
-
-        int64_t ne20 = cne2[0];
-        int64_t ne21 = cne2[1];
-        int64_t ne22 = cne2[2];
-        int64_t ne23 = cne2[3];
-
         size_t s1 = cnb[1] / sizeof(dst_t);
         size_t s2 = cnb[2] / sizeof(dst_t);
         size_t s3 = cnb[3] / sizeof(dst_t);
@@ -591,8 +586,9 @@ static void launch_bin_bcast3(ggml_backend_sycl_context & ctx, const ggml_tensor
         GGML_ASSERT(cnb2[0] % sizeof(src2_t) == 0 && cnb2[1] % sizeof(src2_t) == 0 && cnb2[2] % sizeof(src2_t) == 0 &&
                     cnb2[3] % sizeof(src2_t) == 0);
 
-        const sycl::uint3 ne10_fd = init_fastdiv_values((uint32_t) ne10);
-        const sycl::uint3 ne20_fd = init_fastdiv_values((uint32_t) ne20);
+        const bcast_fastdiv fd(cne);
+        const bcast_fastdiv fd1(cne1);
+        const bcast_fastdiv fd2(cne2);
 
         const src0_t * src0_dd = (const src0_t *) src0->data;
         const src1_t * src1_dd = (const src1_t *) src1->data;
@@ -623,17 +619,17 @@ static void launch_bin_bcast3(ggml_backend_sycl_context & ctx, const ggml_tensor
                                   sycl::range<3>(1, 1, block_size)),
                 [=](sycl::nd_item<3> item_ct1) {
                     k_bin_bcast3_unravel<bin_op, src0_t, src1_t, src2_t, dst_t, bin_op2>(src0_dd, src1_dd, src2_dd, dst_dd, ne0, ne1, ne2, ne3,
-                                                 ne11, ne12, ne13, ne21, ne22, ne23, s1, s2, s3, s00, s01, s02,
-                                                 s03, s10, s11, s12, s13, s20, s21, s22, s23, ne10_fd, ne20_fd,
+                                                 s1, s2, s3, s00, s01, s02,
+                                                 s03, s10, s11, s12, s13, s20, s21, s22, s23, fd, fd1, fd2,
                                                  item_ct1);
                 });
         } else {
             stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
                                  [=](sycl::nd_item<3> item_ct1) {
                                      k_bin_bcast3<bin_op, src0_t, src1_t, src2_t, dst_t, bin_op2>(src0_dd, src1_dd, src2_dd, dst_dd, ne0, ne1, ne2, ne3,
-                                                          ne11, ne12, ne13, ne21, ne22, ne23, s1, s2, s3, s00,
+                                                          s1, s2, s3, s00,
                                                           s01, s02, s03, s10, s11, s12, s13, s20, s21, s22, s23,
-                                                          ne10_fd, ne20_fd, item_ct1);
+                                                          fd, fd1, fd2, item_ct1);
                                  });
         }
     }

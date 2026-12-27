@@ -18,17 +18,18 @@ static void pad_f32(const float * src, size_t s00, size_t s01, size_t s02, size_
                     const int lp0, const int rp0, const int lp1, const int rp1,
                     const int lp2, const int rp2, const int lp3, const int rp3,
                     const int ne0, const int ne1, const int ne2, const int ne3,
-                    sycl::nd_item<3> item_ct1) {
+                    const sycl::uint3 ne2_fd, sycl::nd_item<3> item_ct1) {
     int i0 = item_ct1.get_local_id(2) +
              item_ct1.get_group(2) * item_ct1.get_local_range(2);
     int i1 = item_ct1.get_group(1);
-    int i2 = item_ct1.get_group(0) % ne2;
-    int i3 = item_ct1.get_group(0) / ne2;
+    const sycl::uint2 i32 = fast_div_modulo((uint32_t) item_ct1.get_group(0), ne2_fd);
+    int i2 = i32.y();
+    int i3 = i32.x();
     if (i0 >= ne0 || i1 >= ne1 || i2 >= ne2 || i3 >= ne3) {
         return;
     }
 
-    const int64_t dst_idx = i3*(ne0*ne1*ne2) + i2*(ne0*ne1) + i1*ne0 + i0;
+    const int64_t dst_idx = ((int64_t) item_ct1.get_group(0) * ne1 + i1) * ne0 + i0;
     if ((i0 >= lp0 && i0 < ne0 - rp0) &&
         (i1 >= lp1 && i1 < ne1 - rp1) &&
         (i2 >= lp2 && i2 < ne2 - rp2) &&
@@ -53,12 +54,13 @@ static void pad_f32_sycl(const float * src, size_t s00, size_t s01, size_t s02, 
                          dpct::queue_ptr stream) {
     int num_blocks = (ne0 + SYCL_PAD_BLOCK_SIZE - 1) / SYCL_PAD_BLOCK_SIZE;
     sycl::range<3> grid(ne2 * ne3, ne1, num_blocks);
+    const sycl::uint3 ne2_fd = init_fastdiv_values(std::max(ne2, 1));
     stream->parallel_for(
         sycl::nd_range<3>(grid * sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE),
                           sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE)),
         [=](sycl::nd_item<3> item_ct1) {
             pad_f32(src, s00, s01, s02, s03, dst, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3,
-                    ne0, ne1, ne2, ne3, item_ct1);
+                    ne0, ne1, ne2, ne3, ne2_fd, item_ct1);
         });
 }
 

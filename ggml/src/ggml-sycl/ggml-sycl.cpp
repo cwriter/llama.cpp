@@ -4954,28 +4954,19 @@ static void ggml_sycl_op_tri(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
 }
 
 static void scale_f32_strided_sycl(const float * x, float * dst, const float scale, const float bias,
-                                   const int64_t ne0, const int64_t ne1, const int64_t ne2,
-                                   const int64_t nelements,
+                                   const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
                                    const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
                                    dpct::queue_ptr stream) {
-    constexpr int64_t BLOCK = 256;
-    const int64_t n_blocks = (nelements + BLOCK - 1) / BLOCK;
-    stream->parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(n_blocks * BLOCK), sycl::range<1>(BLOCK)),
-        [=](sycl::nd_item<1> it) {
-            const int64_t i = it.get_global_id(0);
-            if (i >= nelements) {
-                return;
-            }
-            const int64_t i3 = i / (ne2 * ne1 * ne0);
-            const int64_t r3 = i - i3 * ne2 * ne1 * ne0;
-            const int64_t i2 = r3 / (ne1 * ne0);
-            const int64_t r2 = r3 - i2 * ne1 * ne0;
-            const int64_t i1 = r2 / ne0;
-            const int64_t i0 = r2 - i1 * ne0;
-            const float v = *(const float *) ((const char *) x + i0 * nb00 + i1 * nb01 + i2 * nb02 + i3 * nb03);
-            dst[i] = v * scale + bias;
-        });
+    if (ne0 * ne1 * ne2 * ne3 == 0) {
+        return;
+    }
+    GGML_ASSERT(ggml_sycl_fits_fastdiv(ne2 * ne3));
+    const sycl::uint3 ne2_fd = init_fastdiv_values(ne2);
+    stream->parallel_for(sycl::range<3>(ne2 * ne3, ne1, ne0), [=](sycl::id<3> id) {
+        const sycl::uint2 i32 = fast_div_modulo((uint32_t) id[0], ne2_fd);
+        const float v = *(const float *) ((const char *) x + id[2] * nb00 + id[1] * nb01 + i32.y() * nb02 + i32.x() * nb03);
+        dst[(id[0] * ne1 + id[1]) * ne0 + id[2]] = v * scale + bias;
+    });
 }
 
 inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -5005,7 +4996,7 @@ if (ggml_is_contiguous(src0)) {
 } else {
     GGML_ASSERT(ggml_is_contiguous(dst));
     scale_f32_strided_sycl(src0_dd, dst_dd, scale, bias,
-                           src0->ne[0], src0->ne[1], src0->ne[2], ggml_nelements(src0),
+                           src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
                            src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], main_stream);
 }
 
