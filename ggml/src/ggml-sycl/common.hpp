@@ -1287,11 +1287,19 @@ sycl::half2 __dpct_inline__ make_half2( T x, T y) {
     return res;
 }
 
+// n / d for d = the divisor given to init_fastdiv_values(). Exact for n < 2^31 only: hi + n is a 32-bit sum and
+// wraps above that (first wrong at n = 2^31 + 2, d = 2^30 + 1). Check the bound on the host with
+// ggml_sycl_fits_fastdiv() where n can be large
 static __dpct_inline__ uint32_t fastdiv(uint32_t n, const sycl::uint3 fastdiv_values) {
     const uint32_t hi = sycl::mul_hi<unsigned>(n, fastdiv_values.x());
     return (hi + n) >> fastdiv_values.y();
 }
 
+
+// whether every index below n may go through fastdiv() / fast_div_modulo() / fastmodulo()
+static inline bool ggml_sycl_fits_fastdiv(int64_t n) {
+    return n >= 0 && n <= (int64_t) std::numeric_limits<int32_t>::max();
+}
 
 template <typename T>
 sycl::float2 __dpct_inline__ make_float2( T x, T y) {
