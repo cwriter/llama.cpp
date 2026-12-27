@@ -238,3 +238,33 @@ feef5ee30. Merged after the master merge:
 - `e083e01cd` packs masks by `GGML_TENSOR_FLAG_BINARY_MASK` instead of by name; upstream and mega flag every mask the
   models build (llama-graph, clef, qwen4exp pool mask). Its test changes were ported into the split test files.
 - `1f98e3243` backports Glimmer 1.5 (#35153, #35170, #35195), all already in the master merged here: upstream's files kept.
+
+# Master merge 2026-12-26 (origin/master 9835ebd03)
+
+Merged into mega `4c5a550f1`. Conflicts: `common.hpp`, `concat.cpp`, the `fattn-*` files, `fused-gemm*`, `ggml-sycl.cpp`, `llama-context.cpp`, and `attention.cpp` and `gemm.cpp` of test-backend-ops. The SYCL side of upstream here is #32486 (F16 K/V and tiled Q8_0 in the DPAS attention), #32750 (dense dequant GEMM), #33487 (K/V row lists), #35073 (Panther Lake, Wildcat Lake), #35122, #35253, #35255, #35355 and #35708.
+
+- The buffer reset hook that #35122 removes stays, mega still uses it.
+- `glm-dsa.cpp` did not compile after the auto-merge: its memory constructor call lacked mega's SWA cache types (#35154).
+- No test struct of either side was lost (checked by name).
+
+## Old bugs of mega found on the way
+
+- Weight scales (`ggml_get_src_scale`) are applied in `compute_forward` only, so a fusion that takes a mat-mul has to decline when there is one. The multi mat-vec, sibling, GLU, epilogue, q8 rows, f32 run, tiled MoE and MoE down + reduce fusions did not. 58 cases of MUL_MAT_FUSION, 0 with `GGML_SYCL_ENABLE_FUSION=0`.
+- MUL_MAT_ID_REUSED_WEIGHT fails since 93637a459, when test-backend-ops began to put weights in the reorder buffer: the test ran a DUP of a weight view there, which supports_op refuses. The test asks supports_op now.
+
+## Old bugs of upstream shown by new tests
+
+- POOL_1D and POOL_2D claimed F16 inputs and aborted. supports_op takes F32 only; #35919 adds F16.
+- oneDNN computes wrong 16-bit products if a matrix starts at an address that is not a multiple of 4 (BF16 batches with an odd number of values). `DnnlGemmWrapper::is_aligned` sends these to the other paths.
+
+## Still failing, before the merge too
+
+LEAKY_RELU, XIELU, TIMESTEP_EMBEDDING, PAD_REFLECT_1D (master too), MUL_MAT_BRANCHES (SIN ignores the row stride of a view, master too), MUL_MAT_PREC_SRC1_F32/BF16 (one NaN case each), GATED_DELTA_NET_CACHE_FUSION and GDN_PROLOGUE (one case each just above the limit).
+
+## Measured
+
+The merged tree before the fixes above. Qwen4-35B-A3B UD-Q4_K_XL on two B60s, `-lm none`, pp4096 / tg128 in t/s: master 1961 / 54.8, merged mega 3639 / 75.4. Perplexity over 6 chunks of 4096: master 3.128, mega 3.148 (+-0.063).
+
+## Not verified
+
+The fixes above on the GPU, speed and compute buffers against `4c5a550f1`, an image request, a longer perplexity run.

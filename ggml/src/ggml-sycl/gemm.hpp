@@ -37,6 +37,11 @@ public:
         else static_assert(0);
     }
 
+    // oneDNN 16-bit matmul is wrong for base pointers that are only 2-byte aligned
+    static bool is_aligned(const void * data) {
+        return reinterpret_cast<uintptr_t>(data) % 4 == 0;
+    }
+
     static void gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
         const void * a, dt at, dnnl_dim_t stra0, dnnl_dim_t stra1, dnnl_dim_t stra2,
         const void * b, dt bt, dnnl_dim_t strb0, dnnl_dim_t strb1, dnnl_dim_t strb2,

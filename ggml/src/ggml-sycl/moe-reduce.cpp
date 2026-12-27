@@ -175,7 +175,7 @@ static int32_t moe_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t) 
 bool ggml_sycl_match_moe_down_reduce(const ggml_cgraph * cgraph, int node_idx, ggml_sycl_moe_reduce_match & rm) {
     static const bool on = ggml_sycl_get_env("GGML_SYCL_MOE_DOWN_REDUCE", 1) != 0;
     const ggml_tensor * d = cgraph->nodes[node_idx];
-    if (!on || d->op != GGML_OP_MUL_MAT_ID || d->type != GGML_TYPE_F32 || !ggml_is_contiguous(d) || d->view_src ||
+    if (!on || d->op != GGML_OP_MUL_MAT_ID || ggml_get_src_scale(d, 0) || d->type != GGML_TYPE_F32 || !ggml_is_contiguous(d) || d->view_src ||
         (d->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) || !(d->flags & GGML_TENSOR_FLAG_COMPUTE) ||
         moe_use_count(cgraph, d) != 1) {
         return false;

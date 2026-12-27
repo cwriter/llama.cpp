@@ -280,7 +280,8 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const 
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream);
 
-// Dense product on the ESIMD dequant GEMM (ggml_sycl_dense_gemm_esimd); false when not covered.
+// Dense quantized MUL_MAT on the ESIMD dequant GEMM (ggml_sycl_dense_gemm_esimd): src1 [N][K] f32, dst [N][M]
+// f32. GGML_SYCL_DENSE_ESIMD_MAX_COLS gates the caller. False when not covered.
 bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, const float * src1,
                                        int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K,
                                        bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream);

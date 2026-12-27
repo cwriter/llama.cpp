@@ -183,9 +183,10 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A, bool sha
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
-// Dense (single matrix) dequant GEMM: a thread owns MR weight rows x NT * NW columns over the whole K, so one
-// decode feeds NT dpas column tiles. Threads go in groups of GM row blocks with all column tiles of the group
-// together, so concurrent threads share weight rows in L2 instead of streaming the whole weight per column tile.
+// Dense (single matrix) dequant GEMM: a thread owns MR weight rows x NT * NW columns over the whole K (or one K
+// range), so one decode feeds NT dpas column tiles. Threads go in groups of GM row blocks with all column tiles
+// of the group together, so concurrent threads share weight rows in L2 instead of streaming the whole weight
+// per column tile.
 template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct dense_gemm_esimd_kernel {
     using F = gg_esimd_a<block_q_t, A::MR>;
 
@@ -197,7 +198,7 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
     int          Npad;
     int          K;
     int          GM;
-    int          KS; // K ranges; > 1 adds them atomically into a zeroed dst
+    int          KR; // K ranges over separate threads; > 1 adds them atomically into a zeroed dst
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         if constexpr (fg_built<A::NW>()) {
@@ -212,6 +213,7 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
         constexpr int KPB = F::qk / GG_QK;
 
         if constexpr (F::slm_bytes > 0) {
+            // the format's lookup table; a work-group is one thread, so nothing else writes it
             slm_init<F::slm_bytes>();
             F::init_slm();
         }
@@ -219,8 +221,8 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
         const int mblocks = M / MR;
         const int ntiles  = (N + BNT - 1) / BNT;
         const int gall    = it.get_global_id(0);
-        const int ks      = gall / (mblocks * ntiles);
-        const int gid     = gall - ks * mblocks * ntiles;
+        const int kr      = gall / (mblocks * ntiles);
+        const int gid     = gall - kr * mblocks * ntiles;
         const int grp     = gid / (GM * ntiles);
         const int in      = gid - grp * GM * ntiles;
         const int gm      = GM < mblocks - grp * GM ? GM : mblocks - grp * GM;
@@ -235,8 +237,8 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
                                                           (int) sizeof(block_q_t) };
         const uint32_t *                          bp  = (const uint32_t *) packed;
         // K range of this thread, in whole stored blocks
-        const int                                 kb_begin = (ks * bpr / KS) * KPB;
-        const int                                 kb_end   = ((ks + 1) * bpr / KS) * KPB;
+        const int                                 kb_begin = (kr * bpr / KR) * KPB;
+        const int                                 kb_end   = ((kr + 1) * bpr / KR) * KPB;
 
         grouped_gemm_core<F, T, A, NT, true> core;
         core.zero();
@@ -245,6 +247,7 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
             core.step(sb, sl, bp, Npad, K, n0, kb);
         }
 
+        // unrolled, so c indexes the accumulators at compile time
 #pragma unroll
         for (int c = 0; c < BNT; ++c) {
             if (c >= ncols) {
@@ -252,7 +255,7 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
             }
             simd<float, MR> col = core.column(c);
             float * out = dst + (size_t) (n0 + c) * M + m0;
-            if (KS > 1) {
+            if (KR > 1) {
                 simd<uint32_t, 16> off(0, sizeof(float));
 #pragma unroll
                 for (int u = 0; u < MR / 16; ++u) {
@@ -469,8 +472,7 @@ bool ggml_sycl_gate_up_esimd(const char * gate, const char * up, size_t expert_s
 
 // 0 off, 1 on (default), 2 on with the joint_matrix kernel's K-split order reproduced (bit-identical output)
 static int ggml_sycl_grouped_gemm_esimd_mode() {
-    static const int mode = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
-    return mode;
+    return g_ggml_sycl_mmid_esimd;
 }
 
 bool ggml_sycl_grouped_gemm_esimd_enabled() {
@@ -575,42 +577,51 @@ GGML_SYCL_FG_GATE_UP_TYPES(GG_ESIMD_GATE_UP_INSTANCE)
 
 template <typename block_q_t, typename T, bool AOS, int MR, int NT>
 static void dense_gemm_esimd_launch(const char * weights, const T * packed, float * dst, int M, int N, int Npad, int K,
-                                    int gm, int ks, dpct::queue_ptr stream) {
+                                    int gm, int kr, dpct::queue_ptr stream) {
     using A                    = gg_arch<ggml_sycl_xmx::xe2, MR>;
     const int               nt = (N + NT * A::NW - 1) / (NT * A::NW);
-    const sycl::nd_range<1> range((size_t) ks * nt * (M / MR), 1);
-    if (ks > 1) {
+    const sycl::nd_range<1> range((size_t) kr * nt * (M / MR), 1);
+    if (kr > 1) {
         stream->memset(dst, 0, (size_t) M * N * sizeof(float));
     }
-    stream->parallel_for(range, dense_gemm_esimd_kernel<block_q_t, T, AOS, A, NT>{ weights, packed, dst, M, N, Npad, K, gm, ks });
+    stream->parallel_for(range, dense_gemm_esimd_kernel<block_q_t, T, AOS, A, NT>{ weights, packed, dst, M, N, Npad, K, gm, kr });
 }
 
-// 32 x 64 tiles (16 x 64 where M is not a multiple of 32). A 256-GRF thread takes 4 of the 8 slots of
-// an XVE: 160 XVEs x 4 = 640 threads in flight on a B60; fewer tiles than that split K instead.
+// 32 x 64 tiles (16 x 64 where M is a multiple of 16 but not of 32). A 256-GRF thread takes 4 of the 8 slots of
+// an XVE: 160 XVEs x 4 = 640 threads in flight on a B60; at 320 tiles or fewer, auto splits K instead when
+// each range keeps at least 8 stored blocks.
+template <typename block_q_t>
+bool ggml_sycl_dense_gemm_esimd_supported(const char * weights, int M, int K, bool reordered) {
+    const int  mr = M % 32 == 0 ? 32 : 16;
+    const bool ok = mr == 32 ? gg_esimd_a<block_q_t, 32>::ok(K, !reordered) : gg_esimd_a<block_q_t, 16>::ok(K, !reordered);
+    return M > 0 && M % mr == 0 && ok && K >= GG_QK && gg_esimd_weights_ok(weights, 0, reordered) &&
+           (!reordered || fg_block_traits<block_q_t>::reorder);
+}
+
 template <typename block_q_t, typename T>
 bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * dst, int M, int N, int Npad, int K,
                                 bool reordered, dpct::queue_ptr stream) {
-    static const int gm_env = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_GM", 8);
-    constexpr int    NT     = 4;
-    const int        ntiles = (N + NT * 16 - 1) / (NT * 16);
-    const int        mr     = M % 32 == 0 ? 32 : 16;
-    const bool ok32 = gg_esimd_a<block_q_t, 32>::ok(K, !reordered), ok16 = gg_esimd_a<block_q_t, 16>::ok(K, !reordered);
-    if (M <= 0 || N <= 0 || M % mr != 0 || !(mr == 32 ? ok32 : ok16) || K < GG_QK ||
-        !gg_esimd_weights_ok(weights, 0, reordered) || ((uintptr_t) packed % 64) != 0 || Npad % 16 != 0 || N > Npad) {
+    constexpr int NT     = 4;
+    const int     ntiles = (N + NT * 16 - 1) / (NT * 16);
+    const int     mr     = M % 32 == 0 ? 32 : 16;
+    if (!ggml_sycl_dense_gemm_esimd_supported<block_q_t>(weights, M, K, reordered) || N <= 0 ||
+        ((uintptr_t) packed % 64) != 0 || Npad % 16 != 0 || N > Npad) {
         return false;
     }
-    const int gm = std::max(1, gm_env);
-    // fewer tiles than thread slots: split K (>= 8 stored blocks a range), summed with atomics
-    static const int ks_env = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_KSPLIT", -1);
-    const int64_t    tiles  = (int64_t) (M / mr) * ntiles;
-    int              ks     = ks_env >= 1 ? ks_env : (int) std::min<int64_t>(4, std::max<int64_t>(1, 640 / tiles));
-    ks                      = std::max(1, std::min(ks, (K / gg_esimd_a<block_q_t, 32>::qk) / 8));
+    const int gm = std::clamp(g_ggml_sycl_dense_esimd_gm, 1, M / mr);
+    // auto splits K at 320 tiles or fewer, into ranges of >= 8 stored blocks (rows of < 16 blocks stay whole) on
+    // separate threads, summed with atomics
+    const int64_t tiles = (int64_t) (M / mr) * ntiles;
+    int           kr    = g_ggml_sycl_dense_esimd_kranges >= 1 ?
+                              g_ggml_sycl_dense_esimd_kranges :
+                              (int) std::min<int64_t>(4, std::max<int64_t>(1, 640 / tiles));
+    kr                  = std::clamp(kr, 1, std::max(1, std::min(4, (K / gg_esimd_a<block_q_t, 32>::qk) / 8)));
     return fg_visit_layout<block_q_t>(reordered, [&](auto tag) {
         constexpr bool aos = !decltype(tag)::reordered;
         if (mr == 32) {
-            dense_gemm_esimd_launch<block_q_t, T, aos, 32, NT>(weights, packed, dst, M, N, Npad, K, gm, ks, stream);
+            dense_gemm_esimd_launch<block_q_t, T, aos, 32, NT>(weights, packed, dst, M, N, Npad, K, gm, kr, stream);
         } else {
-            dense_gemm_esimd_launch<block_q_t, T, aos, 16, NT>(weights, packed, dst, M, N, Npad, K, gm, ks, stream);
+            dense_gemm_esimd_launch<block_q_t, T, aos, 16, NT>(weights, packed, dst, M, N, Npad, K, gm, kr, stream);
         }
     });
 }
@@ -618,6 +629,7 @@ bool ggml_sycl_dense_gemm_esimd(const char * weights, const T * packed, float * 
 #define GG_DENSE_INSTANCE(block_q_t, T) \
     template bool ggml_sycl_dense_gemm_esimd<block_q_t, T>(const char *, const T *, float *, int, int, int, int, bool, dpct::queue_ptr);
 #define GG_DENSE_TYPES(name, block_q_t, ...) \
+    template bool ggml_sycl_dense_gemm_esimd_supported<block_q_t>(const char *, int, int, bool); \
     GG_DENSE_INSTANCE(block_q_t, sycl::half) \
     GG_DENSE_INSTANCE(block_q_t, sycl::ext::oneapi::bfloat16)
 GGML_SYCL_FG_ESIMD_TYPES(GG_DENSE_TYPES)

@@ -1067,11 +1067,20 @@ static void flash_attn_tile(const char *  Q,
                                             KQ_max_new_shared, rows, n_cells, head_bias);
         }
     } else {
-        // Branch without out-of-bounds checks.
-        for (int k_VKQ_0 = item_ct1.get_group(1) * nbatch_fa; k_VKQ_0 < k_VKQ_max;
-             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa) {
-
+        // Branch without out-of-bounds checks for full chunks; the trailing partial
+        // chunk (n_kv not a multiple of nbatch_fa) takes the checked iteration, so
+        // the GQA-optimized variants no longer require K->ne[1] % FATTN_KQ_STRIDE == 0.
+        int k_VKQ_0 = item_ct1.get_group(1) * nbatch_fa;
+        while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
             constexpr bool oob_check = false;
+            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+                                 oob_check, kv_q8_0, mask_bits, use_kv_rows, bias_indexed>(Q_tmp, K_data, V_data, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
+                                            stride_V, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+                                            KQ_max_new_shared, rows, n_cells, head_bias);
+            k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
+        }
+        if (k_VKQ_0 < k_VKQ_max) {
+            constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check, kv_q8_0, mask_bits, use_kv_rows, bias_indexed>(Q_tmp, K_data, V_data, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
                                             stride_V, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
@@ -1437,11 +1446,11 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggm
     // However, for DKQ == 576, DV == 512 only the kernel variant with GQA optimizations is implemented.
     //const bool nvidia = GGML_SYCL_CC_IS_NVIDIA(ggml_sycl_info().devices[ggml_sycl_get_device()].cc);
     const int gqa_limit = gqa_ratio <= 4 && DV <= 256 ? 16 : INT_MAX;
-    // with kv_rows the kernel walks the n_kv entries of the list; the GQA tiles have no tail iteration
-    const int64_t n_kv = dst->src[5] ? dst->src[5]->ne[0] : K->ne[1];
-    const bool use_gqa_opt = mask && max_bias == 0.0f && Q->ne[1] <= gqa_limit && n_kv % FATTN_KQ_STRIDE == 0;
+    // n_kv need not be a multiple of FATTN_KQ_STRIDE: the kernel handles the trailing
+    // partial chunk with the out-of-bounds checked iteration.
+    const bool use_gqa_opt = mask && max_bias == 0.0f && Q->ne[1] <= gqa_limit;
 
-    if constexpr (DKQ == DV && ((DV == 64 && !use_logit_softcap) || DV == 128)) {
+    if constexpr (!use_kv_rows && DKQ == DV && ((DV == 64 && !use_logit_softcap) || DV == 128)) {
         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
             launch_fattn_tile_switch_ncols1<DKQ, DV, 1, use_logit_softcap, false, true>(ctx, dst);
             return;

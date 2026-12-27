@@ -2598,6 +2598,20 @@ static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * sr
     const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
     const int     Npad     = (int) (groups_n * S::BN);
 
+    if (esimd) {
+        // decline unsupported shapes before packing B
+        bool supported = false;
+        fg_visit_type(src0_type, reordered, [&](auto tag) {
+            using T = decltype(tag);
+            if constexpr (fg_dense_esimd_supported<S>() && ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
+                supported = ggml_sycl_dense_gemm_esimd_supported<typename T::type>((const char *) src0, (int) M, (int) K, reordered);
+            }
+        });
+        if (!supported) {
+            return false;
+        }
+    }
+
     // src1 is read in its own type: one pass, converted in registers only if B differs
     ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
     if (src1_type == GGML_TYPE_F16) {
@@ -2631,7 +2645,8 @@ static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * sr
 bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, const float * src1,
                                        int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K,
                                        bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    if (!ggml_sycl_grouped_gemm_esimd_enabled() ||
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 || !ggml_sycl_grouped_gemm_esimd_enabled() ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
         !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) ||
         N <= 0 || N > INT32_MAX / 4 - GGML_SYCL_FG_BN ||
         M > INT32_MAX / K || ((N + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN) > INT32_MAX / M ||

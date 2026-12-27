@@ -85,6 +85,11 @@ enum ggml_sycl_esimd_bit {
 static constexpr int GGML_SYCL_ESIMD_MAX_NCOLS      = 8;
 static constexpr int GGML_SYCL_ESIMD_MAX_NCOLS_Q8_0 = 4;
 extern int g_ggml_sycl_enable_esimd;
+extern int g_ggml_sycl_mmid_esimd;
+extern int g_ggml_sycl_dense_esimd_max_cols;
+extern int64_t g_ggml_sycl_dense_esimd_min_weights;
+extern int g_ggml_sycl_dense_esimd_gm;
+extern int g_ggml_sycl_dense_esimd_kranges;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;
 extern int g_ggml_sycl_xmx_max_cols;
@@ -337,6 +342,8 @@ extern int g_ggml_sycl_enable_mkl_fa;
 extern int g_ggml_sycl_fa_max_mem_mib;
 extern int g_ggml_sycl_fa_dpas;
 extern int g_ggml_sycl_fa_xmx;
+extern int g_ggml_sycl_fa_dpas_f16_kv;
+extern int g_ggml_sycl_fa_dpas_q8_0_retile;
 extern int g_ggml_sycl_memtrace;
 extern int g_ggml_sycl_memtrace_step;
 extern int g_ggml_sycl_graph_eviction_timeout;
@@ -506,10 +513,11 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
     }
 }
 
-// the DPAS shapes and 2D block loads used by the XMX kernel are those of Xe2
+// the DPAS shapes and 2D block loads used by the XMX kernel are those of Xe2/Xe3
 static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
     return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31 ||
-           arch == gpu_arch::intel_gpu_lnl_m;
+           arch == gpu_arch::intel_gpu_lnl_m   || arch == gpu_arch::intel_gpu_ptl_h   ||
+           arch == gpu_arch::intel_gpu_ptl_u   || arch == gpu_arch::intel_gpu_wcl;
 }
 
 // fewest columns for which the XMX kernel is faster than the other kernels
