@@ -2202,7 +2202,8 @@ static void grouped_gemm_pack_b(const ggml_sycl_gg_rows & y, typename E::store *
     constexpr int            V    = fg_vnni<tsb>;
     const char *             base = y.base;
     const mmid_row_mapping * map  = y.map;
-    const int64_t            ne1  = y.ne1;
+    // slots are int32 and not negative, so inside the exact range of fastmodulo
+    const sycl::uint3        ne1  = map ? init_fastdiv_values(y.ne1) : sycl::uint3(0, 0, 1);
     const size_t             nb1  = y.nb1;
     const size_t             nb2  = y.nb2;
     // which B row column n holds, and whether it holds one; false also for an empty tile
@@ -2218,7 +2219,7 @@ static void grouped_gemm_pack_b(const ggml_sycl_gg_rows & y, typename E::store *
     auto row_ptr = [=](const int row) {
         if (map) {
             const mmid_row_mapping rm = map[row];
-            return (const float *) (base + (rm.i1 % ne1) * nb1 + rm.i2 * nb2);
+            return (const float *) (base + (size_t) fastmodulo(rm.i1, ne1) * nb1 + rm.i2 * nb2);
         }
         return (const float *) (base + (size_t) row * nb1);
     };
@@ -2732,7 +2733,8 @@ static void grouped_gemm_pack_b_q8_impl(const ggml_sycl_gg_rows & y, uint32_t * 
     using vec8                    = sycl::vec<float, 8>;
     const char *             base = y.base;
     const mmid_row_mapping * map  = y.map;
-    const int64_t            ne1  = y.ne1;
+    // slots are int32 and not negative, so inside the exact range of fastmodulo
+    const sycl::uint3        ne1  = map ? init_fastdiv_values(y.ne1) : sycl::uint3(0, 0, 1);
     const size_t             nb1  = y.nb1;
     const size_t             nb2  = y.nb2;
     stream->parallel_for(
@@ -2753,7 +2755,7 @@ static void grouped_gemm_pack_b_q8_impl(const ggml_sycl_gg_rows & y, uint32_t * 
             if (in) {
                 if (map) {
                     const mmid_row_mapping rm = map[row];
-                    src = (const float *) (base + (rm.i1 % ne1) * nb1 + rm.i2 * nb2);
+                    src = (const float *) (base + (size_t) fastmodulo(rm.i1, ne1) * nb1 + rm.i2 * nb2);
                 } else {
                     src = (const float *) (base + (size_t) row * nb1);
                 }
