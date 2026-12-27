@@ -396,12 +396,7 @@ enum ggml_sycl_async_copy_bits {
     // Order a cross-device peer copy with a barrier on the destination queue instead of
     // draining both devices on the host. Requires ext_oneapi_can_access_peer.
     GGML_SYCL_ASYNC_COPY_PEER = 1 << 0,
-    // L0_ASYNC_COPY: append the Level Zero device-to-device copy to an ASYNCHRONOUS immediate
-    // command list and order the destination SYCL queue behind it with a host-visible L0 event,
-    // instead of blocking the host inside zeCommandListAppendMemoryCopy. Off by default: it is
-    // unproven, and measures as noise in layer-split mode where cross-device traffic is ~10 KB
-    // per token. Enable with GGML_SYCL_ASYNC_COPY=3 together with GGML_SYCL_DEV2DEV_MEMCPY=1.
-    GGML_SYCL_ASYNC_COPY_L0 = 1 << 1,
+    // bit 1 was an asynchronous Level Zero copy that hung on its first use, it has no effect now
     // SRC_RING: stage a cross-device copy through a small ring of buffers on the SOURCE device.
     // The source queue copies into the ring locally and moves on; the destination pulls from the
     // ring. Without it the source queue must wait until the destination has read the tensor,

@@ -729,9 +729,8 @@ static void ggml_check_sycl() try {
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
         GGML_LOG_INFO("  GGML_SYCL_DEV2DEV_MEMCPY: %d (%s)\n", g_ggml_sycl_dev2dev_memcpy, dev2dev_int2str(g_ggml_sycl_dev2dev_memcpy));
         GGML_LOG_INFO("  GGML_SYCL_DEVICE_EVENT_WAIT: %d\n", g_ggml_sycl_device_event_wait);
-        GGML_LOG_INFO("  GGML_SYCL_ASYNC_COPY: %d (peer=%d l0_async=%d src_ring=%d)\n", g_ggml_sycl_async_copy,
+        GGML_LOG_INFO("  GGML_SYCL_ASYNC_COPY: %d (peer=%d src_ring=%d)\n", g_ggml_sycl_async_copy,
                       (g_ggml_sycl_async_copy & GGML_SYCL_ASYNC_COPY_PEER) ? 1 : 0,
-                      (g_ggml_sycl_async_copy & GGML_SYCL_ASYNC_COPY_L0) ? 1 : 0,
                       (g_ggml_sycl_async_copy & GGML_SYCL_ASYNC_COPY_SRC_RING) ? 1 : 0);
         GGML_LOG_INFO("  GGML_SYCL_COPY_RING_DEPTH: %d\n", g_ggml_sycl_copy_ring_depth);
         GGML_LOG_INFO("  GGML_SYCL_STAGING_RING: %d (%d MiB)\n", g_ggml_sycl_staging_ring, g_ggml_sycl_staging_mib);
@@ -1911,11 +1910,8 @@ static void memcpy_host_forward(sycl::queue &q_dst, sycl::queue &q_src, void *pt
 }
 static bool sycl_queue_wait_for_queue(const queue_ptr & q_dst, const queue_ptr & q_src);
 
-// Returns true when the destination queue was ordered behind the copy ON THE DEVICE, so the
-// caller does not have to drain it on the host. Returns false when the copy was already
-// synchronized internally (L0 host-sync or host staging), which is equally safe for the
-// synchronous-by-contract callers - it just costs a host round-trip.
-static bool dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, sycl::queue &q_src, void *ptr_dst,
+// The copy is complete on return, on every route.
+static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, sycl::queue &q_src, void *ptr_dst,
                     const void *ptr_src, size_t size) {
 
     // A VMM-backed peer allocation can be several non-contiguous physical blocks behind one
@@ -1948,82 +1944,23 @@ static bool dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, s
             auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q_dst.get_device());
             // One immediate command list per destination device, kept for the process. Building
             // and tearing one down around every copy costs more than the copy on short tensors.
-            // The command list is ASYNCHRONOUS so the append does not block the host; a ring of
-            // host-visible events in the same L0 context lets the copy be ordered against the
-            // destination SYCL queue on the device. The source side cannot be ordered this way:
-            // its queue lives in a different SYCL/L0 context and events do not cross contexts,
-            // which is why the caller still drains the source.
-            struct l0_copy_slot {
-                ze_command_list_handle_t       cl   = nullptr;
-                ze_event_pool_handle_t         pool = nullptr;
-                std::vector<ze_event_handle_t> evs;
-                size_t                         next = 0;
-            };
-            constexpr uint32_t L0_EV_RING = 64;
-            static std::mutex                                cl_mtx;
-            static std::map<ze_device_handle_t, l0_copy_slot> cl_cache;
-            ze_command_list_handle_t cl = nullptr;
-            ze_event_handle_t        ev = nullptr;
-            ze_result_t              r  = ZE_RESULT_SUCCESS;
-            {
-                std::lock_guard<std::mutex> lock(cl_mtx);
-                l0_copy_slot & slot = cl_cache[ze_dev];
-                if (slot.cl == nullptr) {
-                    // SYNCHRONOUS blocks the host inside the append; ASYNCHRONOUS needs the event
-                    // ring below to re-establish ordering, so the two travel together.
-                    const bool l0_async = (g_ggml_sycl_async_copy & GGML_SYCL_ASYNC_COPY_L0) != 0;
-                    ze_command_queue_desc_t cq_desc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0,
-                                                    0, l0_async ? ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS
-                                                                : ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS,
-                                                    ZE_COMMAND_QUEUE_PRIORITY_NORMAL};
-                    r = zeCommandListCreateImmediate(ze_ctx, ze_dev, &cq_desc, &slot.cl);
-                    if (r == ZE_RESULT_SUCCESS && l0_async) {
-                        // HOST_VISIBLE is required to hand the event to sycl::make_event below.
-                        ze_event_pool_desc_t ep_desc = {ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr,
-                                                        ZE_EVENT_POOL_FLAG_HOST_VISIBLE, L0_EV_RING};
-                        if (zeEventPoolCreate(ze_ctx, &ep_desc, 1, &ze_dev, &slot.pool) == ZE_RESULT_SUCCESS) {
-                            for (uint32_t i = 0; i < L0_EV_RING; ++i) {
-                                ze_event_desc_t   e_desc = {ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, i, 0,
-                                                            ZE_EVENT_SCOPE_FLAG_HOST};
-                                ze_event_handle_t e      = nullptr;
-                                if (zeEventCreate(slot.pool, &e_desc, &e) != ZE_RESULT_SUCCESS) {
-                                    break;
-                                }
-                                slot.evs.push_back(e);
-                            }
-                        }
-                    }
-                }
-                cl = slot.cl;
-                if (cl != nullptr && (g_ggml_sycl_async_copy & GGML_SYCL_ASYNC_COPY_L0) && !slot.evs.empty()) {
-                    ev = slot.evs[slot.next % slot.evs.size()];
-                    slot.next++;
-                    // A slot is reused only after its previous copy retired. At ring depth 64 that
-                    // is a query rather than a wait in every realistic case.
-                    if (zeEventQueryStatus(ev) != ZE_RESULT_SUCCESS) {
-                        zeEventHostSynchronize(ev, UINT64_MAX);
-                    }
-                    zeEventHostReset(ev);
+            // It is SYNCHRONOUS, the append returns when the copy is done: the callers may reuse
+            // the source right away. The queues are ordered by the drains in the callers.
+            static std::mutex                                             cl_mtx;
+            static std::map<ze_device_handle_t, ze_command_list_handle_t> cl_cache;
+            std::lock_guard<std::mutex> lock(cl_mtx);
+            ze_command_list_handle_t &  cl = cl_cache[ze_dev];
+            if (cl == nullptr) {
+                ze_command_queue_desc_t cq_desc = { ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 0,
+                                                    ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS, ZE_COMMAND_QUEUE_PRIORITY_NORMAL };
+                if (zeCommandListCreateImmediate(ze_ctx, ze_dev, &cq_desc, &cl) != ZE_RESULT_SUCCESS) {
+                    cl = nullptr;
                 }
             }
-            if (r == ZE_RESULT_SUCCESS && cl != nullptr) {
+            if (cl != nullptr) {
                 GGML_SYCL_DEBUG("[SYCL] dev2dev memcpy by L0\n");
-                r = zeCommandListAppendMemoryCopy(cl, ptr_dst, ptr_src, size, ev, 0, nullptr);
-                if (r == ZE_RESULT_SUCCESS) {
-                    if (ev != nullptr) {
-                        sycl::event sev = sycl::make_event<sycl::backend::ext_oneapi_level_zero>(
-                            { ev, sycl::ext::oneapi::level_zero::ownership::keep }, q_dst.get_context());
-                        q_dst.ext_oneapi_submit_barrier({ sev });
-                        return true;
-                    }
-                    // Either the bit is off - the list is SYNCHRONOUS and the append has already
-                    // completed - or the event ring could not be created, in which case the async
-                    // list must be synchronized here. Distinguishing them by the flag keeps the
-                    // default path exactly as it was before this change.
-                    if (g_ggml_sycl_async_copy & GGML_SYCL_ASYNC_COPY_L0) {
-                        zeCommandListHostSynchronize(cl, UINT64_MAX);
-                    }
-                    return false;
+                if (zeCommandListAppendMemoryCopy(cl, ptr_dst, ptr_src, size, nullptr, 0, nullptr) == ZE_RESULT_SUCCESS) {
+                    return;
                 }
             }
         }
@@ -2036,7 +1973,7 @@ static bool dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, s
             GGML_SYCL_DEBUG("[SYCL] dev2dev memcpy by SYCL\n");
             q_dst.get_device().ext_oneapi_enable_peer_access(q_src.get_device());
             SYCL_CHECK(CHECK_TRY_ERROR(q_dst.memcpy(ptr_dst, ptr_src, size).wait()));
-            return false;
+            return;
         }
     }
 
@@ -2047,7 +1984,6 @@ static bool dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, s
         GGML_SYCL_DEBUG("[SYCL] dev2dev memcpy by host forward for SYCL/L0 fallback\n");
     }
     memcpy_host_forward(q_dst, q_src, ptr_dst, ptr_src, size);
-    return false;
 }
 
 static bool
@@ -2087,8 +2023,7 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         }
 
         // Both sides on one device (e.g. mtmd keeping its output past the compute buffer): a plain
-        // device memcpy. dev2dev_memcpy is for two devices; its Level Zero route
-        // (GGML_SYCL_DEV2DEV_MEMCPY=1) never returned for a same-device copy. The device's queues
+        // device memcpy, dev2dev_memcpy is for two devices. The device's queues
         // are drained first because the producer may sit on any of them, and the copy is waited
         // out because this entry point is synchronous.
         if (src_ctx->device == dst_ctx->device) {
@@ -2106,32 +2041,20 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         // does not run on it, and a barrier would not order them - so the drains stay for every
         // case peer_dst_enqueue() does not claim.
         //
-        // The Level Zero route (DEV2DEV_MEMCPY_L0) orders its own destination: it appends to an
-        // asynchronous immediate command list and signals a host-visible L0 event that
-        // dev2dev_memcpy turns into a barrier on stream_dst. So the DESTINATION drain can go for
-        // that route too. The SOURCE drain cannot: the source queue is in a different SYCL/L0
-        // context and L0 events are context-scoped, so nothing on the destination side can wait
-        // on the source's producing work. Unifying the backend on one multi-device SYCL context
-        // is what would remove this last drain, and would make this whole shim unnecessary.
+        // The Level Zero route (DEV2DEV_MEMCPY_L0) uses its own command list, so it needs both.
         const bool dst_enqueued =
             (g_ggml_sycl_async_copy & GGML_SYCL_ASYNC_COPY_PEER) &&
             g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_SYCL &&
             stream_dst->get_device().ext_oneapi_can_access_peer(
                 stream_src->get_device(), sycl::ext::oneapi::peer_access::access_supported) &&
             sycl_queue_wait_for_queue(stream_dst, stream_src);
-        const bool dst_self_ordered = g_ggml_sycl_dev2dev_memcpy == DEV2DEV_MEMCPY_L0 &&
-                                      (g_ggml_sycl_async_copy & GGML_SYCL_ASYNC_COPY_L0) &&
-                                      !(g_ggml_sycl_enable_vmm && size > GGML_SYCL_P2P_BLOCK_SPLIT_BYTES &&
-                                        dst_ctx->device != src_ctx->device);
         ggml_sycl_set_device(src_ctx->device);
         if (!dst_enqueued) {
             SYCL_CHECK(CHECK_TRY_ERROR(
                 dpct::dev_mgr::instance().get_device(src_ctx->device).queues_wait_and_throw()));
-            if (!dst_self_ordered) {
-                ggml_sycl_set_device(dst_ctx->device);
-                SYCL_CHECK(CHECK_TRY_ERROR(
-                    dpct::dev_mgr::instance().get_device(dst_ctx->device).queues_wait_and_throw()));
-            }
+            ggml_sycl_set_device(dst_ctx->device);
+            SYCL_CHECK(CHECK_TRY_ERROR(
+                dpct::dev_mgr::instance().get_device(dst_ctx->device).queues_wait_and_throw()));
         }
         ggml_sycl_set_device(dst_ctx->device);
 

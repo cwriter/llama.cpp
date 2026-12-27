@@ -277,3 +277,7 @@ One-token MoE mat-vec kernels for all weight types (`moe-mv-esimd.cpp`). Differe
 - Mega reorders weights at load, so the kernels only look at the layout flag. IQ4_XS keeps d, scales_h and scales_l in three streams here, in one on master: the decoder in `moe-mv-esimd.cpp` differs. All other reordered types have the same streams.
 - Q4_0, Q4_1, Q5_0, Q5_1 and IQ4_NL experts may be reordered here. The kernels read only their canonical blocks and decline then.
 - `GGML_SYCL_MOE_MV=2` is not the default: with the production config of Flash-Next (three B60s) decode is the same as with 1 and as before the merge (52.4 / 52.3 / 52.5 t/s at 2k for before / 1 / 2, 51.1 / 51.4 / 51.3 at 16k). Mega's kernels already cover the types of that model.
+
+## Image requests hung after the master merge
+
+The master merge makes mtmd copy the image embeddings from the projector's card to a device buffer on the first model card (one per batch, 40 MiB at 4096 tokens), before it went through the host. That is the first user of the asynchronous Level Zero copy in `dev2dev_memcpy` (`GGML_SYCL_ASYNC_COPY` bit 1 with `GGML_SYCL_DEV2DEV_MEMCPY=1`), which waited for an event that no copy had signalled yet on its first use. That route is removed, the Level Zero copy is always synchronous.
