@@ -547,7 +547,7 @@ bool ggml_sycl_dsv4_hc_post_norm_ok(const ggml_tensor * hc_post, const ggml_tens
         rms->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(hc_post) || !ggml_is_contiguous(residual) || !ggml_is_contiguous_rows(x) ||
         !ggml_is_contiguous(mul) || !ggml_is_contiguous(w) || !ggml_are_same_shape(hc_post, mul) ||
-        w->ne[0] != n_embd || w->ne[1] != hc || ggml_nelements(w) != n_embd * hc ||
+        w->ne[0] != n_embd || hc != DSV4_HC || w->ne[1] != hc || ggml_nelements(w) != n_embd * hc ||
         n_embd % 4 != 0 || n_embd / 4 > 1024 || (n_embd / 4) % WARP_SIZE != 0 ||
         ((uintptr_t) x->data | (uintptr_t) residual->data | (uintptr_t) hc_post->data | (uintptr_t) mul->data |
          (uintptr_t) w->data) % 16 != 0 || x->nb[1] % 16 != 0) {
@@ -599,18 +599,27 @@ bool ggml_sycl_op_dsv4_hc_post_fused_gate_norm(ggml_backend_sycl_context & ctx, 
     const int64_t ss1    = sh ? xs->shexp->nb[1] / sizeof(float) : 0;
     const int64_t sg1    = sh ? xs->sgate->nb[1] / sizeof(float) : 0;
 
-    ctx.stream()->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(n_tokens, hc, nv), sycl::range<3>(1, 1, nv)),
-        [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+    // one work-group per token: x is the same for every stream, so it is read (or the tail computed) once
+    ctx.stream()->submit([&](sycl::handler & cgh) {
+        const int n_sg = nv / WARP_SIZE;
+        sycl::local_accessor<sycl::float4, 1> parts(sycl::range<1>(n_sg), cgh);
+        cgh.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(n_tokens, nv), sycl::range<2>(1, nv)),
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            constexpr int HC   = DSV4_HC;
+            static_assert(HC == 4, "one float4 holds the sums of the streams");
             const int64_t it   = item.get_global_id(0);
-            const int64_t idst = item.get_global_id(1);
-            const int64_t i0   = item.get_local_id(2) * 4;
+            const int64_t i0   = item.get_local_id(1) * 4;
 
             // as dsv4_hc_post_f32_vec4_sycl<false, true>
-            float g = post[idst*sp0 + it*sp1];
-            g = g0[0] * g + g0[1];
-            g = 1.0f / (1.0f + op_exp(-g));
-            g = g1[0] * g + g1[1];
+            float g[HC];
+#pragma unroll
+            for (int k = 0; k < HC; ++k) {
+                float v = post[k*sp0 + it*sp1];
+                v = g0[0] * v + g0[1];
+                v = 1.0f / (1.0f + op_exp(-v));
+                g[k] = g1[0] * v + g1[1];
+            }
 
             sycl::float4 xv;
             if (tail) {
@@ -638,32 +647,57 @@ bool ggml_sycl_op_dsv4_hc_post_fused_gate_norm(ggml_backend_sycl_context & ctx, 
             } else {
                 xv = *(const sycl::float4 *) (x + i0 + it*sx1);
             }
-            const sycl::float4 rv = *(const sycl::float4 *) (residual + i0 + (idst + it*hc)*n_embd);
-            sycl::float4 sum;
+            const int64_t row = i0 + it*hc*n_embd;
+            sycl::float4  sum[HC];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                sum[j] = xv[j] * g;
-                sum[j] += rv[j];
+            for (int k = 0; k < HC; ++k) {
+                sum[k] = *(const sycl::float4 *) (residual + row + k*n_embd);
             }
-            const int64_t row = (idst + it*hc)*n_embd;
-            *(sycl::float4 *) (out + i0 + row) = sum;
-
             // the grouped RMS norm of norm.cpp: scale = rsqrt(sum(x^2) / n + eps), x * scale * gamma
-            float ss = 0.0f;
+            sycl::float4 ss(0.0f);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                ss += sum[j] * sum[j];
-            }
-            ss = sycl::reduce_over_group(item.get_group(), ss, sycl::plus<float>());
-            const float scale = sycl::rsqrt(ss / n_embd + eps);
-            const sycl::float4 wv = *(const sycl::float4 *) (w + i0 + idst*n_embd);
-            sycl::float4 r;
+            for (int k = 0; k < HC; ++k) {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                r[j] = scale * sum[j] * wv[j];
+                for (int j = 0; j < 4; ++j) {
+                    const float gx = xv[j] * g[k];
+                    sum[k][j] = gx + sum[k][j];
+                    ss[k] += sum[k][j] * sum[k][j];
+                }
+                *(sycl::float4 *) (out + row + k*n_embd) = sum[k];
             }
-            *(sycl::float4 *) (xn + i0 + row) = r;
+            // the four sums over the group with one barrier; reduce_over_group would take two for each
+            const auto sgr  = item.get_sub_group();
+            const int  lane = sgr.get_local_linear_id();
+            const auto sg_sum = [&](sycl::float4 v) {
+#pragma unroll
+                for (int k = 0; k < HC; ++k) {
+                    v[k] = sycl::reduce_over_group(sgr, (float) v[k], sycl::plus<float>());
+                }
+                return v;
+            };
+            ss = sg_sum(ss);
+            if (lane == 0) {
+                parts[sgr.get_group_linear_id()] = ss;
+            }
+            sycl::group_barrier(item.get_group());
+            ss = sycl::float4(0.0f);
+            for (int q = lane; q < n_sg; q += WARP_SIZE) {
+                ss += parts[q];
+            }
+            ss = sg_sum(ss);
+#pragma unroll
+            for (int k = 0; k < HC; ++k) {
+                const float scale = sycl::rsqrt(ss[k] / n_embd + eps);
+                const sycl::float4 wv = *(const sycl::float4 *) (w + i0 + k*n_embd);
+                sycl::float4 r;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    r[j] = scale * sum[k][j] * wv[j];
+                }
+                *(sycl::float4 *) (xn + row + k*n_embd) = r;
+            }
         });
+    });
     return true;
 }
 
