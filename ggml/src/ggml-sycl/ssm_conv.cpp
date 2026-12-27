@@ -568,8 +568,9 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
 
     q.parallel_for(nd_range<3>(range<3>(n_s, n_tb, c_pad), range<3>(1, 1, wg)), [=](nd_item<3> item) {
         const int c  = static_cast<int>(item.get_global_id(2));
-        const int t0 = static_cast<int>(item.get_global_id(1)) * TT;
-        const int s  = static_cast<int>(item.get_global_id(0));
+        // the local range is 1 in both, and a group id is uniform for the compiler
+        const int t0 = static_cast<int>(item.get_group(1)) * TT;
+        const int s  = static_cast<int>(item.get_group(0));
         if (c >= d_inner) {
             return;
         }
@@ -585,12 +586,33 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
             win[k + 1] = w < NC ? sp[w * st_col] : xp[(w - NC) * x_tok];
         }
 
+        // the state columns, read before any slot is written: a slot may share memory with the state
+        const float st[NC] = { win[1], win[2], win[3] };
+
         float cw[DC];
 #pragma unroll
         for (int k = 0; k < DC; ++k) {
             cw[k] = static_cast<float>(weights[static_cast<size_t>(c) * DC + k]);
         }
         const float b = bias != nullptr ? bias[c] : 0.0f;
+
+        // before the output is written: it may share memory with x when n_t is 1.
+        // unrolled: a variable index would copy the slots to private memory
+#pragma unroll
+        for (int p = 0; p < GGML_SYCL_CONV_WINDOW_MAX_SLOTS; ++p) {
+            if (p >= slots.n) {
+                break;
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const int w = slots.s_idx[p] + j;
+                const int t = sycl::max(w - NC, 0);
+                if (t >= t0 && t < t1) {
+                    const float v = w >= NC ? xp[(w - NC) * x_tok] : (w == 0 ? st[0] : (w == 1 ? st[1] : st[2]));
+                    slots.dst[p][s * cache_seq + static_cast<size_t>(c) * NC + j] = v;
+                }
+            }
+        }
 
         for (int t = t0; t < t1; ++t) {
 #pragma unroll
@@ -608,19 +630,6 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
                 sumf += b;
             }
             dst[(static_cast<size_t>(s) * n_t + t) * d_inner + c] = op_silu(sumf);
-
-            // constant win[] indices keep the window in registers
-            for (int p = 0; p < slots.n; ++p) {
-                float * cd = slots.dst[p] + s * cache_seq + static_cast<size_t>(c) * NC;
-#pragma unroll
-                for (int k = 0; k < DC; ++k) {
-                    const int w = t + k;
-                    const int j = w - slots.s_idx[p];
-                    if (j >= 0 && j < NC && sycl::max(w - NC, 0) == t) {
-                        cd[j] = win[k];
-                    }
-                }
-            }
         }
     });
 }
