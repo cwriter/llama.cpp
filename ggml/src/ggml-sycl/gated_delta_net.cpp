@@ -1,6 +1,6 @@
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/cache_control_properties.hpp>
-#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
+#include "sg-block-io.hpp"
 #include "dpct/helper.hpp"
 #include "common.hpp"
 #include "ggml.h"
@@ -22,12 +22,6 @@ template <int rows_per_lane, bool KDA> struct gdn_step {
     float kf; // L2 norm factors of k and q, 1 when the rows come normed
     float qf;
 };
-
-// one sub-group block load of N floats per lane: element r of lane l is p[r * sub-group size + l]
-template <int N> static __dpct_inline__ void gdn_block_load(const sycl::sub_group & sg, const float * p, float * out) {
-    namespace syclex = sycl::ext::oneapi::experimental;
-    syclex::group_load(sg, p, sycl::span<float, N>(out, N), syclex::properties(syclex::data_placement_striped));
-}
 
 // store this lane's shard of a state column: element r of lane l goes to p[r * warp_size + l].
 // UNCACHED: the lines go to VRAM now and are not left dirty in L2, where the next kernel would pay their writeback
@@ -61,10 +55,10 @@ static __dpct_inline__ gdn_step<rows_per_lane, KDA> gdn_load_step(const float * 
                                                                   const float * g_t, const float * beta_t, int col,
                                                                   const sycl::sub_group & sg, float qk_eps, float qk_scale) {
     gdn_step<rows_per_lane, KDA> st;
-    gdn_block_load<rows_per_lane>(sg, k_t, st.k);
-    gdn_block_load<rows_per_lane>(sg, q_t, st.q);
+    sg_block_load<rows_per_lane>(sg, k_t, st.k);
+    sg_block_load<rows_per_lane>(sg, q_t, st.q);
     if constexpr (KDA) {
-        gdn_block_load<rows_per_lane>(sg, g_t, st.g);
+        sg_block_load<rows_per_lane>(sg, g_t, st.g);
     } else {
         st.g[0] = *g_t;
     }
@@ -159,10 +153,14 @@ void gated_delta_net_sycl(const float *     q,
     static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
     constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
     float         s_shard[rows_per_lane];
+    if constexpr (warp_size == WARP_SIZE) {
+        sg_block_load<rows_per_lane>(item_ct1.get_sub_group(), curr_state, s_shard);
+    } else {
 #pragma unroll
-    for (int r = 0; r < rows_per_lane; r++) {
-        const int i = r * warp_size + lane;
-        s_shard[r]  = curr_state[i];
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * warp_size + lane;
+            s_shard[r]  = curr_state[i];
+        }
     }
 
     if constexpr (REPLAY) {
@@ -552,8 +550,8 @@ struct gdn_chunk_args {
     int64_t       sk1, sk2, sk3;
     int64_t       sv1, sv2, sv3;
     int64_t       sb1, sb2, sb3;  // g (scalar) and beta
-    int64_t       neqk1;
-    int64_t       rq3;
+    sycl::uint3   neqk1_magic;
+    sycl::uint3   rq3_magic;
     int64_t       H;
     int64_t       n_tokens;
     int64_t       TP;  // n_tokens padded to whole chunks
@@ -572,13 +570,14 @@ struct gdn_chunk_args {
     sycl::half *  Ph;   // P,  [bh][NC][C][C]
     sycl::half *  KTh;  // Kd, [bh][NC][S_v][C]
 
-    const float * qrow(int64_t seq, int64_t h, int64_t t) const {
-        return q + (seq / rq3) * sq3 + t * sq2 + (h % neqk1) * sq1;
+    // the rows of one head: row t is at t * sq2, t * sk2, t * sv2
+    const float * qhead(uint32_t seq, uint32_t h) const {
+        return q + fastdiv(seq, rq3_magic) * sq3 + fastmodulo(h, neqk1_magic) * sq1;
     }
-    const float * krow(int64_t seq, int64_t h, int64_t t) const {
-        return k + (seq / rq3) * sk3 + t * sk2 + (h % neqk1) * sk1;
+    const float * khead(uint32_t seq, uint32_t h) const {
+        return k + fastdiv(seq, rq3_magic) * sk3 + fastmodulo(h, neqk1_magic) * sk1;
     }
-    const float * vrow(int64_t seq, int64_t h, int64_t t) const { return v + seq * sv3 + t * sv2 + h * sv1; }
+    const float * vhead(int64_t seq, int64_t h) const { return v + seq * sv3 + h * sv1; }
     int64_t       gb(int64_t seq, int64_t h, int64_t t) const { return seq * sb3 + t * sb2 + h * sb1; }
 };
 
@@ -591,36 +590,51 @@ static void gdn_chunk_scalars(const gdn_chunk_args a, const sycl::nd_item<3> & i
     const int     lane = it.get_local_id(2);
     const int64_t base = (seq * a.H + h) * a.TP + c * GDN_CHUNK;
 
+    const auto    sg = it.get_sub_group();
+    const float * k0 = a.khead(seq, h);
+    const float * q0 = a.qhead(seq, h);
+    static_assert(GDN_CHUNK % warp_size == 0 && S_v % warp_size == 0, "whole sub-groups");
+
     float acc = 0.0f;
-    for (int r = 0; r < GDN_CHUNK; ++r) {
-        const int64_t t  = c * GDN_CHUNK + r;
-        float         kf = 0.0f, qf = 0.0f, be = 0.0f, gg = 0.0f;
-        if (t < a.n_tokens) {
-            kf = 1.0f;
-            qf = 1.0f;
-            if (a.qk_scale != 0.0f) {
-                const float * kr  = a.krow(seq, h, t);
-                const float * qr  = a.qrow(seq, h, t);
-                float         ssk = 0.0f, ssq = 0.0f;
+    for (int r0 = 0; r0 < GDN_CHUNK; r0 += warp_size) {
+        // every lane has the values of every row; lane l keeps row r0 + l for one store of all of them
+        float kf_l = 0.0f, qf_l = 0.0f, be_l = 0.0f, gc_l = 0.0f;
+        for (int l = 0; l < warp_size; ++l) {
+            const int64_t t  = c * GDN_CHUNK + r0 + l;
+            float         kf = 0.0f, qf = 0.0f, be = 0.0f, gg = 0.0f;
+            if (t < a.n_tokens) {
+                kf = 1.0f;
+                qf = 1.0f;
+                if (a.qk_scale != 0.0f) {
+                    constexpr int rows_per_lane = S_v / warp_size;
+                    float         kr[rows_per_lane], qr[rows_per_lane];
+                    sg_block_load<rows_per_lane>(sg, k0 + t * a.sk2, kr);
+                    sg_block_load<rows_per_lane>(sg, q0 + t * a.sq2, qr);
+                    float ssk = 0.0f, ssq = 0.0f;
 #pragma unroll
-                for (int i = lane; i < S_v; i += warp_size) {
-                    ssk += kr[i] * kr[i];
-                    ssq += qr[i] * qr[i];
+                    for (int i = 0; i < rows_per_lane; ++i) {
+                        ssk += kr[i] * kr[i];
+                        ssq += qr[i] * qr[i];
+                    }
+                    kf = gdn_qk_norm_factor<S_v, warp_size>(ssk, a.qk_eps, a.qk_scale);
+                    qf = gdn_qk_norm_factor<S_v, warp_size>(ssq, a.qk_eps, a.qk_scale);
                 }
-                kf = gdn_qk_norm_factor<S_v, warp_size>(ssk, a.qk_eps, a.qk_scale);
-                qf = gdn_qk_norm_factor<S_v, warp_size>(ssq, a.qk_eps, a.qk_scale);
+                const int64_t o = a.gb(seq, h, t);
+                be              = a.beta[o];
+                gg              = a.g[o];
             }
-            const int64_t o = a.gb(seq, h, t);
-            be              = a.beta[o];
-            gg              = a.g[o];
+            acc += gg;
+            if (l == lane) {
+                kf_l = kf;
+                qf_l = qf;
+                be_l = be;
+                gc_l = acc;
+            }
         }
-        acc += gg;
-        if (lane == 0) {
-            a.KF[base + r] = kf;
-            a.QF[base + r] = qf;
-            a.BE[base + r] = be;
-            a.GC[base + r] = acc;
-        }
+        sg_block_store<1, true>(sg, a.KF + base + r0, &kf_l);
+        sg_block_store<1, true>(sg, a.QF + base + r0, &qf_l);
+        sg_block_store<1, true>(sg, a.BE + base + r0, &be_l);
+        sg_block_store<1, true>(sg, a.GC + base + r0, &gc_l);
     }
 }
 
@@ -643,9 +657,19 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
     const int     lid  = it.get_local_id(2);
     // XMX: GDN_WY_PARTS items per state column, each taking its share of the chunk's rows in the row loops
     constexpr int NI   = XMX ? GDN_WY_PARTS * S_v : S_v;
+    constexpr int NRI  = C * S_v / NI; // rows of one item
     const int     col  = lid % S_v;
-    const int     r_lo = (lid / S_v) * (C * S_v / NI);
-    const int     r_hi = r_lo + C * S_v / NI;
+    // from the sub-group id, so the compiler sees that a sub-group shares its rows
+    const int     r_lo = XMX ? it.get_sub_group().get_group_linear_id() / (S_v / WARP_SIZE) * NRI : 0;
+    // first column of this sub-group
+    const int     col0 = XMX ? it.get_sub_group().get_group_linear_id() % (S_v / WARP_SIZE) * WARP_SIZE : 0;
+    const float * q0   = a.qhead(seq, h);
+    const float * k0   = a.khead(seq, h);
+    const float * v0   = a.vhead(seq, h);
+    // XMX: this item's k and q values, read once
+    float         k_it[XMX ? NRI : 1];
+    float         q_it[XMX ? NRI : 1];
+    float         eg_it[XMX ? NRI : 1];  // e^G of its rows
     const int64_t bh   = seq * a.H + h;
     const int64_t base = bh * a.TP + c * C;
     float *       G    = sc;          // [C]
@@ -675,37 +699,32 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
         // B operand, [C / TN][S_v / 2][TN][2]
         sycl::half * Rh = (sycl::half *) X;
         sycl::half * Kb = Rh + C * S_v;
-        // rows in groups of GDN_LD, so their global loads are in flight together
-        for (int r0 = r_lo; r0 < r_hi; r0 += GDN_LD) {
-            float kv[GDN_LD];
+        auto load_rows = [&](const float * x0, const int64_t stride, float (&x)[NRI]) {
 #pragma unroll
-            for (int j = 0; j < GDN_LD; ++j) {
-                const int64_t t = c * C + r0 + j;
-                kv[j]           = t < a.n_tokens ? a.krow(seq, h, t)[col] : 0.0f;
+            for (int j = 0; j < NRI; ++j) {
+                const int64_t t = c * C + r_lo + j;
+                x[j]            = 0.0f;
+                if (t < a.n_tokens) {
+                    sg_block_load<1>(sg, x0 + t * stride + col0, &x[j]);
+                }
             }
+        };
+        load_rows(k0, a.sk2, k_it);
+        load_rows(q0, a.sq2, q_it);
 #pragma unroll
-            for (int j = 0; j < GDN_LD; ++j) {
-                const int r = r0 + j;
-                Rh[r * S_v + col] = (sycl::half) kv[j];
-                Kb[(r / TN) * S_v * TN + ((col >> 1) * TN + r % TN) * 2 + (col & 1)] = (sycl::half) kv[j];
-            }
+        for (int j = 0; j < NRI; ++j) {
+            const int r = r_lo + j;
+            Rh[r * S_v + col] = (sycl::half) k_it[j];
+            Kb[(r / TN) * S_v * TN + ((col >> 1) * TN + r % TN) * 2 + (col & 1)] = (sycl::half) k_it[j];
         }
         sycl::group_barrier(it.get_group());
         // rows . k^T -> A (pass 0, local) and Pc (pass 1, global); pass 1 reads the q rows
         for (int pass = 0; pass < 2; ++pass) {
             if (pass == 1) {
                 sycl::group_barrier(it.get_group());
-                for (int r0 = r_lo; r0 < r_hi; r0 += GDN_LD) {
-                    float qv[GDN_LD];
 #pragma unroll
-                    for (int j = 0; j < GDN_LD; ++j) {
-                        const int64_t t = c * C + r0 + j;
-                        qv[j]           = t < a.n_tokens ? a.qrow(seq, h, t)[col] : 0.0f;
-                    }
-#pragma unroll
-                    for (int j = 0; j < GDN_LD; ++j) {
-                        Rh[(r0 + j) * S_v + col] = (sycl::half) qv[j];
-                    }
+                for (int j = 0; j < NRI; ++j) {
+                    Rh[(r_lo + j) * S_v + col] = (sycl::half) q_it[j];
                 }
                 sycl::group_barrier(it.get_group());
             }
@@ -754,7 +773,7 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
         float *       Ks = X;
         for (int r = 0; r < C; ++r) {
             const int64_t t = c * C + r;
-            Ks[r * KS + lid] = t < a.n_tokens ? a.krow(seq, h, t)[lid] : 0.0f;
+            Ks[r * KS + lid] = t < a.n_tokens ? k0[t * a.sk2 + lid] : 0.0f;
         }
         sycl::group_barrier(it.get_group());
 
@@ -762,13 +781,12 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
             const int     r  = idx / C;
             const int     s  = idx - r * C;
             const int64_t tr = c * C + r;
-            const int64_t ts = c * C + s;
             float         av = 0.0f, pv = 0.0f;
             if (s <= r && tr < a.n_tokens) {
                 // neighbouring items share r: the q row is one broadcast read, the k rows come from local memory
                 const float * kr = Ks + r * KS;
                 const float * ks = Ks + s * KS;
-                const float * qr = a.qrow(seq, h, tr);
+                const float * qr = q0 + tr * a.sq2;
                 float         kk = 0.0f, qk = 0.0f;
 #pragma unroll 8
                 for (int i = 0; i < S_v; ++i) {
@@ -798,7 +816,7 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
                 const int64_t t   = c * C + r;
                 float         acc = 0.0f;
                 if (t < a.n_tokens) {
-                    acc = pass == 0 ? BE[r] * a.vrow(seq, h, t)[lid] : BE[r] * sycl::exp(G[r]) * KF[r] * a.krow(seq, h, t)[lid];
+                    acc = pass == 0 ? BE[r] * v0[t * a.sv2 + lid] : BE[r] * sycl::exp(G[r]) * KF[r] * k0[t * a.sk2 + lid];
                 }
                 for (int s = 0; s < r; ++s) {
                     acc -= A[r * C + s] * X[s * S_v + lid];
@@ -885,22 +903,32 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
         sycl::group_barrier(it.get_group());
         // [b v | b e^G kf k] as the packed B operand, [NR][C / 2][TN][2]
         sycl::half * Rb = (sycl::half *) X;
-        for (int r0 = r_lo; r0 < r_hi; r0 += GDN_LD) {
-            float bv[GDN_LD], bk[GDN_LD];
+        {
+            // rows r and r + 1 are one dword of the packed operand; dword n of a row pair is lane n's
+            float bv[NRI];
 #pragma unroll
-            for (int j = 0; j < GDN_LD; ++j) {
-                const int64_t t = c * C + r0 + j;
-                const bool    in = t < a.n_tokens;
-                bv[j] = in ? a.vrow(seq, h, t)[col] : 0.0f;
-                bk[j] = in ? a.krow(seq, h, t)[col] : 0.0f;
+            for (int j = 0; j < NRI; ++j) {
+                const int64_t t = c * C + r_lo + j;
+                bv[j]           = 0.0f;
+                if (t < a.n_tokens) {
+                    sg_block_load<1>(sg, v0 + t * a.sv2 + col0, &bv[j]);
+                }
             }
 #pragma unroll
-            for (int j = 0; j < GDN_LD; ++j) {
-                const int r  = r0 + j;
-                const int n1 = S_v + col;
-                Rb[(col / TN) * C * TN + ((r >> 1) * TN + col % TN) * 2 + (r & 1)] = (sycl::half) (BE[r] * bv[j]);
-                Rb[(n1 / TN) * C * TN + ((r >> 1) * TN + n1 % TN) * 2 + (r & 1)] =
-                    (sycl::half) (BE[r] * sycl::exp(G[r]) * KF[r] * bk[j]);
+            for (int j = 0; j < NRI; ++j) {
+                eg_it[j] = sycl::exp(G[r_lo + j]);
+            }
+            sycl::half2 * Rb2 = (sycl::half2 *) Rb;
+#pragma unroll
+            for (int j = 0; j < NRI; j += 2) {
+                const int r  = r_lo + j;
+                const int n1 = S_v + col0;
+                const float f0 = BE[r] * eg_it[j] * KF[r];
+                const float f1 = BE[r + 1] * eg_it[j + 1] * KF[r + 1];
+                Rb2[(col0 / TN) * (C / 2) * TN + (r >> 1) * TN + lane] =
+                    sycl::half2((sycl::half) (BE[r] * bv[j]), (sycl::half) (BE[r + 1] * bv[j + 1]));
+                Rb2[(n1 / TN) * (C / 2) * TN + (r >> 1) * TN + lane] =
+                    sycl::half2((sycl::half) (f0 * k_it[j]), (sycl::half) (f1 * k_it[j + 1]));
             }
         }
         sycl::group_barrier(it.get_group());
@@ -917,34 +945,50 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
                 gdn_mx::joint_matrix_load(sg, mb, lp(Rb + nt * C * TN + kk * TK * TN), TN * 2);
                 gdn_mx::joint_matrix_mad(sg, acc, ma, mb, acc);
             }
-            float * out = (nt < S_v / TN ? a.U + nt * TN : a.W + (nt - S_v / TN) * TN) + (base + mt * TM) * S_v;
-            gdn_mx::joint_matrix_store(sg, acc, gp(out), S_v, gdn_mx::layout::row_major);
-        }
-        sycl::group_barrier(it.get_group());
-        for (int r0 = r_lo; r0 < r_hi; r0 += GDN_LD) {
-            float w[GDN_LD];
-#pragma unroll
-            for (int j = 0; j < GDN_LD; ++j) {
-                w[j] = a.W[(base + r0 + j) * S_v + col];
+            if (nt < S_v / TN) {
+                gdn_mx::joint_matrix_store(sg, acc, gp(a.U + (base + mt * TM) * S_v + nt * TN), S_v, gdn_mx::layout::row_major);
+                continue;
             }
+            // W is only read as -W in f16: through this sub-group's own tile of local memory, past T in A
+            float * wt = A + C * C / 2 + sg_id * TM * TN;
+            gdn_mx::joint_matrix_store(sg, acc, lp(wt), TN, gdn_mx::layout::row_major);
+            sycl::group_barrier(sg);
 #pragma unroll
-            for (int j = 0; j < GDN_LD; ++j) {
-                a.Wh[(base + r0 + j) * S_v + col] = (sycl::half) -w[j];
+            for (int m = 0; m < TM; ++m) {
+                sycl::half w = (sycl::half) -wt[m * TN + lane];
+                sg_block_store<1, true>(sg, a.Wh + (base + mt * TM + m) * S_v + (nt - S_v / TN) * TN, &w);
             }
         }
     }
 
-    if (a.Qh) {
-        // the operands of the XMX pass: Qe rows, and the decayed keys transposed (row lid of Kd)
+    if constexpr (XMX) {
+        // the operands of the XMX pass: Qe rows, and the decayed keys transposed (row col of Kd)
+        const auto   sg   = it.get_sub_group();
+        const float  gl   = G[C - 1];
+        sycl::half * kd   = a.KTh + ((bh * a.NC + c) * S_v + col) * C + r_lo;
+        static_assert(NRI % 8 == 0, "Kd is stored 8 values at a time");
+#pragma unroll
+        for (int j0 = 0; j0 < NRI; j0 += 8) {
+            sycl::vec<sycl::half, 8> kv;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int  r = r_lo + j0 + j;
+                sycl::half q = (sycl::half) (eg_it[j0 + j] * QF[r] * q_it[j0 + j]);
+                sg_block_store<1, true>(sg, a.Qh + (base + r) * S_v + col0, &q);
+                kv[j] = (sycl::half) (sycl::exp(gl - G[r]) * KF[r] * k_it[j0 + j]);
+            }
+            *(sycl::uint4 *) (kd + j0) = kv.template as<sycl::uint4>();
+        }
+    } else if (a.Qh) {
         sycl::half * kd = a.KTh + ((bh * a.NC + c) * S_v + col) * C;
-        for (int r0 = r_lo; r0 < r_hi; r0 += GDN_LD) {
+        for (int r0 = 0; r0 < C; r0 += GDN_LD) {
             float qv[GDN_LD], kv[GDN_LD];
 #pragma unroll
             for (int j = 0; j < GDN_LD; ++j) {
                 const int64_t t  = c * C + r0 + j;
                 const bool    in = t < a.n_tokens;
-                qv[j] = in ? a.qrow(seq, h, t)[col] : 0.0f;
-                kv[j] = in ? a.krow(seq, h, t)[col] : 0.0f;
+                qv[j] = in ? q0[t * a.sq2 + col] : 0.0f;
+                kv[j] = in ? k0[t * a.sk2 + col] : 0.0f;
             }
 #pragma unroll
             for (int j = 0; j < GDN_LD; ++j) {
@@ -1028,10 +1072,15 @@ static void gdn_chunk_pass_xmx_launch(dpct::queue_ptr stream, const gdn_chunk_ar
 
                 // state column j of s0 is S0[:, j]: element i at col * S_v + i
                 const int64_t in_base = (s_ids ? s_ids[seq] * s_row_stride : seq * a.H * S_v * S_v) + h * S_v * S_v;
-                for (int idx = lid; idx < S_v * TN; idx += NI) {
-                    const int i = idx / TN;
-                    const int n = idx % TN;
-                    Sf[idx]     = curr_state[in_base + (int64_t) (j0 + n) * S_v + i];
+                constexpr int RPL  = S_v / WARP_SIZE; // state rows per lane
+                const int     lane = sg.get_local_linear_id();
+                for (int n = sg_id; n < TN; n += GDN_XMX_SG) {
+                    float col[RPL];
+                    sg_block_load<RPL>(sg, curr_state + in_base + (int64_t) (j0 + n) * S_v, col);
+#pragma unroll
+                    for (int r = 0; r < RPL; ++r) {
+                        Sf[(r * WARP_SIZE + lane) * TN + n] = col[r];
+                    }
                 }
                 sycl::group_barrier(wg);
 
@@ -1039,10 +1088,10 @@ static void gdn_chunk_pass_xmx_launch(dpct::queue_ptr stream, const gdn_chunk_ar
                     const int64_t base = bh * a.TP + c * C;
 
                     // B operand layout (ext_intel_packed): element (k, n) at ((k / 2) * 16 + n) * 2 + k % 2
-                    for (int idx = lid; idx < S_v * TN; idx += NI) {
-                        const int i                        = idx / TN;
-                        const int n                        = idx % TN;
-                        Sh[((i >> 1) * TN + n) * 2 + (i & 1)] = (sycl::half) Sf[idx];
+                    // a lane packs rows 2p and 2p + 1 of its column into one dword
+                    for (int p = sg_id; p < S_v / 2; p += GDN_XMX_SG) {
+                        ((sycl::half2 *) &Sh[0])[p * TN + lane] =
+                            sycl::half2((sycl::half) Sf[2 * p * TN + lane], (sycl::half) Sf[(2 * p + 1) * TN + lane]);
                     }
                     sycl::group_barrier(wg);
 
@@ -1070,10 +1119,9 @@ static void gdn_chunk_pass_xmx_launch(dpct::queue_ptr stream, const gdn_chunk_ar
                     }
                     sycl::group_barrier(wg);
 
-                    for (int idx = lid; idx < C * TN; idx += NI) {
-                        const int r                        = idx / TN;
-                        const int n                        = idx % TN;
-                        Dh[((r >> 1) * TN + n) * 2 + (r & 1)] = (sycl::half) Df[idx];
+                    for (int p = sg_id; p < C / 2; p += GDN_XMX_SG) {
+                        ((sycl::half2 *) &Dh[0])[p * TN + lane] =
+                            sycl::half2((sycl::half) Df[2 * p * TN + lane], (sycl::half) Df[(2 * p + 1) * TN + lane]);
                     }
                     sycl::group_barrier(wg);
 
@@ -1110,12 +1158,11 @@ static void gdn_chunk_pass_xmx_launch(dpct::queue_ptr stream, const gdn_chunk_ar
                     sycl::group_barrier(wg);
 
                     const float eg = sycl::exp(a.GC[base + C - 1]);
-                    for (int idx = lid; idx < C * TN; idx += NI) {
-                        const int     r = idx / TN;
-                        const int     n = idx % TN;
+                    for (int r = sg_id; r < C; r += GDN_XMX_SG) {
                         const int64_t t = c * C + r;
                         if (t < a.n_tokens) {
-                            dst[((seq * a.n_tokens + t) * a.H + h) * S_v + j0 + n] = Of[idx] * scale;
+                            float o = Of[r * TN + lane] * scale;
+                            sg_block_store<1>(sg, dst + ((seq * a.n_tokens + t) * a.H + h) * S_v + j0, &o);
                         }
                     }
                     for (int idx = lid; idx < S_v * TN; idx += NI) {
@@ -1144,10 +1191,13 @@ static void gdn_chunk_pass_xmx_launch(dpct::queue_ptr stream, const gdn_chunk_ar
                     sycl::group_barrier(wg);
                 }
 
-                for (int idx = lid; idx < S_v * TN; idx += NI) {
-                    const int i = idx / TN;
-                    const int n = idx % TN;
-                    state[bh * S_v * S_v + (int64_t) (j0 + n) * S_v + i] = Sf[idx];
+                for (int n = sg_id; n < TN; n += GDN_XMX_SG) {
+                    float col[RPL];
+#pragma unroll
+                    for (int r = 0; r < RPL; ++r) {
+                        col[r] = Sf[(r * WARP_SIZE + lane) * TN + n];
+                    }
+                    sg_block_store<RPL>(sg, state + bh * S_v * S_v + (int64_t) (j0 + n) * S_v, col);
                 }
             });
     });
@@ -1169,6 +1219,8 @@ static void gdn_chunk_pass(const gdn_chunk_args a, const sycl::nd_item<3> & it, 
     const int64_t bh            = seq * a.H + h;
     float *       sd            = sm + sgid * 2 * C;  // d of this column, [C]
     float *       sq            = sd + C;              // q_r . S0[:, col] * qf_r, [C]
+    const float * q0            = a.qhead(seq, h);
+    const float * k0            = a.khead(seq, h);
 
     const int64_t in_off = (s_ids ? s_ids[seq] * s_row_stride : seq * a.H * S_v * S_v) + h * S_v * S_v + col * S_v;
     float         s_shard[rows_per_lane];
@@ -1189,7 +1241,7 @@ static void gdn_chunk_pass(const gdn_chunk_args a, const sycl::nd_item<3> & it, 
                 pd += Wc[r * S_v + rr * warp_size + lane] * s_shard[rr];
             }
             if (t < a.n_tokens) {
-                const float * qr = a.qrow(seq, h, t);
+                const float * qr = q0 + t * a.sq2;
 #pragma unroll
                 for (int rr = 0; rr < rows_per_lane; ++rr) {
                     pq += qr[rr * warp_size + lane] * s_shard[rr];
@@ -1229,7 +1281,7 @@ static void gdn_chunk_pass(const gdn_chunk_args a, const sycl::nd_item<3> & it, 
                 break;
             }
             const float   coef = sycl::exp(gl - a.GC[base + s]) * a.KF[base + s] * sd[s];
-            const float * ks   = a.krow(seq, h, t);
+            const float * ks   = k0 + t * a.sk2;
 #pragma unroll
             for (int rr = 0; rr < rows_per_lane; ++rr) {
                 s_shard[rr] += coef * ks[rr * warp_size + lane];
@@ -1251,19 +1303,24 @@ static void gdn_chunked_launch(ggml_backend_sycl_context & ctx, gdn_chunk_args a
     static_assert(S_v % ws == 0 && S_v % n_sg == 0, "a state column is whole lanes");
     dpct::queue_ptr stream = ctx.stream();
 
+    // GGML_SYCL_GDN_CHUNKED_XMX=2: stage 2 stays scalar (A and P in f32)
+    static const int xmx_mode = ggml_sycl_get_env("GGML_SYCL_GDN_CHUNKED_XMX", 1);
+    const bool xmx    = gdn_xmx_supported(ctx.device, stream);
+    const bool xmx_wy = xmx && xmx_mode != 2 && S_v % GDN_XMX_TK == 0;
+
     const int64_t bh = n_seqs * a.H;
     ggml_sycl_pool_alloc<float> scal(ctx.pool(), (size_t) 4 * bh * a.TP);
-    ggml_sycl_pool_alloc<float> uw(ctx.pool(), (size_t) 2 * bh * a.TP * S_v);
+    // the XMX stage 2 writes W as f16 only
+    ggml_sycl_pool_alloc<float> uw(ctx.pool(), (size_t) (xmx_wy ? 1 : 2) * bh * a.TP * S_v);
     ggml_sycl_pool_alloc<float> pm(ctx.pool(), (size_t) bh * a.NC * C * C);
     a.KF = scal.get();
     a.QF = a.KF + bh * a.TP;
     a.BE = a.QF + bh * a.TP;
     a.GC = a.BE + bh * a.TP;
     a.U  = uw.get();
-    a.W  = a.U + bh * a.TP * S_v;
+    a.W  = xmx_wy ? nullptr : a.U + bh * a.TP * S_v;
     a.P  = pm.get();
 
-    const bool xmx = gdn_xmx_supported(ctx.device, stream);
     ggml_sycl_pool_alloc<sycl::half> hs(ctx.pool());
     if (xmx) {
         // -W, Qe and Kd ([S_v][C] per chunk is TP * S_v per head as well), then P
@@ -1279,11 +1336,10 @@ static void gdn_chunked_launch(ggml_backend_sycl_context & ctx, gdn_chunk_args a
                              gdn_chunk_scalars<S_v, ws>(a, it);
                          });
 
-    // GGML_SYCL_GDN_CHUNKED_XMX=2: stage 2 stays scalar (A and P in f32)
-    static const int xmx_mode = ggml_sycl_get_env("GGML_SYCL_GDN_CHUNKED_XMX", 1);
-    const bool xmx_wy = xmx && xmx_mode != 2 && S_v % GDN_XMX_TK == 0;
     stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> A(C * C, cgh);
+        // XMX: at the end T in f16 and a W tile per sub-group. With S_v = 128 the three stay below 64 KiB
+        constexpr int wt_size = GDN_WY_PARTS * S_v / ws * GDN_XMX_TM * GDN_XMX_TN;
+        sycl::local_accessor<float, 1> A(xmx_wy ? std::max(C * C, C * C / 2 + wt_size) : C * C, cgh);
         // the chunk's k rows first, then U and W; XMX: the operands, then T and its block sums, then [U | W] as f16
         sycl::local_accessor<float, 1> X(std::max(C * (S_v + 1), xmx_wy ? C * C + C * C / 4 : 0), cgh);
         sycl::local_accessor<float, 1> sc(4 * C, cgh);
@@ -1494,8 +1550,8 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
         a.sb1      = sb1;
         a.sb2      = sb2;
         a.sb3      = sb3;
-        a.neqk1    = neqk1;
-        a.rq3      = rq3;
+        a.neqk1_magic = init_fastdiv_values(neqk1);
+        a.rq3_magic   = init_fastdiv_values(rq3);
         a.H        = H;
         a.n_tokens = n_tokens;
         a.NC       = (n_tokens + GDN_CHUNK - 1) / GDN_CHUNK;
