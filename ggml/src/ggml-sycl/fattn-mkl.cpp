@@ -59,6 +59,8 @@ static void mkl_fa_pack_q_fp16(
 
         const int64_t n_elem = (int64_t)n_queries * DKQ;
         const int64_t wg = ((n_elem + wg_size - 1) / wg_size) * wg_size;
+        // work-item ids are below 2^31, so fastdiv is exact
+        const sycl::uint3 div_d = init_fastdiv_values(DKQ);
 
         stream->submit([&](sycl::handler & cgh) {
             cgh.parallel_for(sycl::nd_range<1>(wg, wg_size),
@@ -66,8 +68,9 @@ static void mkl_fa_pack_q_fp16(
                     int64_t e = item.get_global_id(0);
                     if (e >= n_elem) return;
 
-                    int64_t q = e / DKQ;
-                    int64_t d = e - q * DKQ;
+                    const sycl::uint2 qd = fast_div_modulo((uint32_t) e, div_d);
+                    int64_t q = qd.x();
+                    int64_t d = qd.y();
 
                     // Stride-aware source offset: handles permuted,
                     // sliced, or contiguous Q tensor layouts.
@@ -723,6 +726,31 @@ static void mkl_fa_q8_vkq(
     });
 }
 
+// n values of back to back q8_0 blocks to f16, 8 per work-item: the arithmetic of dequantize_q8_0() with a quarter
+// of its threads and messages
+static void mkl_fa_dequant_q8_0(dpct::queue_ptr stream, const char * base, sycl::half * out, int64_t n) {
+    const int64_t n8 = n / 8;
+    const int64_t wg = (n8 + MKL_FA_WG_SIZE - 1) / MKL_FA_WG_SIZE * MKL_FA_WG_SIZE;
+    stream->parallel_for(sycl::nd_range<1>(wg, MKL_FA_WG_SIZE), [=](sycl::nd_item<1> item) {
+        const int64_t i = item.get_global_id(0);
+        if (i >= n8) {
+            return;
+        }
+        const block_q8_0 * b = (const block_q8_0 *) base + i / (QK8_0 / 8);
+        const dfloat       d = b->d;
+        sycl::vec<int8_t, 8> q;
+        memcpy(&q, b->qs + i % (QK8_0 / 8) * 8, sizeof(q));
+        sycl::vec<sycl::half, 8> v;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            dfloat x = q[j];
+            x *= d;
+            v[j] = x;
+        }
+        *(sycl::vec<sycl::half, 8> *) (out + i * 8) = v;
+    });
+}
+
 // Dequant one KV-head chunk into a dense [this_chunk x D] fp16 buffer.
 static void mkl_fa_dequant_chunk(
     dpct::queue_ptr stream, const mkl_fa_kv_desc & d, ggml_tensor * dst_ctx,
@@ -760,6 +788,10 @@ static void mkl_fa_dequant_chunk(
         case MKL_FA_KV_MODE_QUANT_CONTIG: {
             const char * base = d.data + (int64_t)ikvh * d.nb2
                 + (int64_t)chunk_start * d.nb1;
+            if (d.type == GGML_TYPE_Q8_0) {
+                mkl_fa_dequant_q8_0(stream, base, out, (int64_t)this_chunk * D);
+                break;
+            }
             to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(d.type, dst_ctx);
             to_fp16(base, out, (int64_t)this_chunk * D, stream);
             break;
