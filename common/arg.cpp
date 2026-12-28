@@ -1812,7 +1812,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-sparse-host"},
         {"--no-kv-sparse-host"},
-        "keep the K/V of sparse attention layers in pinned host memory, which the GPU reads directly (SYCL and qwen4exp only, default: disabled)",
+        "keep the K/V of sparse attention layers and their unpooled indexer keys in pinned host memory, which the GPU reads directly (SYCL and qwen4exp only, default: disabled)",
         [](common_params & params, bool value) {
             params.kv_sparse_host = value;
         }

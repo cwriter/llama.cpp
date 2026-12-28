@@ -70,7 +70,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, nullptr, nullptr,
+            // only the pooling of new keys reads these, the pooled keys below are read for every token
+            attn_host && get_kpool() > 0);
     }()),
     hparams_pool(hparams_idx),
     mem_pool(mem_idx == nullptr || get_kpool() == 0 ? nullptr : [&] {
