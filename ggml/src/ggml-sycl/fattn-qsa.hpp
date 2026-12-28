@@ -13,7 +13,7 @@
 // later execution of the same node, so the fusion_absorbs side and the compute side agree.
 bool ggml_sycl_qsa_sparse_fa_supported(const ggml_tensor * fa);
 
-// mask: the causal kq_mask [n_kv, n_tps, 1, n_stream]; idx: I32 [width, n_tps, n_stream]
+// mask: the causal kq_mask [n_kv, n_tps, 1, n_stream], nullptr if it hides nothing; idx: I32 [width, n_tps, n_stream]
 void ggml_sycl_qsa_sparse_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa,
                              const ggml_tensor * mask, const ggml_tensor * idx);
 

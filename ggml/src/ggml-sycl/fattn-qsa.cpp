@@ -61,9 +61,9 @@ using oneapi::mkl::blas::column_major::gemm;
 
 static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, const ggml_tensor * mask,
                                  const ggml_tensor * idx) {
-    const int64_t n_kv   = mask->ne[0];
-    const int64_t n_tps  = mask->ne[1];
-    const int64_t n_rows = n_tps * mask->ne[3];
+    const int64_t n_kv   = fa->src[3]->ne[0];
+    const int64_t n_tps  = fa->src[3]->ne[1];
+    const int64_t n_rows = n_tps * fa->src[3]->ne[3];
     const int64_t width  = idx->ne[0];
     const int64_t n_all  = n_rows * n_kv;
 
@@ -71,8 +71,8 @@ static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
     ggml_sycl_pool_alloc<sycl::half> scratch(ctx.pool(), (size_t) n_all);
     sycl::half *       dst   = scratch.get();
-    const char *       src   = (const char *) mask->data;
-    const bool         mbits = ggml_sycl_kq_mask_is_bits(mask);
+    const char *       src   = mask ? (const char *) mask->data : nullptr;
+    const bool         mbits = mask && ggml_sycl_kq_mask_is_bits(mask);
     const size_t       m_row = ggml_sycl_kq_mask_row_bytes(n_kv);
     const char *       idx_d = (const char *) idx->data;
     const size_t       i_nb1 = idx->nb[1];
@@ -99,7 +99,9 @@ static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * 
         if (c < 0 || c >= n_kv) {
             return;
         }
-        if (mbits) {
+        if (!src) {
+            dst[r * n_kv + c] = sycl::half(0.0f);
+        } else if (mbits) {
             const uint32_t word = ((const uint32_t *) (src + r * m_row))[c >> 5];
             if ((word >> (c & 31)) & 1u) {
                 dst[r * n_kv + c] = sycl::half(0.0f);
@@ -109,7 +111,7 @@ static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * 
         }
     });
 
-    ggml_tensor m = *mask;
+    ggml_tensor m = *fa->src[3];
     m.data     = dst;
     m.extra    = nullptr;
     m.view_src = nullptr;
@@ -124,7 +126,8 @@ static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
 // One bit per (query row, cell): the cell is in the row's list and the causal mask lets the row
 // see it. odd is set when a visible listed cell carries a finite mask value that is not zero;
-// only then does the softmax read the mask. A packed mask (MBITS) is 0 or -inf by construction.
+// only then does the softmax read the mask. A packed mask (MBITS) is 0 or -inf by construction, and
+// may be nullptr: nothing is hidden.
 template <bool MBITS>
 static void k_qsa_bits(const char * idx, const char * mask, uint32_t * bits, int32_t * odd, int64_t n_kv,
                        int64_t n_tps, int64_t width, int64_t words, size_t i_nb1, size_t i_nb2, size_t m_nb1,
@@ -146,8 +149,7 @@ static void k_qsa_bits(const char * idx, const char * mask, uint32_t * bits, int
         }
         bit = 1u << (c & 31);
         if constexpr (MBITS) {
-            const uint32_t m = ((const uint32_t *) (mask + r * m_nb1))[c >> 5];
-            if ((m & bit) == 0) {
+            if (mask && (((const uint32_t *) (mask + r * m_nb1))[c >> 5] & bit) == 0) {
                 return -1;
             }
         } else {
@@ -462,7 +464,9 @@ static void qsa_bits_mkl_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, c
 
     // a packed mask is folded into the bits, so the kernel must not read it; a dense one is added
     ggml_tensor node = *fa;
-    node.src[3]      = const_cast<ggml_tensor *>(mask);
+    if (mask) {
+        node.src[3] = const_cast<ggml_tensor *>(mask);
+    }
     ggml_sycl_flash_attn_ext_mkl(ctx, &node, bits.get(), words, a.m_bits ? 2 : 1);
 }
 
@@ -677,10 +681,10 @@ static bool qsa_union_applicable(const ggml_tensor * fa, int & kind) {
 void ggml_sycl_qsa_sparse_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, const ggml_tensor * mask,
                              const ggml_tensor * idx) {
     GGML_ASSERT(ggml_sycl_qsa_sparse_fa_supported(fa));
-    GGML_ASSERT(mask->type == GGML_TYPE_F16 && ggml_are_same_shape(mask, fa->src[3]) && ggml_is_contiguous(mask));
+    GGML_ASSERT(!mask || (mask->type == GGML_TYPE_F16 && ggml_are_same_shape(mask, fa->src[3]) && ggml_is_contiguous(mask) && mask->data));
     GGML_ASSERT(idx->type == GGML_TYPE_I32 && idx->nb[0] == sizeof(int32_t));
     GGML_ASSERT(idx->ne[1] == fa->src[0]->ne[1] && idx->ne[2] == fa->src[0]->ne[3]);
-    GGML_ASSERT(mask->data && idx->data);
+    GGML_ASSERT(idx->data);
 
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
 
@@ -697,9 +701,9 @@ void ggml_sycl_qsa_sparse_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, 
     const bool bits  = take && (fa->src[1]->ne[1] <= QSA_UNION_MIN_KV || g_ggml_sycl_qsa_fa_no_readback);
     if (trace_left.fetch_sub(1) > 0) {
         fprintf(stderr, "[QSASPARSE] n_kv=%ld n_tps=%ld heads=%ld/%ld width=%ld path=%s kind=%d\n",
-                (long) mask->ne[0], (long) mask->ne[1], (long) fa->src[0]->ne[2], (long) fa->src[1]->ne[2],
+                (long) fa->src[3]->ne[0], (long) fa->src[3]->ne[1], (long) fa->src[0]->ne[2], (long) fa->src[1]->ne[2],
                 (long) idx->ne[0], !take ? "dense" : bits ? "bits" : "union", kind);
-        fprintf(stderr, "[QSASPARSE] causal mask %s\n", ggml_sycl_kq_mask_is_bits(mask) ? "packed" : "f16");
+        fprintf(stderr, "[QSASPARSE] causal mask %s\n", !mask ? "none" : ggml_sycl_kq_mask_is_bits(mask) ? "packed" : "f16");
     }
 
     if (!take) {
@@ -724,10 +728,10 @@ void ggml_sycl_qsa_sparse_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, 
     a.v_nb1 = V->nb[1];
     a.v_nb2 = V->nb[2];
     a.v_nb3 = V->nb[3];
-    a.mask   = (const char *) mask->data;
-    a.m_bits = ggml_sycl_kq_mask_is_bits(mask) ? 1 : 0;
-    a.m_nb1  = a.m_bits ? ggml_sycl_kq_mask_row_bytes(mask->ne[0]) : mask->nb[1];
-    a.m_nb3  = mask->nb[3];
+    a.mask   = mask ? (const char *) mask->data : nullptr;
+    a.m_bits = !mask || ggml_sycl_kq_mask_is_bits(mask) ? 1 : 0;
+    a.m_nb1  = a.m_bits ? ggml_sycl_kq_mask_row_bytes(K->ne[1]) : mask->nb[1];
+    a.m_nb3  = mask ? mask->nb[3] : 0;
     a.idx   = (const char *) idx->data;
     a.i_nb1 = idx->nb[1];
     a.i_nb2 = idx->nb[2];

@@ -478,39 +478,6 @@ static void qsa_top_k_list(ggml_backend_sycl_context & ctx, const ggml_tensor * 
         });
 }
 
-// A mask that hides nothing, at the flash attention mask's shape: packed (one bit per cell) when the
-// backend packs masks, else dense f16 zeros
-static const ggml_tensor * qsa_visible_mask(ggml_backend_sycl_context & ctx, const ggml_tensor * fm,
-                                            ggml_sycl_pool_alloc<char> & buf, ggml_tensor & m,
-                                            ggml_tensor_extra_gpu & extra) {
-    m           = *fm;
-    m.op        = GGML_OP_NONE;
-    m.view_src  = nullptr;
-    m.view_offs = 0;
-    m.buffer    = nullptr;
-    for (auto & s : m.src) {
-        s = nullptr;
-    }
-    extra                                   = {};
-    extra.optimized_feature.layout.kind     = GGML_SYCL_LAYOUT_MASK_BITS;
-    extra.optimized_feature.layout.type     = GGML_TYPE_F16;
-    extra.optimized_feature.layout.span     = 32;
-    m.extra                                 = &extra;
-    const int64_t n_rows = ggml_nrows(fm);
-    if (ggml_sycl_kq_mask_is_bits(&m)) {
-        const size_t bytes = ggml_sycl_kq_mask_row_bytes(fm->ne[0]) * n_rows;
-        m.data             = buf.alloc(ctx.pool(), bytes);
-        SYCL_CHECK(CHECK_TRY_ERROR(ctx.stream()->memset(m.data, 0xFF, bytes)));
-    } else {
-        // the packed form is switched off: +0 is all zero bits in f16
-        m.extra            = nullptr;
-        const size_t bytes = ggml_nbytes(fm);
-        m.data             = buf.alloc(ctx.pool(), bytes);
-        SYCL_CHECK(CHECK_TRY_ERROR(ctx.stream()->memset(m.data, 0, bytes)));
-    }
-    return &m;
-}
-
 bool ggml_sycl_qsa_fa_mask(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
     if (!g_ggml_sycl_enable_fusion || !g_ggml_sycl_fuse_qsa_fa_mask) {
         return false;
@@ -531,7 +498,7 @@ bool ggml_sycl_qsa_fa_mask(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph
         return false;
     }
 
-    if (ggml_sycl_kq_mask_is_bits(c.mask)) {
+    if (c.mask && ggml_sycl_kq_mask_is_bits(c.mask)) {
         ggml_sycl_kq_mask_taught(ctx, c.add);
     }
 
@@ -541,13 +508,6 @@ bool ggml_sycl_qsa_fa_mask(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph
         c.idx.data = list.alloc((size_t) c.idx.ne[0] * c.idx.ne[1] * c.idx.ne[2]);
         qsa_top_k_list(ctx, c.gen, (int32_t *) c.idx.data, c.idx.ne[0]);
     }
-    ggml_sycl_pool_alloc<char> visible(ctx.pool());
-    ggml_tensor                visible_t;
-    ggml_tensor_extra_gpu      visible_x;
-    const ggml_tensor *        mask = c.mask;
-    if (!mask) {
-        mask = qsa_visible_mask(ctx, cgraph->nodes[i]->src[3], visible, visible_t, visible_x);
-    }
-    ggml_sycl_qsa_sparse_fa(ctx, cgraph->nodes[i], mask, &c.idx);
+    ggml_sycl_qsa_sparse_fa(ctx, cgraph->nodes[i], c.mask, &c.idx);
     return true;
 }
