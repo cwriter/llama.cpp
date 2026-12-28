@@ -49,7 +49,7 @@ struct qsa_dec_args {
     size_t       k_nb1, k_nb2, k_nb3;
     const char * V;
     size_t       v_nb1, v_nb2, v_nb3;
-    const char * mask;
+    const char * mask; // nullptr hides nothing, in the packed kernels
     size_t       m_nb1, m_nb3; // f16 mask; a packed one uses m_row
     size_t       m_row;
     int          m_ne1; // rows of one stream in the mask, the token count padded
@@ -116,9 +116,11 @@ struct qsa_dec_attend_kernel {
         cell.merge(simd<int32_t, SPT>(0), !ok);
         simd<float, SPT> madd = 0.0f;
         if constexpr (MBITS) {
-            const uint32_t *    mrow = (const uint32_t *) (a.mask + (size_t) (s * a.m_ne1 + t) * a.m_row);
-            simd<uint32_t, SPT> word = gather<uint32_t, SPT>(mrow, simd<uint32_t, SPT>(cell >> 5) * 4, ok);
-            ok &= ((word >> simd<uint32_t, SPT>(cell & 31)) & 1) != 0;
+            if (a.mask) {
+                const uint32_t *    mrow = (const uint32_t *) (a.mask + (size_t) (s * a.m_ne1 + t) * a.m_row);
+                simd<uint32_t, SPT> word = gather<uint32_t, SPT>(mrow, simd<uint32_t, SPT>(cell >> 5) * 4, ok);
+                ok &= ((word >> simd<uint32_t, SPT>(cell & 31)) & 1) != 0;
+            }
         } else {
             const sycl::half *    mrow = (const sycl::half *) (a.mask + t * a.m_nb1 + s * a.m_nb3);
             simd<sycl::half, SPT> mh   = gather<sycl::half, SPT>(mrow, simd<uint32_t, SPT>(cell) * 2, ok);
@@ -432,9 +434,11 @@ struct qsa_dec_attend_xmx_kernel {
         cell.merge(simd<int32_t, CPT>(0), !ok);
         simd<float, CPT> madd = 0.0f;
         if constexpr (MBITS) {
-            const uint32_t *    mrow = (const uint32_t *) (a.mask + (size_t) (s * a.m_ne1 + t) * a.m_row);
-            simd<uint32_t, CPT> word = gather<uint32_t, CPT>(mrow, simd<uint32_t, CPT>(cell >> 5) * 4, ok);
-            ok &= ((word >> simd<uint32_t, CPT>(cell & 31)) & 1) != 0;
+            if (a.mask) {
+                const uint32_t *    mrow = (const uint32_t *) (a.mask + (size_t) (s * a.m_ne1 + t) * a.m_row);
+                simd<uint32_t, CPT> word = gather<uint32_t, CPT>(mrow, simd<uint32_t, CPT>(cell >> 5) * 4, ok);
+                ok &= ((word >> simd<uint32_t, CPT>(cell & 31)) & 1) != 0;
+            }
         } else {
             const sycl::half *    mrow = (const sycl::half *) (a.mask + t * a.m_nb1 + s * a.m_nb3);
             simd<sycl::half, CPT> mh   = gather<sycl::half, CPT>(mrow, simd<uint32_t, CPT>(cell) * 2, ok);
@@ -764,7 +768,7 @@ bool ggml_sycl_qsa_decode_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, 
         !aligned16(K->data, { K->nb[1], K->nb[2], K->nb[3] }) || !aligned16(V->data, { V->nb[1], V->nb[2], V->nb[3] })) {
         return false;
     }
-    const bool mbits = ggml_sycl_kq_mask_is_bits(mask);
+    const bool mbits = !mask || ggml_sycl_kq_mask_is_bits(mask);
     if (!mbits && (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(sycl::half))) {
         return false;
     }
@@ -788,11 +792,13 @@ bool ggml_sycl_qsa_decode_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, 
     a.v_nb1     = V->nb[1];
     a.v_nb2     = V->nb[2];
     a.v_nb3     = V->nb[3];
-    a.mask      = (const char *) mask->data;
-    a.m_nb1     = mask->nb[1];
-    a.m_nb3     = mask->nb[3];
-    a.m_row     = ggml_sycl_kq_mask_row_bytes(mask->ne[0]);
-    a.m_ne1     = (int) mask->ne[1];
+    if (mask) {
+        a.mask  = (const char *) mask->data;
+        a.m_nb1 = mask->nb[1];
+        a.m_nb3 = mask->nb[3];
+        a.m_row = ggml_sycl_kq_mask_row_bytes(mask->ne[0]);
+        a.m_ne1 = (int) mask->ne[1];
+    }
     a.idx       = (const char *) idx->data;
     a.i_nb1     = idx->nb[1];
     a.i_nb2     = idx->nb[2];
