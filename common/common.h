@@ -626,6 +626,7 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
 
     ggml_type cache_type_k_swa = GGML_TYPE_COUNT; // KV cache data type for the K of the SWA layers, COUNT = same as cache_type_k
     ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for the V of the SWA layers, COUNT = same as cache_type_v
@@ -633,8 +634,10 @@ struct common_params {
     int32_t seam_mode = 0; // --minimize-multidevice-seam: 0 off, 1 seams then fusions, 2 respect fusions
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    size_t moe_cache_host_size = 0;     // host cache size in bytes for routed MoE experts read from the model files
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+    size_t moe_cache_fit_ram   = 0;     // RAM in bytes that the program fills after the load, moe_cache_fit leaves it out of the host cache (e.g. the prompt cache of the server)
 
     bool        kv_sparse_host = false; // K/V of the sparse attention layers in pinned host memory
     std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
@@ -647,6 +650,7 @@ struct common_params {
         bool n_ubatch      = false;
         bool n_batch       = false;
         bool cpu_share     = false;
+        bool host_size     = false;
     } moe_cache_fit_keep;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;

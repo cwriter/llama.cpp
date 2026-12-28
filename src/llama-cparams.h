@@ -59,12 +59,15 @@ struct llama_cparams {
     int32_t seam_mode; // ggml_backend_sched_seam_mode
     bool kv_unified;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
+    ggml_type act_type_req;  // activation type requested by the user
+    ggml_type act_type;      // activation type of the graph: act_type_req if the checks pass, else F32, see resolve_act_type()
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    size_t moe_cache_host_size;
 
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
     bool        kv_sparse_host; // or in pinned host memory that the device reads directly

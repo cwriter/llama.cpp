@@ -481,16 +481,16 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
 
     const ggml_tensor * state_base = conv_window_base(state);
     const ggml_tensor * x_base     = conv_window_base(xt);
-    if (state_base == cache) {
-        // For one token each work-item loads its channel's full state before overwriting the same three values.
-        const ggml_tensor * dst = r.cpy[0]->src[1];
-        if (xt->ne[0] != 1 || r.n_slots != 1 || state->view_offs != dst->view_offs ||
-            !ggml_is_contiguous(state) || !ggml_is_contiguous(dst)) {
-            return false;
-        }
-    }
     if (x_base == cache || conv_window_base(weights) == cache) {
         return false;
+    }
+    if (state_base == cache) {
+        // exception: with one token, each work-item reads the 3 state values of its channel before it writes the same 3 values
+        const ggml_tensor * dst = r.cpy[0]->src[1];
+        if (xt->ne[0] != 1 || r.n_slots != 1 || state->view_offs != dst->view_offs || state->nb[2] != dst->nb[1] ||
+            state->nb[0] != sizeof(float) || state->nb[1] != state_cols * sizeof(float)) {
+            return false;
+        }
     }
 
     // the cpys now land at the ssm_conv. Nothing in between may read the cache, the window or the

@@ -132,6 +132,7 @@ int g_ggml_sycl_enable_optimize = 1;
 int g_ggml_sycl_enable_commu_fast = 0;
 int g_ggml_sycl_enable_graph = 0;
 int g_ggml_sycl_enable_dnn = 1;
+int g_ggml_sycl_dnn_deterministic = 0;
 int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
@@ -192,7 +193,7 @@ int g_ggml_sycl_dynamic_precision = GGML_SYCL_DYNAMIC_PRECISION_DEFAULT;
 int g_ggml_sycl_dynamic_required_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
 static const char * ggml_sycl_dynamic_precision_names[] = { "F16", "BF16", "TF32", "F32" };
 
-// value of a GGML_SYCL_DYNAMIC_PRECISION-style variable; def if unset or invalid
+// value of a GGML_SYCL_DYNAMIC_PRECISION-style variable; def if unset, abort if invalid
 static int ggml_sycl_get_env_precision(const char * name, int def) {
     const char * env = getenv(name);
     if (!env) {
@@ -207,8 +208,8 @@ static int ggml_sycl_get_env_precision(const char * name, int def) {
             return i;
         }
     }
-    GGML_LOG_WARN("%s: unknown %s=%s, using %s\n", __func__, name, env, ggml_sycl_dynamic_precision_names[def]);
-    return def;
+    GGML_LOG_ERROR("%s: invalid %s=%s, expected F16, BF16, TF32 or F32\n", __func__, name, env);
+    GGML_ABORT("invalid %s", name);
 }
 int g_ggml_sycl_use_async_mem_op = 0;
 int g_ggml_sycl_use_async_mem_op_requested = 1;
@@ -536,6 +537,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_enable_commu_fast = ggml_sycl_get_env("GGML_SYCL_ENABLE_COMMU_FAST", 0);
         g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
+        g_ggml_sycl_dnn_deterministic = ggml_sycl_get_env("GGML_SYCL_DNN_DETERMINISTIC", 0);
         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
@@ -771,6 +773,7 @@ static void ggml_check_sycl() try {
 
 #if defined(GGML_SYCL_DNNL)
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: %d\n", g_ggml_sycl_enable_dnn);
+        GGML_LOG_INFO("  GGML_SYCL_DNN_DETERMINISTIC: %d\n", g_ggml_sycl_dnn_deterministic);
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: DNN disabled by compile flag\n");
@@ -2118,6 +2121,12 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
                 dpct::dev_mgr::instance().get_device(dst_ctx->device).queues_wait_and_throw()));
         }
         ggml_sycl_set_device(dst_ctx->device);
+
+        // dev2dev_memcpy is for two devices, its Level Zero path can hang on a copy within one device
+        if (src_ctx->device == dst_ctx->device) {
+            SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->memcpy(dst->data, src->data, size).wait()));
+            return true;
+        }
 
         //todo. it's dirty solutino to walkaroud known issue:device2device cross GPUs.
         dev2dev_memcpy(dst_ctx->device, *stream_dst, src_ctx->device, *stream_src, dst->data, src->data, size);
@@ -3855,8 +3864,8 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const 
 }
 
 
-static void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
-                              const int nrows, queue_ptr stream) {
+void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
+                       const int nrows, queue_ptr stream) {
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
     stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
@@ -4343,10 +4352,12 @@ static void top_k_sycl(
 
 template<typename T>
 static void argmax_i32_sycl(const T *x, int *dst, const int ncols,
-                               const int nrows, queue_ptr stream) {
+                               const int nrows, const int64_t s00, const int64_t s01,
+                               queue_ptr stream) {
     const sycl::range<3> block_dims(1, 1, SYCL_ARGMAX_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
     constexpr size_t shared_count = SYCL_ARGMAX_BLOCK_SIZE;
+    const int64_t col_step = SYCL_ARGMAX_BLOCK_SIZE * s00;
 
     stream->submit([&](sycl::handler &cgh) {
         sycl::local_accessor<T, 1> shared_data(
@@ -4363,8 +4374,9 @@ static void argmax_i32_sycl(const T *x, int *dst, const int ncols,
                 T max_val = T(-INFINITY);
                 int max_idx = -1;
 
-                for (int64_t col = tid; col < ncols; col += SYCL_ARGMAX_BLOCK_SIZE) {
-                    const T val = x[row * ncols + col];
+                const T * src = x + row * s01 + tid * s00;
+                for (int col = tid; col < ncols; col += SYCL_ARGMAX_BLOCK_SIZE, src += col_step) {
+                    const T val = *src;
                     if (val >= max_val) {
                         max_val = val;
                         max_idx = col;
@@ -4957,10 +4969,12 @@ static void ggml_sycl_op_argmax_impl(ggml_backend_sycl_context & ctx, ggml_tenso
 
     const int64_t ncols = dst->src[0]->ne[0];
     const int64_t nrows = ggml_nrows(dst->src[0]);
-    // the kernel indexes in 32-bit
-    GGML_ASSERT(ncols > 0 && ncols <= INT32_MAX && nrows <= INT32_MAX / ncols);
+    const int64_t s00   = dst->src[0]->nb[0] / sizeof(T);
+    const int64_t s01   = dst->src[0]->nb[1] / sizeof(T);
+    // the kernel counts columns and rows in 32-bit
+    GGML_ASSERT(ncols > 0 && ncols <= INT32_MAX - SYCL_ARGMAX_BLOCK_SIZE && nrows <= INT32_MAX);
 
-    argmax_i32_sycl(src0_dd, dst_dd, ncols, nrows, main_stream);
+    argmax_i32_sycl(src0_dd, dst_dd, ncols, nrows, s00, s01, main_stream);
 }
 
 inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -5348,8 +5362,8 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                         scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
                                                              /*num_src=*/2, " : converting src1 to Q8_1");
                         try {
-                            quantize_row_q8_1_sycl<quantize_q8_1>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
-                                                                  src1_padded_col_size, stream);
+                            quantize_row_q8_1_sycl<quantize_f>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
+                                                               src1_padded_col_size, stream);
                         } catch (const sycl::exception & exc) {
                             std::cerr << "Quantize_row_q8_1_sycl error" << exc.what()
                                       << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
@@ -7561,7 +7575,7 @@ static void ggml_sycl_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
 static void ggml_sycl_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
+    GGML_ASSERT(ggml_is_matrix(dst->src[0]));
     ggml_sycl_op_argmax(ctx, dst);
 }
 
@@ -11756,6 +11770,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_DIV:
         case GGML_OP_REPEAT:
             return true;
+        case GGML_OP_ARGMAX:
+            return op->type == GGML_TYPE_I32 && ggml_sycl_float_type_supported(op->src[0]->type) && op->src[0]->ne[0] > 0;
         case GGML_OP_PAD_REFLECT_1D:
             return ggml_is_contiguous(op->src[0]) && op-> type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SQR:
@@ -11829,13 +11845,11 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
             return ggml_is_contiguous(op->src[0]);
-        case GGML_OP_ARGMAX:
         case GGML_OP_ARGSORT: {
             const ggml_tensor * src0 = op->src[0];
             return src0 && op->type == GGML_TYPE_I32 &&
                 ggml_sycl_float_type_supported(src0->type) && ggml_is_contiguous(src0) && src0->ne[0] > 0 &&
-                src0->ne[0] <= (op->op == GGML_OP_ARGSORT ? (1 << 30) : INT32_MAX) &&
-                ggml_nrows(src0) <= INT32_MAX / src0->ne[0];
+                src0->ne[0] <= (1 << 30) && ggml_nrows(src0) <= INT32_MAX / src0->ne[0];
         }
         case GGML_OP_TOP_K: {
             const ggml_tensor * src0 = op->src[0];
@@ -11901,11 +11915,10 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_DIAG:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CROSS_ENTROPY_LOSS:
-            // the kernel reads contiguous rows (the non_cont cases came with #34591)
-            return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-            return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
-                   ggml_is_contiguous(op->src[2]);
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32;
         case GGML_OP_SOLVE_TRI:
             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
         case GGML_OP_FLASH_ATTN_EXT:
@@ -12363,6 +12376,21 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     auto * ctx1 = (ggml_backend_sycl_context *) comm_ctx->backends[1]->context;
     queue_ptr q0 = ctx0->stream();
     queue_ptr q1 = ctx1->stream();
+
+    // Zero tensors skipped due to a zero-sized slice before reducing (matches CUDA/fallback behavior).
+    const bool compute0 = (tensors[0]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    const bool compute1 = (tensors[1]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    if (!compute0 && !compute1) {
+        q0->memset(tensors[0]->data, 0, nbytes);
+        q1->memset(tensors[1]->data, 0, nbytes);
+        return true;
+    }
+    if (!compute0) {
+        q0->memset(tensors[0]->data, 0, nbytes);
+    }
+    if (!compute1) {
+        q1->memset(tensors[1]->data, 0, nbytes);
+    }
 
     // Grow per-device byte buffers if needed (4 * nelem bytes each).
     if (comm_ctx->buf_nelem < nelem) {
