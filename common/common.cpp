@@ -3070,7 +3070,18 @@ void * common_state_alloc(size_t size) {
         throw std::bad_alloc();
     }
 #ifdef __linux__
-    madvise(p, sz, MADV_HUGEPAGE);
+    // In fragmented memory the kernel compacts for each huge page, up to seconds per GiB. Fault them in here, and take
+    // small pages for the rest once a huge page costs more than the 512 small faults it saves (~1 ms).
+    if (madvise(p, sz, MADV_HUGEPAGE) == 0) {
+        const int64_t t_start = ggml_time_us();
+        for (size_t i = 0; i < sz; i += COMMON_STATE_POOL_ALIGN) {
+            ((volatile char *) p)[i] = 0;
+            if (ggml_time_us() - t_start > 5000 + 1000 * (int64_t) (i / COMMON_STATE_POOL_ALIGN)) {
+                madvise(p, sz, MADV_NOHUGEPAGE);
+                break;
+            }
+        }
+    }
 #endif
     return p;
 }
