@@ -2339,9 +2339,11 @@ static size_t ggml_backend_sycl_buffer_type_get_max_size(ggml_backend_buffer_typ
 
 // On by default since 2026-10-17: at -c 131072 -ub 1024 the full [n_pool, n_tokens] f32 score (128 MiB)
 // set the compute buffer peak on every card; tiled and compact it is gone (-80..-120 MiB per card in
-// pipeline mode), prefill slightly faster, text unchanged. One stream and < 65536 pools only, else the
-// full score is kept.
-static constexpr int GGML_SYCL_INDEXER_QUERY_TILE_DEFAULT = 256;
+// pipeline mode), prefill slightly faster, text unchanged. One stream and up to MAX_POOLS pools only, else the
+// full score is kept. The worst-case graph must pass this too (256k cells with 4 per pool, padded, are 65600 pools): when
+// only the smaller graphs do, no plan of the reserve fits them and ggml-alloc plans every ubatch again.
+static constexpr int     GGML_SYCL_INDEXER_QUERY_TILE_DEFAULT = 256;
+static constexpr int64_t GGML_SYCL_INDEXER_MAX_POOLS          = 1 << 18;
 
 static bool ggml_sycl_indexer_compact_on() {
     static const bool enabled = ggml_sycl_get_env("GGML_SYCL_INDEXER_COMPACT", 1) != 0;
@@ -2361,7 +2363,7 @@ static ggml_sycl_indexer_workspace ggml_sycl_indexer_workspace_size(const ggml_t
         top->op != GGML_OP_TOP_K || top->type != GGML_TYPE_I32 || !ggml_is_contiguous(top) ||
         !score || score->op != GGML_OP_LIGHTNING_INDEXER || score->type != GGML_TYPE_F32 ||
         (score->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_is_contiguous(score) ||
-        score->ne[0] <= 0 || score->ne[0] >= 65536 || score->ne[1] <= 0 || score->ne[2] != 1 || score->ne[3] != 1) {
+        score->ne[0] <= 0 || score->ne[0] > GGML_SYCL_INDEXER_MAX_POOLS || score->ne[1] <= 0 || score->ne[2] != 1 || score->ne[3] != 1) {
         return {};
     }
     const size_t bytes = ggml_nbytes(top);
@@ -8761,7 +8763,8 @@ static bool ggml_sycl_match_indexer_topk(const ggml_cgraph * graph, int i,
     if (tile < 8 || tile > 4096 || !g_ggml_sycl_enable_fusion || i + 1 >= graph->n_nodes ||
         score->op != GGML_OP_LIGHTNING_INDEXER || score->type != GGML_TYPE_F32 ||
         (score->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_is_contiguous(score) ||
-        (score->ne[1] <= tile && !ggml_sycl_indexer_compact_on()) || score->ne[2] != 1 || score->ne[3] != 1 || score->ne[0] >= 65536) {
+        (score->ne[1] <= tile && !ggml_sycl_indexer_compact_on()) || score->ne[2] != 1 || score->ne[3] != 1 ||
+        score->ne[0] > GGML_SYCL_INDEXER_MAX_POOLS) {
         return false;
     }
     auto * top = graph->nodes[i + 1];
