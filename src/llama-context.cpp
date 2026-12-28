@@ -433,6 +433,13 @@ llama_context::llama_context(
         cparams.kv_offload_dir = params.kv_offload_dir;
     }
 
+    cparams.kv_sparse_host = params.kv_sparse_host;
+    if (cparams.kv_sparse_host && (model.arch != LLM_ARCH_QWEN4EXP || !cparams.kv_offload_dir.empty())) {
+        throw std::runtime_error(cparams.kv_offload_dir.empty() ?
+                std::string("kv_sparse_host is not supported for ") + llm_arch_name(model.arch) :
+                "kv_sparse_host and kv_offload_dir exclude each other");
+    }
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -5401,6 +5408,7 @@ llama_context_params llama_context_default_params() {
         /*.offload_kqv                 =*/ true,
         /*.no_perf                     =*/ true,
         /*.op_offload                  =*/ true,
+        /*.kv_sparse_host              =*/ false,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.sampler                     =*/ nullptr,

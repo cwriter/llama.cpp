@@ -68,6 +68,13 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
+// pinned host memory that the ops of dev address directly, nullptr if its backend has none
+static ggml_backend_buffer_type_t kv_host_usm_buft(ggml_backend_dev_t dev) {
+    auto * fn = (ggml_backend_buffer_type_t (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_host_usm_buffer_type");
+    return fn ? fn(dev) : nullptr;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -88,7 +95,8 @@ llama_kv_cache::llama_kv_cache(
                const char * name_tag,
                      bool   is_indexer,
                const char * mmap_dir,
-    const layer_filter_cb & filter_mmap) :
+    const layer_filter_cb & filter_mmap,
+                     bool   host_usm) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -245,6 +253,14 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            if (host_usm && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && (filter_mmap == nullptr || filter_mmap(il))) {
+                buft = kv_host_usm_buft(dev);
+                if (buft == nullptr) {
+                    throw std::runtime_error(format("%s cannot keep the K/V in host memory", dev_name));
+                }
+                kv_host_layers.insert(il);
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -498,8 +514,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            // the rotation runs with q/k/v on the device, not with a file-backed cache
-            const auto buft = layer_in_file(layer.il) ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
+            // the rotation runs with q/k/v on the device, not with a cache in host memory
+            const auto buft = layer_in_file(layer.il) || layer_in_host_usm(layer.il) ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
                                                       : ggml_backend_buffer_get_type(cache->buffer);
 
             auto & rot = rot_map[{ buft, is_k }];
@@ -879,6 +895,19 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
+
+    // these buffer types belong to a device but take host memory
+    std::set<ggml_backend_dev_t> devs;
+    for (const int32_t il : kv_host_layers) {
+        devs.insert(model.dev_layer(il));
+    }
+    for (ggml_backend_dev_t dev : devs) {
+        if (const auto it = ret.find(kv_host_usm_buft(dev)); it != ret.end()) {
+            const size_t size = it->second;
+            ret.erase(it);
+            ret[ggml_backend_cpu_buffer_type()] += size;
+        }
+    }
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;

@@ -104,6 +104,7 @@
 #include "ggml-sycl/float-types.hpp"
 #include "ggml-sycl/sycl_hw.hpp"
 #include "kq-mask-bits.hpp"
+#include "host-kv.hpp"
 #include "kv-soa.hpp"
 #include "moe-reduce.hpp"
 #include "ggml-sycl/ssm_scan.hpp"
@@ -1052,6 +1053,8 @@ struct ggml_backend_sycl_buffer_context {
     device_opt_feature opt_feature;
     std::vector<ggml_tensor_extra_gpu *> tensor_extras;
     bool is_usm_system;
+    bool is_usm_host = false;
+    size_t usm_host_size = 0;
     // 16-bit copies of f32 weights for the one-token mat-vecs (GGML_SYCL_F32_MV_TYPES)
     std::unordered_map<const ggml_tensor *, void *> mv16_copies;
 
@@ -1075,6 +1078,10 @@ struct ggml_backend_sycl_buffer_context {
             ggml_sycl_set_device(device);
             if (is_usm_system)
                 free_aligned_mem_host(dev_ptr);
+            else if (is_usm_host) {
+                ggml_sycl_host_kv_free(dev_ptr, usm_host_size, stream);
+                SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(dev_ptr, *stream)));
+            }
             else
                 SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(dev_ptr, *stream)));
         }
@@ -1096,6 +1103,9 @@ struct ggml_backend_sycl_buffer_type_context {
 
     // weights are written in the reordered layout, see ggml_sycl_reorders_on_load()
     bool reorder = false;
+
+    // the memory is pinned host memory: the kernels of the device read and write it over the bus
+    bool host = false;
 };
 
 static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_type_t buft);
@@ -1107,6 +1117,33 @@ static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
 static bool ggml_backend_sycl_buft_is_reorder(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_sycl_buffer_type_get_name &&
            static_cast<const ggml_backend_sycl_buffer_type_context *>(buft->context)->reorder;
+}
+
+// the other buffer types whose tensors the kernels of a device read by pointer
+static bool ggml_backend_sycl_buft_is_extra(ggml_backend_buffer_type_t buft) {
+    if (buft->iface.get_name != ggml_backend_sycl_buffer_type_get_name) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_sycl_buffer_type_context *>(buft->context);
+    return ctx->reorder || ctx->host;
+}
+
+static void * ggml_backend_sycl_host_malloc(int device, size_t size);
+
+bool ggml_sycl_is_host_kv(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
+    return buffer && ggml_backend_buffer_is_sycl(buffer) &&
+           static_cast<const ggml_backend_sycl_buffer_type_context *>(buffer->buft->context)->host;
+}
+
+// a write from outside of a graph to a buffer in host memory: its windows are emptied once the device is idle
+static void ggml_sycl_host_kv_written(ggml_backend_buffer_t buffer) {
+    if (static_cast<const ggml_backend_sycl_buffer_type_context *>(buffer->buft->context)->host) {
+        auto & dev = dpct::dev_mgr::instance().get_device(static_cast<ggml_backend_sycl_buffer_context *>(buffer->context)->device);
+        dev.queues_wait_and_throw();
+        ggml_sycl_host_kv_invalidate(ggml_backend_buffer_get_base(buffer), buffer->size, &dev.default_queue());
+        dev.default_queue().wait();
+    }
 }
 
 inline bool ggml_sycl_supports_reorder_mul_mat_sycl(enum ggml_type type);
@@ -1229,6 +1266,10 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
         tensor->extra                 = extra;
         ctx->tensor_extras.push_back(extra);
         ggml_sycl_kv_soa_mark(tensor);
+    }
+
+    if (ctx->is_usm_host) {
+        ggml_sycl_host_kv_init(tensor, ctx->stream);
     }
 
     // An unmarked causal mask is written dense, and get_alloc_size may already have sized it for the packed form.
@@ -1548,6 +1589,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
+    ggml_sycl_host_kv_written(buffer);
     // a whole weight of a reorder buffer goes through the staging below, which writes it in the reordered layout
     const bool reorder = ggml_backend_sycl_buft_is_reorder(buffer->buft) && ggml_sycl_moe_reordered_owner(tensor) == tensor &&
                          offset == 0 && size == ggml_nbytes(tensor);
@@ -1596,6 +1638,15 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_pipe_trace_scope trace_scope("SET", ctx->device, tensor->name, size);
     ggml_sycl_set_device(ctx->device);
+    if (ctx->is_usm_host) {
+        // ggml_sycl_host_kv_written() has waited for the device
+        if (soa) {
+            ggml_sycl_kv_soa_canonical_to_span((char *) tensor->data + offset, data, size);
+        } else {
+            memcpy((char *) tensor->data + offset, data, size);
+        }
+        return;
+    }
 
     queue_ptr stream = ctx->stream;
     // The host reads the source with a plain memcpy, so the device never DMAs straight out of
@@ -1866,6 +1917,16 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     ggml_sycl_set_device(ctx->device);
     auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
 
+    if (ctx->is_usm_host) {
+        // the host reads its own memory once the kernels that write it are done
+        SYCL_CHECK(CHECK_TRY_ERROR(dpct::dev_mgr::instance().get_device(ctx->device).queues_wait_and_throw()));
+        memcpy(data, (const char *) tensor->data + offset, size);
+        if (soa) {
+            ggml_sycl_kv_soa_span_to_canonical(data, data, size);
+        }
+        return;
+    }
+
     // a packed mask holds fewer bytes than size, and a compact one has no more allocated
     if (!bits && !ggml_sycl_buffer_download_staged(ctx, (char *) data, (const char *) tensor->data + offset, size, soa)) {
         SYCL_CHECK(CHECK_TRY_ERROR(stream.memcpy(data, (const char *) tensor->data + offset, size).wait()));
@@ -1989,6 +2050,7 @@ static bool
 ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
                                     const ggml_tensor *src,
                                     ggml_tensor *dst) try {
+    ggml_sycl_host_kv_written(buffer);
     bool is_cpy_supported = ggml_backend_buffer_is_sycl(src->buffer);
     if (ggml_sycl_moe_reordered_owner(src) || ggml_sycl_moe_reordered_owner(dst)) {
         return false;
@@ -2085,6 +2147,7 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
 static void ggml_backend_sycl_buffer_clear(ggml_backend_buffer_t buffer,
                                            uint8_t value) try {
     GGML_SYCL_DEBUG("[SYCL] call %s: size=%zu\n", __func__, buffer->size);
+    ggml_sycl_host_kv_written(buffer);
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
 
     ggml_sycl_set_device(ctx->device);
@@ -2114,6 +2177,7 @@ static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu value=%u\n", size, offset, value);
+    ggml_sycl_host_kv_written(buffer);
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     SYCL_CHECK(ggml_sycl_set_device(ctx->device));
     ggml_sycl_upload_join(ctx->device);
@@ -2213,7 +2277,13 @@ ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
     bool use_usm_system = check_usm_system(buft_ctx->device, aligned_size);
 
     void * dev_ptr;
-    if (use_usm_system) {
+    if (buft_ctx->host) {
+        use_usm_system = false;
+        dev_ptr = ggml_backend_sycl_host_malloc(buft_ctx->device, size);
+        if (!dev_ptr) {
+            return nullptr;
+        }
+    } else if (use_usm_system) {
         GGML_SYCL_DEBUG("[SYCL] allocating %zu Bytes with USM system\n", size);
         dev_ptr = (void *)aligned_malloc_host(alignment, aligned_size);
         if (!dev_ptr) {
@@ -2228,6 +2298,8 @@ ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
         }
     }
     ggml_backend_sycl_buffer_context * ctx = new  ggml_backend_sycl_buffer_context(buft_ctx->device, dev_ptr, buft_ctx->stream, use_usm_system);
+    ctx->is_usm_host = buft_ctx->host;
+    ctx->usm_host_size = size;
     return ggml_backend_buffer_init(buft, ggml_backend_sycl_buffer_interface, ctx, size);
 }
 catch (sycl::exception const &exc) {
@@ -8155,13 +8227,14 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
     ggml_sycl_upload_join(sycl_ctx->device);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT((buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) || ggml_backend_sycl_buft_is_reorder(buf->buft)) &&
+    GGML_ASSERT((buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) || ggml_backend_sycl_buft_is_extra(buf->buft)) &&
                 "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
     if (ggml_sycl_moe_fill_reordered(sycl_ctx, tensor, data, offset, size)) {
         return;
     }
-    if (ggml_sycl_kq_mask_is_bits(tensor) || ggml_sycl_kv_is_soa(tensor) || ggml_sycl_moe_reordered_owner(tensor)) {
+    if (ggml_sycl_kq_mask_is_bits(tensor) || ggml_sycl_kv_is_soa(tensor) || ggml_sycl_moe_reordered_owner(tensor) ||
+        ggml_sycl_is_host_kv(tensor)) {
         // packing and permuting work on a host copy, which the staged upload takes care of
         ggml_backend_sycl_buffer_set_tensor(buf, tensor, data, offset, size);
         return;
@@ -8240,10 +8313,11 @@ static void ggml_backend_sycl_get_tensor_async(ggml_backend_t backend,
     ggml_sycl_upload_join(sycl_ctx->device);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT((buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) || ggml_backend_sycl_buft_is_reorder(buf->buft)) &&
+    GGML_ASSERT((buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) || ggml_backend_sycl_buft_is_extra(buf->buft)) &&
                 "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-    if (ggml_sycl_kq_mask_is_bits(tensor) || ggml_sycl_kv_is_soa(tensor) || ggml_sycl_moe_reordered_owner(tensor)) {
+    if (ggml_sycl_kq_mask_is_bits(tensor) || ggml_sycl_kv_is_soa(tensor) || ggml_sycl_moe_reordered_owner(tensor) ||
+        ggml_sycl_is_host_kv(tensor)) {
         // unpacking and unpermuting need the bytes in hand, so this one copy has to be synchronous
         ggml_backend_sycl_buffer_get_tensor(buf, tensor, data, offset, size);
         return;
@@ -9703,6 +9777,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+        // SET_ROWS keeps the window of a K/V cache in host memory up to date, any other write (a K-shift) does not
+        if (node->op != GGML_OP_SET_ROWS && ggml_sycl_is_host_kv(node)) {
+            const ggml_tensor * root = node->view_src ? node->view_src : node;
+            ggml_sycl_host_kv_invalidate(root->data, ggml_nbytes(root), sycl_ctx->stream());
+        }
 
         // the nodes of a QSA mask chain whose flash attention reads the selection list itself
         if (ggml_sycl_qsa_mask_absorbs(cgraph, i)) {
@@ -9834,11 +9913,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
 
 #ifndef NDEBUG
-        assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
+        assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) ||
+               ggml_backend_sycl_buft_is_extra(node->buffer->buft));
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             if (node->src[j] != nullptr) {
                 assert(node->src[j]->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) ||
-                       ggml_backend_sycl_buft_is_reorder(node->src[j]->buffer->buft));
+                       ggml_backend_sycl_buft_is_extra(node->src[j]->buffer->buft));
             }
         }
 #endif
@@ -10350,7 +10430,10 @@ static bool mul_mat_id_runs_on_device(ggml_backend_sycl_context & ctx, const ggm
 // hands each backend its own cgraph, so those graphs are still recordable one by one.
 // Split buffers are not: they dispatch across all devices from a single node.
 static bool node_is_device_local(ggml_backend_buffer_type_t device_buft, const ggml_tensor * node) {
-    if (node->buffer == nullptr || node->buffer->buft != device_buft) {
+    auto is_local = [&](ggml_backend_buffer_type_t buft) {
+        return buft == device_buft || (ggml_backend_sycl_buft_is_extra(buft) && buft->device == device_buft->device);
+    };
+    if (node->buffer == nullptr || !is_local(node->buffer->buft)) {
         return false;
     }
     for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -10362,8 +10445,7 @@ static bool node_is_device_local(ggml_backend_buffer_type_t device_buft, const g
             return false;
         }
         // host and other backends' buffers are read through their own copies, not recorded
-        const bool reorder_buft = ggml_backend_sycl_buft_is_reorder(src->buffer->buft) && src->buffer->buft->device == device_buft->device;
-        if (ggml_backend_buffer_is_sycl(src->buffer) && src->buffer->buft != device_buft && !reorder_buft) {
+        if (ggml_backend_buffer_is_sycl(src->buffer) && !is_local(src->buffer->buft)) {
             return false;
         }
     }
@@ -12403,6 +12485,27 @@ static ggml_backend_buffer_type_t * ggml_backend_sycl_device_get_extra_bufts(ggm
     return lists[device];
 }
 
+// Buffers in pinned host memory that belong to the device all the same: the scheduler copies nothing, the kernels
+// address the memory directly. For large tensors of which an op reads a small part, like the K/V of sparse attention.
+static ggml_backend_buffer_type_t ggml_backend_sycl_device_get_host_usm_buffer_type(ggml_backend_dev_t dev) {
+    static std::mutex mutex;
+    static ggml_backend_buffer_type types[GGML_SYCL_MAX_DEVICES] = {};
+
+    const int device = static_cast<const ggml_backend_sycl_device_context *>(dev->context)->device;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (types[device].context == nullptr) {
+        queue_ptr stream = &dpct::dev_mgr::instance().get_device(device).default_queue();
+        auto * ctx = new ggml_backend_sycl_buffer_type_context{device, GGML_SYCL_NAME + std::to_string(device) + "_HostUSM", stream};
+        ctx->host = true;
+        types[device] = {
+            /* .iface    = */ ggml_backend_sycl_buffer_type_interface,
+            /* .device   = */ dev,
+            /* .context  = */ ctx,
+        };
+    }
+    return &types[device];
+}
+
 static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, const char *name) {
     GGML_UNUSED(reg);
 
@@ -12412,6 +12515,10 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
 
     if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
         return (void *)ggml_backend_sycl_device_get_extra_bufts;
+    }
+
+    if (strcmp(name, "ggml_backend_dev_get_host_usm_buffer_type") == 0) {
+        return (void *)ggml_backend_sycl_device_get_host_usm_buffer_type;
     }
 
     // Tensor parallelism (--split-mode tensor) entry points.

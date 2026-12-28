@@ -1810,6 +1810,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD_DIR"));
     add_opt(common_arg(
+        {"--kv-sparse-host"},
+        {"--no-kv-sparse-host"},
+        "keep the K/V of sparse attention layers in pinned host memory, which the GPU reads directly (SYCL and qwen4exp only, default: disabled)",
+        [](common_params & params, bool value) {
+            params.kv_sparse_host = value;
+        }
+    ).set_env("LLAMA_ARG_KV_SPARSE_HOST"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

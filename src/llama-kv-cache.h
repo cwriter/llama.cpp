@@ -121,12 +121,17 @@ public:
                        bool   is_indexer = false,
         // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
+        const layer_filter_cb & filter_mmap = nullptr,
+        // keep the K/V of these layers in pinned host memory that belongs to the device of the layer
+                         bool   host_usm = false);
 
     ~llama_kv_cache() = default;
 
     // the K/V of layer il are in the file-backed host buffer
     bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
+
+    // the K/V of layer il are in pinned host memory that its device reads directly
+    bool layer_in_host_usm(int32_t il) const { return kv_host_layers.count(il) > 0; }
 
     // t (or the tensor it views) is in a --kv-offload-dir file, also in a no-alloc load
     static bool tensor_in_file(const ggml_tensor * t);
@@ -354,6 +359,7 @@ private:
     };
     std::unique_ptr<kv_file_map> kv_file;
     std::set<int32_t>            kv_file_layers;
+    std::set<int32_t>            kv_host_layers;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;

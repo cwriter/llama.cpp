@@ -1,5 +1,6 @@
 #include "norm-rope.hpp"
 #include "rope-pair.hpp"
+#include "host-kv.hpp"
 #include "kv-soa.hpp"
 #include "fwht.hpp"
 #include "sg-block-io.hpp"
@@ -122,8 +123,10 @@ static bool norm_rope_match_tail(const ggml_cgraph * cgraph, int i, norm_rope_ta
             sr->ne[0] == sv->ne[0] && sr->nb[0] == sizeof(block_q8_0) && sr->ne[2] == 1 && sr->ne[3] == 1 &&
             sr->src[1] && (sr->src[1]->type == GGML_TYPE_I64 || sr->src[1]->type == GGML_TYPE_I32) &&
             ggml_is_contiguous(sr->src[1]) && ggml_nelements(sr->src[1]) == ro->ne[2]) {
-            tl.sr   = sr;
-            tl.last = k;
+            if (!ggml_sycl_is_host_kv(sr) || ggml_sycl_host_kv_can_store_rows(sr)) {
+                tl.sr   = sr;
+                tl.last = k;
+            }
         }
     }
     return true;
@@ -176,6 +179,18 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
     const size_t sd2 = mode == 0 ? ro->nb[2] / sizeof(float) : (size_t) D * ne1;
     // mode 2: cache row idx[token], head i1 at blocks [i1 * D / 32, (i1 + 1) * D / 32)
     char *       cache = mode == 2 ? (char *) tl.sr->data : nullptr;
+    // a cache in host memory: the rows go to device memory in token order first
+    const bool   host_kv = mode == 2 && ggml_sycl_is_host_kv(tl.sr);
+    ggml_sycl_pool_alloc<char> host_kv_rows(ctx.pool());
+    if (host_kv) {
+        cache = host_kv_rows.alloc(tl.sr->nb[1] * ne2);
+    }
+    const auto finish = [&]() {
+        if (host_kv) {
+            ggml_sycl_host_kv_store_rows(tl.sr, cache, ctx.stream());
+        }
+        return mode == 0 ? 3 : tl.last - i + 1;
+    };
     const size_t crow  = mode == 2 ? tl.sr->nb[1] : 0;
     const void * cidx  = mode == 2 ? tl.sr->src[1]->data : nullptr;
     const bool   i64   = mode == 2 && tl.sr->src[1]->type == GGML_TYPE_I64;
@@ -252,7 +267,7 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                 if constexpr (MC < 2) {
                     sg_block_store<NR>(sg, dst + i1 * sd1 + i2 * sd2, y);
                 } else {
-                    const int64_t row = i64 ? ((const int64_t *) cidx)[i2] : ((const int32_t *) cidx)[i2];
+                    const int64_t row = host_kv ? i2 : i64 ? ((const int64_t *) cidx)[i2] : ((const int32_t *) cidx)[i2];
                     ggml_sycl_regs_to_q8_0<DC>(sg, y, cache + (size_t) row * crow + (size_t) i1 * (DC / QK8_0) * sizeof(block_q8_0));
                 }
             });
@@ -278,7 +293,7 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
             case 128: launch_rot(std::integral_constant<int, 128>{}); break;
             default:  launch_rot(std::integral_constant<int, 256>{}); break;
         }
-        return mode == 0 ? 3 : tl.last - i + 1;
+        return finish();
     }
 
     ctx.stream()->submit([&](sycl::handler & cgh) {
@@ -339,7 +354,7 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                 }
                 const float d  = amax / ((1 << 7) - 1);
                 const float id = d ? 1.0f / d : 0.0f;
-                const int64_t row = i64 ? ((const int64_t *) cidx)[i2] : ((const int32_t *) cidx)[i2];
+                const int64_t row = host_kv ? i2 : i64 ? ((const int64_t *) cidx)[i2] : ((const int32_t *) cidx)[i2];
                 char * blk = cache + (size_t) row * crow + (size_t) ((i1 * D + t) / QK8_0) * sizeof(block_q8_0);
                 *(sycl::half *) blk = (sycl::half) d;
                 int8_t * qs = (int8_t *) (blk + sizeof(sycl::half));
@@ -349,5 +364,5 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
             }
         });
     });
-    return mode == 0 ? 3 : tl.last - i + 1;
+    return finish();
 }

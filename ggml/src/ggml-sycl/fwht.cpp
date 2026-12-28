@@ -1,5 +1,6 @@
 #include "sg-block-io.hpp"
 #include "fwht.hpp"
+#include "host-kv.hpp"
 #include "kv-soa.hpp"
 
 #include <cmath>
@@ -431,7 +432,7 @@ static int fwht_set_rows_match(const ggml_cgraph * cgraph, int i) {
         if (root != mm) {
             continue;
         }
-        if (sr->type != GGML_TYPE_Q8_0 || ggml_sycl_kv_is_soa(sr) || (sr->view_src && ggml_sycl_kv_is_soa(sr->view_src)) ||
+        if (sr->type != GGML_TYPE_Q8_0 || ggml_sycl_is_host_kv(sr) || ggml_sycl_kv_is_soa(sr) || (sr->view_src && ggml_sycl_kv_is_soa(sr->view_src)) ||
             !ggml_is_contiguous(sv) || sv->ne[0] % N != 0 || ggml_nrows(x) != (sv->ne[0] / N) * ggml_nrows(sv) ||
             sr->ne[0] != sv->ne[0] || sr->nb[0] != sizeof(block_q8_0) || sr->ne[2] != 1 || sr->ne[3] != 1 || !sr->src[1] ||
             !ggml_is_contiguous(sr->src[1]) || (sr->src[1]->type != GGML_TYPE_I64 && sr->src[1]->type != GGML_TYPE_I32) ||

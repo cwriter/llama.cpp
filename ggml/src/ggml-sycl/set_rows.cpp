@@ -1,4 +1,5 @@
 #include "set_rows.hpp"
+#include "host-kv.hpp"
 #include "kv-soa.hpp"
 #include "cpy.hpp"
 #include "fill.hpp"
@@ -737,6 +738,32 @@ void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src1 = dst->src[1];
 
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
+
+    if (ggml_sycl_host_kv_can_store_rows(dst)) {
+        // quantize into device memory in the order of src0, with row i as the index of row i, then copy whole rows
+        const int64_t                 n = ggml_nelements(src1);
+        ggml_sycl_pool_alloc<char>    rows(ctx.pool(), n * dst->nb[1]);
+        ggml_sycl_pool_alloc<int32_t> iota(ctx.pool(), n);
+        int32_t * ids = iota.get();
+        ctx.stream()->parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { ids[i] = (int32_t) i[0]; });
+
+        ggml_tensor idx  = *src1;
+        ggml_tensor tmp  = *dst;
+        idx.type   = GGML_TYPE_I32;
+        idx.data   = ids;
+        idx.nb[0]  = sizeof(int32_t);
+        idx.nb[1]  = idx.nb[2] = idx.nb[3] = n * sizeof(int32_t);
+        tmp.data   = rows.get();
+        tmp.src[1] = &idx;
+        GGML_SYCL_DISPATCH_FLOAT_TYPES(src0->type, TIn, set_rows_sycl<TIn, int32_t>(ctx, src0, &idx, &tmp););
+        ggml_sycl_host_kv_store_rows(dst, rows.get(), ctx.stream());
+        return;
+    }
+    if (ggml_sycl_is_host_kv(dst)) {
+        const ggml_tensor * root = dst->view_src ? dst->view_src : dst;
+        ggml_sycl_host_kv_invalidate(root->data, ggml_nbytes(root), ctx.stream());
+    }
+
     GGML_SYCL_DISPATCH_FLOAT_TYPES(src0->type, TIn,
         if (src1->type == GGML_TYPE_I64) {
             set_rows_sycl<TIn, int64_t>(ctx, src0, src1, dst);

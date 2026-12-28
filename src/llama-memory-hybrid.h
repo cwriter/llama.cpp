@@ -43,7 +43,9 @@ public:
     const layer_filter_cb & filter_recr = nullptr,
                             /* K/V of the sparse attention layers in a mapped file in this dir */
                const char * attn_mmap_dir = nullptr,
-    const layer_filter_cb & filter_attn_mmap = nullptr);
+    const layer_filter_cb & filter_attn_mmap = nullptr,
+                            /* or in pinned host memory */
+                     bool   attn_host = false);
 
     ~llama_memory_hybrid() = default;
 

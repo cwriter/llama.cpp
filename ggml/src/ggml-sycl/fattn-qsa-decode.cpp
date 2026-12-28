@@ -1,4 +1,5 @@
 #include "fattn-qsa-decode.hpp"
+#include "host-kv.hpp"
 #include "kq-mask-bits.hpp"
 #include "kv-soa.hpp"
 
@@ -63,6 +64,9 @@ struct qsa_dec_args {
     int          n_chunks;
     uint32_t     tps_mp, tps_sh; // init_fastdiv_values(n_tps)
     float        scale;
+    // K/V in host memory: the windows of their rows, and the stream of the first list
+    ggml_sycl_host_kv_window wk, wv;
+    int32_t                  strm;
 };
 
 template <int D, int G, int R, int KV, bool MBITS>
@@ -306,10 +310,23 @@ static inline int qsa_dec_v_off(int i, int row_bytes) {
     return off + 64 <= row_bytes ? off : row_bytes - 64;
 }
 
+// the slots of the cells of list stream strm in the window w of a cache in host memory, -1 where it does not hold them
+template <int N>
+ESIMD_INLINE sycl::ext::intel::esimd::simd<int32_t, N> qsa_dec_slots(const ggml_sycl_host_kv_window & w,
+                                                                     sycl::ext::intel::esimd::simd<int32_t, N> cell, int strm) {
+    using namespace sycl::ext::intel::esimd;
+    cell.merge(simd<int32_t, N>(0), cell < 0);
+    simd<int32_t, N> slot = (cell + strm * w.stream_step) & w.mask;
+    simd<int32_t, N> tag  = gather<int32_t, N>(w.tag, simd<uint32_t, N>(slot) * 4);
+    slot.merge(simd<int32_t, N>(-1), tag != cell + strm * w.n_cells);
+    return slot;
+}
+
 // the V slice [32i, 32i+32) of 16 listed cells, as stored (canonical: from qsa_dec_v_off); a negative cell reads cell 0
-template <int D, bool SOA>
+template <int D, bool SOA, bool WIN>
 ESIMD_INLINE void qsa_dec_load_v(sycl::ext::intel::esimd::simd<uint16_t, 32> (&vr)[16],
-                                 sycl::ext::intel::esimd::simd<int32_t, 16> cv, const qsa_dec_args & a, int g, int s,
+                                 sycl::ext::intel::esimd::simd<int32_t, 16> cv,
+                                 sycl::ext::intel::esimd::simd<int32_t, 16> slot, const qsa_dec_args & a, int g, int s,
                                  int i) {
     using namespace sycl::ext::intel::esimd;
     cv.merge(simd<int32_t, 16>(0), cv < 0);
@@ -317,6 +334,11 @@ ESIMD_INLINE void qsa_dec_load_v(sycl::ext::intel::esimd::simd<uint16_t, 32> (&v
 #pragma unroll
     for (int c = 0; c < 16; ++c) {
         const char * vp = a.V + (size_t) cv[c] * a.v_nb1 + (size_t) g * a.v_nb2 + (size_t) s * a.v_nb3;
+        if constexpr (WIN) {
+            if (slot[c] >= 0) {
+                vp = a.wv.data + (size_t) slot[c] * a.v_nb1 + (size_t) g * a.v_nb2;
+            }
+        }
         if constexpr (SOA) {
             vr[c].template select<16, 1>(0) = block_load<uint16_t, 16>((const uint16_t *) (vp + 32 * i), overaligned_tag<16>{});
             vr[c].template select<8, 1>(16) = block_load<uint16_t, 8>((const uint16_t *) (vp + D), overaligned_tag<16>{});
@@ -336,7 +358,8 @@ ESIMD_INLINE void qsa_dec_load_v(sycl::ext::intel::esimd::simd<uint16_t, 32> (&v
 //            the int32 dots are scaled by the cell's and the head's block scale
 //   phase 2: thread i takes features [32i, 32i+32): per 16 cells, V in f16 in VNNI pairs of
 //            cells times the softmax weights of heads 0-7 and 8-(G-1), four f16 dpas
-template <int D, int G, int R, bool SOA, bool MBITS>
+// WIN: K/V in host memory, read from the windows where they hold the row
+template <int D, int G, int R, bool SOA, bool MBITS, bool WIN>
 struct qsa_dec_attend_xmx_kernel {
     qsa_dec_args a;
 
@@ -422,11 +445,20 @@ struct qsa_dec_attend_xmx_kernel {
 
         // every K row of this thread's cells in flight at once; a cell that does not count reads
         // cell 0 and is never scored
+        simd<int32_t, CPT> kslot = -1;
+        if constexpr (WIN) {
+            kslot = qsa_dec_slots<CPT>(a.wk, cell, a.strm + s);
+        }
         simd<uint32_t, QB / 4> krow[CPT];
 #pragma unroll
         for (int n = 0; n < CPT; ++n) {
             const uint32_t * kp = (const uint32_t *) (a.K + (size_t) cell[n] * a.k_nb1 + (size_t) g * a.k_nb2 +
                                                       (size_t) s * a.k_nb3);
+            if constexpr (WIN) {
+                if (kslot[n] >= 0) {
+                    kp = (const uint32_t *) (a.wk.data + (size_t) kslot[n] * a.k_nb1 + (size_t) g * a.k_nb2);
+                }
+            }
             krow[n].template select<64, 1>(0) = block_load<uint32_t, 64>(kp, overaligned_tag<16>{});
             krow[n].template select<4, 1>(64) = block_load<uint32_t, 4>(kp + 64, overaligned_tag<16>{});
         }
@@ -493,6 +525,13 @@ struct qsa_dec_attend_xmx_kernel {
         for (int u = 0; u < R / 64; ++u) {
             cells.template select<64, 1>(64 * u) = slm_block_load<int32_t, 64>(SLM_C + 256 * u);
         }
+        simd<int32_t, R> vslot = -1;
+        if constexpr (WIN) {
+#pragma unroll
+            for (int u = 0; u < R / 32; ++u) {
+                vslot.template select<32, 1>(32 * u) = qsa_dec_slots<32>(a.wv, cells.template select<32, 1>(32 * u), a.strm + s);
+            }
+        }
         simd<float, R> p[G];
         float          mx[G], sm[G];
 #pragma unroll
@@ -522,12 +561,12 @@ struct qsa_dec_attend_xmx_kernel {
         const int vk = SOA ? 0 : (34 * i - qsa_dec_v_off(i, QB)) / 2;
         // V of 16 cells per step; the next step's loads are issued before this step's math
         simd<uint16_t, 32> vraw[2][16];
-        qsa_dec_load_v<D, SOA>(vraw[0], cells.template select<16, 1>(0), a, g, s, i);
+        qsa_dec_load_v<D, SOA, WIN>(vraw[0], cells.template select<16, 1>(0), vslot.template select<16, 1>(0), a, g, s, i);
 #pragma unroll
         for (int st = 0; st < R / 16; ++st) {
             const int n0 = 16 * st;
             if (st + 1 < R / 16) {
-                qsa_dec_load_v<D, SOA>(vraw[(st + 1) & 1], cells.template select<16, 1>(n0 + 16), a, g, s, i);
+                qsa_dec_load_v<D, SOA, WIN>(vraw[(st + 1) & 1], cells.template select<16, 1>(n0 + 16), vslot.template select<16, 1>(n0 + 16), a, g, s, i);
             }
             simd<int32_t, 16> cv = cells.template select<16, 1>(n0);
             simd_mask<16>     vv = cv >= 0;
@@ -657,11 +696,11 @@ static void qsa_dec_launch(const qsa_dec_args & a, int n_rows, dpct::queue_ptr s
     });
 }
 
-template <int D, int G, int R, bool SOA, bool MBITS>
+template <int D, int G, int R, bool SOA, bool MBITS, bool WIN>
 static void qsa_dec_launch_xmx(const qsa_dec_args & a, int n_rows, dpct::queue_ptr stream) {
     stream->submit([&](sycl::handler & cgh) {
         cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(n_rows, a.n_head_kv, (size_t) a.n_chunks * (D / 32)), sycl::range<3>(1, 1, D / 32)),
-                         qsa_dec_attend_xmx_kernel<D, G, R, SOA, MBITS>{ a });
+                         qsa_dec_attend_xmx_kernel<D, G, R, SOA, MBITS, WIN>{ a });
     });
 }
 
@@ -787,12 +826,20 @@ bool ggml_sycl_qsa_decode_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, 
                 ggml_type_name(K->type), mbits ? "bits" : "f16");
     }
     if (xmx) {
-        if (soa) {
-            mbits ? qsa_dec_launch_xmx<D, G, QSA_DEC_R_XMX, true, true>(a, n_rows, stream)
-                  : qsa_dec_launch_xmx<D, G, QSA_DEC_R_XMX, true, false>(a, n_rows, stream);
+        const auto launch = [&](auto soa_c, auto win_c) {
+            constexpr bool SOA = decltype(soa_c)::value;
+            constexpr bool WIN = decltype(win_c)::value;
+            mbits ? qsa_dec_launch_xmx<D, G, QSA_DEC_R_XMX, SOA, true, WIN>(a, n_rows, stream)
+                  : qsa_dec_launch_xmx<D, G, QSA_DEC_R_XMX, SOA, false, WIN>(a, n_rows, stream);
+        };
+        int32_t    strm_v = 0;
+        const bool win    = ggml_sycl_host_kv_get(K, a.wk, a.strm) && ggml_sycl_host_kv_get(V, a.wv, strm_v) && strm_v == a.strm &&
+                            (K->ne[3] == 1 || (K->nb[3] == a.wk.row * a.wk.n_cells && V->nb[3] == a.wv.row * a.wv.n_cells));
+        if (win) {
+            ggml_sycl_host_kv_fetch(K, a.wk, V, a.wv, a.strm, idx, stream);
+            soa ? launch(std::true_type{}, std::true_type{}) : launch(std::false_type{}, std::true_type{});
         } else {
-            mbits ? qsa_dec_launch_xmx<D, G, QSA_DEC_R_XMX, false, true>(a, n_rows, stream)
-                  : qsa_dec_launch_xmx<D, G, QSA_DEC_R_XMX, false, false>(a, n_rows, stream);
+            soa ? launch(std::true_type{}, std::false_type{}) : launch(std::false_type{}, std::false_type{});
         }
     } else if (q8 && soa) {
         mbits ? qsa_dec_launch<D, G, QSA_DEC_R, QSA_DEC_Q8_0_SOA, true>(a, n_rows, stream)
