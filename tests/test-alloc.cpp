@@ -695,6 +695,36 @@ static void test_reallocation() {
     }
 }
 
+// a graph whose output got a narrower type than planned must not keep the inplace reuse of its wider src
+static void test_reallocation_inplace_type_change() {
+    dummy_backend    backend = dummy_backend_init(256, /*align*/ 4);
+    ggml_gallocr_ptr galloc;
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x[4];
+        x[0] = make_input_1d(ctx, 8);
+        x[1] = ggml_scale(ctx, x[0], 2.0f);
+        x[2] = ggml_silu(ctx, x[1]);
+        x[2]->type  = type;
+        x[2]->nb[0] = ggml_type_size(type);
+        for (int i = 1; i < GGML_MAX_DIMS; i++) {
+            x[2]->nb[i] = x[2]->nb[i - 1] * x[2]->ne[i - 1];
+        }
+        x[3] = ggml_sum(ctx, x[2]);
+        assign_names(ctx);
+
+        if (!galloc) {
+            galloc = allocate_graph(graph, x[3], &backend.buffer_type);
+        } else {
+            ggml_set_output(x[3]);
+            ggml_build_forward_expand(graph, x[3]);
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        }
+        check_all_allocated(graph);
+        GGML_ASSERT(type == GGML_TYPE_F32 || !memory_overlap(x[1], x[2]));
+    }
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -1470,6 +1500,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_reallocation_inplace_type_change", test_reallocation_inplace_type_change);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);

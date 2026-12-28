@@ -495,6 +495,7 @@ struct hash_node {
     struct buffer_address addr;
     bool allocated;
     bool absorbed; // the backend fuses this node away, so it gets no buffer
+    int inplace_src; // 1 + the index of the src whose memory this node reuses, 0 if none
     size_t size_floor; // planned size carried over from the previous plan of the same topology
 };
 
@@ -511,6 +512,7 @@ struct leaf_alloc {
 
 struct node_alloc {
     struct tensor_alloc dst;
+    int inplace_src; // see hash_node
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
@@ -842,6 +844,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
                             hn->buffer_id = view_src_hn->buffer_id;
                             hn->addr = view_src_hn->addr;
+                            hn->inplace_src = i + 1;
                             p_hn->allocated = false; // avoid freeing the parent
                             view_src_hn->allocated = false;
                             ggml_gallocr_free_extra_space(galloc, node, view_src);
@@ -851,6 +854,7 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                         AT_PRINTF("reusing parent %s for %s\n", parent->name, node->name);
                         hn->buffer_id = p_hn->buffer_id;
                         hn->addr = p_hn->addr;
+                        hn->inplace_src = i + 1;
                         p_hn->allocated = false; // avoid freeing the parent
                         ggml_gallocr_free_extra_space(galloc, node, parent);
                         return;
@@ -1117,6 +1121,7 @@ static bool ggml_gallocr_reserve_n_impl(
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
         node_alloc->dst.absorbed = ggml_gallocr_hash_get(galloc, node)->absorbed;
+        node_alloc->inplace_src  = ggml_gallocr_hash_get(galloc, node)->inplace_src;
         if (node->view_src || node->data || node_alloc->dst.absorbed) {
             node_alloc->dst.buffer_id = -1;
             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
@@ -1358,6 +1363,18 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
             GGML_LOG_DEBUG("%s: fusion plan changed for node %s\n", __func__, node->name);
 #endif
             return true;
+        }
+
+        // the types can differ from the planned graph (GGML_SCHED_NARROW depends on the batch size): a node that got
+        // narrower than the src it was planned over would overwrite values that its kernel has not read yet
+        if (node_alloc->inplace_src > 0) {
+            const struct ggml_tensor * parent = node->src[node_alloc->inplace_src - 1];
+            if (parent == NULL || !ggml_are_same_layout(node, parent)) {
+#ifndef NDEBUG
+                GGML_LOG_DEBUG("%s: node %s can no longer reuse its src\n", __func__, node->name);
+#endif
+                return true;
+            }
         }
 
         if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
