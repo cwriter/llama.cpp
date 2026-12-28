@@ -193,7 +193,7 @@ static void set_rows_sycl_q(const char * __restrict__ src0_d,
         const set_rows_pos p = split((uint32_t) i);
         const char *  src_block   = src0_d + set_rows_offset(nb01, nb02, nb03, p.i01, p.i02, p.i03) + (size_t) p.i00 * qk * sizeof(TIn);
         const size_t  src1_offset = set_rows_offset(nb10, nb11, nb12, p.i01, p.i11, p.i12);
-        const int64_t dst_row     = src1_d[src1_offset / sizeof(TIdx)];
+        const int64_t dst_row     = src1_d ? (int64_t) src1_d[src1_offset / sizeof(TIdx)] : p.i01;
         const size_t  dst_offset  = set_rows_offset(nb1, nb2, nb3, dst_row, p.i02, p.i03) + (size_t) p.i00 * sizeof(blockType);
         char * dst_block = reinterpret_cast<char *>(reinterpret_cast<char *>(dst_d) + dst_offset);
         if constexpr (std::is_same_v<TIn, float>) {
@@ -740,19 +740,11 @@ void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
 
     if (ggml_sycl_host_kv_can_store_rows(dst)) {
-        // quantize into device memory in the order of src0, with row i as the index of row i, then copy whole rows
-        const int64_t                 n = ggml_nelements(src1);
-        ggml_sycl_pool_alloc<char>    rows(ctx.pool(), n * dst->nb[1]);
-        ggml_sycl_pool_alloc<int32_t> iota(ctx.pool(), n);
-        int32_t * ids = iota.get();
-        ctx.stream()->parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { ids[i] = (int32_t) i[0]; });
-
-        ggml_tensor idx  = *src1;
-        ggml_tensor tmp  = *dst;
-        idx.type   = GGML_TYPE_I32;
-        idx.data   = ids;
-        idx.nb[0]  = sizeof(int32_t);
-        idx.nb[1]  = idx.nb[2] = idx.nb[3] = n * sizeof(int32_t);
+        // quantize into device memory in the order of src0 (no indices: row i goes to row i), then copy whole rows
+        ggml_sycl_pool_alloc<char> rows(ctx.pool(), ggml_nelements(src1) * dst->nb[1]);
+        ggml_tensor idx = *src1;
+        ggml_tensor tmp = *dst;
+        idx.data   = nullptr;
         tmp.data   = rows.get();
         tmp.src[1] = &idx;
         GGML_SYCL_DISPATCH_FLOAT_TYPES(src0->type, TIn, set_rows_sycl<TIn, int32_t>(ctx, src0, &idx, &tmp););
