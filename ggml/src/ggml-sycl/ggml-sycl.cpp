@@ -1220,8 +1220,7 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
     }
 
     // llama.cpp names the KV cache tensors cache_k_l* / cache_v_l*; nothing else in a non-weight buffer carries that
-    // prefix. The QSA indexer cache (cache_idx_*) is written and read in half rows (raw | pooled key), less than a
-    // span, so it stays canonical
+    // prefix. The QSA indexer caches (cache_idx_*) have rows of less than a span, so they stay canonical
     if (g_ggml_sycl_enable_optimize && ggml_sycl_kv_soa_eligible(tensor) &&
         ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
         ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
@@ -9767,7 +9766,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (node->op == GGML_OP_SET_ROWS && ggml_sycl_fwht_set_rows_done(cgraph, i)) {
             continue;
         }
-        // the QSA indexer key cache writes, each chain computed at its SET_ROWS
+        // the QSA indexer key pooling, computed at its SET_ROWS
         if (ggml_sycl_qsa_kpool_absorbs(cgraph, i)) {
             continue;
         }
@@ -10740,7 +10739,7 @@ static int ggml_backend_sycl_fusion_absorbs(ggml_backend_t backend, const ggml_c
     if (const int n = ggml_sycl_qsa_live_absorbs(cgraph, node_idx)) {
         return n;
     }
-    // the QSA indexer key cache writes, each chain computed at its SET_ROWS
+    // the QSA indexer key pooling, computed at its SET_ROWS
     if (const int n = ggml_sycl_qsa_kpool_absorbs(cgraph, node_idx)) {
         return n;
     }

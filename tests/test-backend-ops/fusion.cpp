@@ -3262,8 +3262,8 @@ struct test_qsa_live : public test_case {
     }
 };
 
-// qwen4exp QSA indexer key cache: write each token's key | zeros row, then pool the new blocks
-// (gather, mean, rms norm, multi-section rope) into the pooled half of their rep rows (build_indexer)
+// qwen4exp QSA indexer key cache: write each token's key row, then pool the new blocks
+// (gather, mean, rms norm, multi-section rope) into their slots (build_qsa_sel)
 struct test_qsa_kpool : public test_case {
     const int64_t n_cells;
     const int64_t n_tok;
@@ -3295,31 +3295,27 @@ struct test_qsa_kpool : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { out }; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2*D, n_cells);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, D, n_cells);
         ggml_set_name(cache, "idx_cache");
+        ggml_tensor * pooled = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, D, n_cells);
+        ggml_set_name(pooled, "idx_pooled");
         ggml_tensor * k_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_tok);
         ggml_set_name(k_raw, "k_raw");
         ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tok);
         ggml_set_name(k_idxs, "k_idxs");
         ggml_tensor * pool_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kpool*n_new);
         ggml_set_name(pool_idxs, "pool_idxs");
-        ggml_tensor * pool_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_new);
-        ggml_set_name(pool_rep, "pool_rep");
+        ggml_tensor * pool_slot = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_new);
+        ggml_set_name(pool_slot, "pool_slot");
         ggml_tensor * pool_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*n_new);
         ggml_set_name(pool_pos, "pool_pos");
         ggml_tensor * norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
         ggml_set_name(norm_w, "norm_w");
 
         // the write, expanded first as cpy_k is in the model: the gather reads the cache, not its result
-        ggml_tensor * pzero  = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_tok), 0.0f);
-        ggml_tensor * packed = ggml_reshape_3d(ctx, ggml_concat(ctx, k_raw, pzero, 0), 2*D, 1, n_tok);
-        packed = ggml_view_2d(ctx, packed, 2*D, n_tok, packed->nb[2], 0);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache, packed, k_idxs));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache, k_raw, k_idxs));
 
-        ggml_tensor * key    = ggml_view_2d(ctx, cache, D, n_cells, cache->nb[1], 0);
-        ggml_tensor * pooled = ggml_view_2d(ctx, cache, D, n_cells, cache->nb[1], ggml_row_size(GGML_TYPE_Q8_0, D));
-
-        ggml_tensor * rows = ggml_reshape_3d(ctx, ggml_get_rows(ctx, key, pool_idxs), D, kpool, n_new);
+        ggml_tensor * rows = ggml_reshape_3d(ctx, ggml_get_rows(ctx, cache, pool_idxs), D, kpool, n_new);
         ggml_tensor * p = nullptr;
         for (int64_t i = 0; i < kpool; ++i) {
             ggml_tensor * slice = ggml_view_2d(ctx, rows, D, n_new, rows->nb[2], i*rows->nb[1]);
@@ -3331,10 +3327,11 @@ struct test_qsa_kpool : public test_case {
         p = ggml_rope_multi(ctx, ggml_reshape_3d(ctx, p, D, 1, n_new), pool_pos, nullptr, n_rot, sections, mode,
                             4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
         p = ggml_reshape_2d(ctx, p, D, n_new);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, pooled, p, pool_rep));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, pooled, p, pool_slot));
 
-        // read the whole cache back, after both writes
-        out = ggml_get_rows(ctx, cache, ggml_cast(ctx, ggml_arange(ctx, 0.0f, (float) n_cells, 1.0f), GGML_TYPE_I32));
+        // read both back, after the writes
+        ggml_tensor * all = ggml_cast(ctx, ggml_arange(ctx, 0.0f, (float) n_cells, 1.0f), GGML_TYPE_I32);
+        out = ggml_concat(ctx, ggml_get_rows(ctx, cache, all), ggml_get_rows(ctx, pooled, all), 0);
         ggml_set_name(out, "out");
         return out;
     }
@@ -3352,8 +3349,8 @@ struct test_qsa_kpool : public test_case {
                 // distinct cells
                 std::vector<int64_t> v(cells.begin(), cells.begin() + n_tok);
                 ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int64_t));
-            } else if (strcmp(t->name, "pool_rep") == 0) {
-                // distinct rep rows, some of them rows this step writes
+            } else if (strcmp(t->name, "pool_slot") == 0) {
+                // distinct slots
                 std::vector<int64_t> v(cells.end() - n_new, cells.end());
                 v[0] = cells[0];
                 ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int64_t));

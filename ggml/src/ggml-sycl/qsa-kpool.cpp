@@ -7,18 +7,16 @@
 
 #include <cstring>
 
-// The qwen4exp QSA indexer keeps one q8_0 cache row per cell, raw key | pooled key, and every
-// ubatch runs two short chains on it (build_indexer), one launch per node, on 128-float keys:
+// The qwen4exp QSA indexer keeps one q8_0 row per cell (raw key) and one per pool (pooled key). Every
+// ubatch pools the new pools with a short chain (build_qsa_sel), one launch per node, on 128-float keys:
 //
-//   write: SET_ROWS(cache, VIEW(RESHAPE(CONCAT(k_raw, FILL(0)))), k_idxs)
-//   pool:  rows   = RESHAPE(GET_ROWS(cache raw halves, new_pool_idxs))       [D, kpool, n_new]
-//          pooled = ADD(...ADD(CONT(VIEW(rows, 0)), VIEW(rows, 1))..., VIEW(rows, kpool-1))
-//          pooled = ROPE_MULTI(RESHAPE(MUL(RMS_NORM(SCALE(pooled)), w)), new_pool_pos)
-//          SET_ROWS(cache pooled halves, RESHAPE(pooled), new_pool_rep)
+//   rows   = RESHAPE(GET_ROWS(raw keys, new_pool_idxs))       [D, kpool, n_new]
+//   pooled = ADD(...ADD(CONT(VIEW(rows, 0)), VIEW(rows, 1))..., VIEW(rows, kpool-1))
+//   pooled = ROPE_MULTI(RESHAPE(MUL(RMS_NORM(SCALE(pooled)), w)), new_pool_pos)
+//   SET_ROWS(pooled keys, RESHAPE(pooled), new_pool_slot)
 //
-// The write becomes one kernel at its SET_ROWS (3 launches -> 1), the pool one work-group per pooled
-// key at the second SET_ROWS (8 launches -> 1). The other nodes of each chain are reported through
-// fusion_absorbs: ggml-alloc reserves nothing for them and keeps their inputs live until the SET_ROWS.
+// It becomes one work-group per pooled key at the SET_ROWS (8 launches -> 1). The other nodes are reported
+// through fusion_absorbs: ggml-alloc reserves nothing for them and keeps their inputs live until the SET_ROWS.
 // Every test below is structural, so the answer is the same before and after allocation.
 
 static constexpr int SYCL_QSA_KPOOL_WINDOW   = 40;
@@ -26,16 +24,10 @@ static constexpr int SYCL_QSA_KPOOL_MAX_POOL = 8;
 static constexpr int SYCL_QSA_KPOOL_NODES    = 2 * SYCL_QSA_KPOOL_MAX_POOL + 10;
 
 struct qsa_kpool_chain {
-    bool                pool;  // the pool chain, else the write chain
     const ggml_tensor * nodes[SYCL_QSA_KPOOL_NODES];
     int                 at[SYCL_QSA_KPOOL_NODES];
     int                 n_nodes;
 
-    // write: rows of x (ne[0] wide), then the fill value up to the row width
-    const ggml_tensor * x;
-    float               fill;
-
-    // pool
     const ggml_tensor * gather;  // the GET_ROWS
     const ggml_tensor * mul;     // norm * w
     const ggml_tensor * rope;
@@ -77,49 +69,6 @@ static bool qsa_kpool_dst_ok(const ggml_tensor * sr, int64_t width, int64_t n_ro
         ggml_nelements(idx) != n_rows) {
         return false;
     }
-    return true;
-}
-
-// the write chain from its SET_ROWS
-static bool qsa_kpool_match_write(const ggml_cgraph * cgraph, int i, qsa_kpool_chain & c) {
-    const ggml_tensor * sr = cgraph->nodes[i];
-    const ggml_tensor * vw = sr->src[0];
-    if (!vw || vw->op != GGML_OP_VIEW || vw->view_offs != 0 || !qsa_kpool_f32(vw)) {
-        return false;
-    }
-    const ggml_tensor * rs = vw->src[0];
-    if (!rs || rs->op != GGML_OP_RESHAPE || !qsa_kpool_f32(rs)) {
-        return false;
-    }
-    const ggml_tensor * cc = rs->src[0];
-    if (!cc || cc->op != GGML_OP_CONCAT || !qsa_kpool_f32(cc) || ggml_get_op_params_i32(cc, 0) != 0) {
-        return false;
-    }
-    const ggml_tensor * x  = cc->src[0];
-    const ggml_tensor * fl = cc->src[1];
-    if (!qsa_kpool_f32(x) || !fl || fl->op != GGML_OP_FILL || !qsa_kpool_f32(fl) || !ggml_are_same_shape(x, fl)) {
-        return false;
-    }
-    // [width, n_rows] all the way: the view and reshape only regroup whole rows
-    const int64_t width  = cc->ne[0];
-    const int64_t n_rows = ggml_nrows(cc);
-    if (x->ne[0] >= width || vw->ne[0] != width || ggml_nrows(vw) != n_rows || !qsa_kpool_dst_ok(sr, width, n_rows)) {
-        return false;
-    }
-    if (n_rows > INT32_MAX / width) {
-        return false;
-    }
-
-    c.pool    = false;
-    c.n_nodes = 0;
-    for (const ggml_tensor * t : { fl, cc, rs, vw }) {
-        if (!qsa_kpool_private(cgraph, t, 1)) {
-            return false;
-        }
-        qsa_kpool_add(c, t);
-    }
-    c.x    = x;
-    c.fill = ggml_get_op_params_f32(fl, 0);
     return true;
 }
 
@@ -224,7 +173,6 @@ static bool qsa_kpool_match_pool(const ggml_cgraph * cgraph, int i, qsa_kpool_ch
         return false;
     }
 
-    c.pool    = true;
     c.n_nodes = 0;
     if (!qsa_kpool_private(cgraph, gr, 1) || !qsa_kpool_private(cgraph, rows, kpool)) {
         return false;
@@ -260,14 +208,14 @@ static bool qsa_kpool_match_pool(const ggml_cgraph * cgraph, int i, qsa_kpool_ch
     return true;
 }
 
-// both chains: the structure, then every chain node in the window before the SET_ROWS, and nothing
+// the structure, then every chain node in the window before the SET_ROWS, and nothing
 // in between writing what the kernel now reads later than the graph did
 static bool qsa_kpool_match(const ggml_cgraph * cgraph, int i, qsa_kpool_chain & c) {
     const ggml_tensor * sr = cgraph->nodes[i];
     if (sr->op != GGML_OP_SET_ROWS || sr->type != GGML_TYPE_Q8_0 || !sr->src[0]) {
         return false;
     }
-    if (!(sr->src[0]->op == GGML_OP_VIEW ? qsa_kpool_match_write(cgraph, i, c) : qsa_kpool_match_pool(cgraph, i, c))) {
+    if (!qsa_kpool_match_pool(cgraph, i, c)) {
         return false;
     }
     const int lo = std::max(0, i - SYCL_QSA_KPOOL_WINDOW);
@@ -282,10 +230,6 @@ static bool qsa_kpool_match(const ggml_cgraph * cgraph, int i, qsa_kpool_chain &
         if (c.at[k] < 0) {
             return false;
         }
-    }
-    if (!c.pool) {
-        // x was read by the CONCAT (nodes[1])
-        return !ggml_sycl_written_between(cgraph, c.x, c.at[1], i);
     }
     // the cache rows were read by the GET_ROWS (nodes[0]); the rest were read further down
     const ggml_tensor * gr = c.gather;
@@ -306,8 +250,6 @@ static int qsa_kpool_reader_of(const ggml_cgraph * cgraph, int i) {
     }
     const ggml_tensor * n = cgraph->nodes[i];
     switch (n->op) {
-        case GGML_OP_FILL:
-        case GGML_OP_CONCAT:
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
         case GGML_OP_GET_ROWS:
@@ -345,70 +287,6 @@ static int qsa_kpool_reader_of(const ggml_cgraph * cgraph, int i) {
 
 int ggml_sycl_qsa_kpool_absorbs(const ggml_cgraph * cgraph, int node_idx) {
     return qsa_kpool_reader_of(cgraph, node_idx) >= 0 ? 1 : 0;
-}
-
-// one q8_0 block, rounded as cpy_blck_f32_q8_0 does it
-static inline void qsa_kpool_store_block(const float * v, char * blk) {
-    float amax = 0.0f;
-    for (int j = 0; j < QK8_0; ++j) {
-        amax = sycl::fmax(amax, sycl::fabs(v[j]));
-    }
-    const float d  = amax / ((1 << 7) - 1);
-    const float id = d ? 1.0f / d : 0.0f;
-    *(sycl::half *) blk = (sycl::half) d;
-    int8_t * qs = (int8_t *) (blk + sizeof(sycl::half));
-    for (int j = 0; j < QK8_0; ++j) {
-        qs[j] = (int8_t) sycl::round(v[j] * id);
-    }
-}
-
-template <typename TIdx>
-static void qsa_kpool_write(const qsa_kpool_chain & c, const ggml_tensor * sr, dpct::queue_ptr stream) {
-    const float * x       = (const float *) c.x->data;
-    const TIdx *  idx     = (const TIdx *) sr->src[1]->data;
-    char *        dst     = (char *) sr->data;
-    const int     width   = (int) sr->ne[0];
-    const int     nx      = (int) c.x->ne[0];
-    const int     n_rows  = (int) ggml_nelements(sr->src[1]);
-    const size_t  sx      = c.x->nb[1] / sizeof(float);
-    const size_t  row     = sr->nb[1];
-    const float   fill    = c.fill;
-    const int     n_blk   = width / QK8_0;
-    const int     n       = n_rows * n_blk;
-    constexpr int wg      = 64;
-    // n is below 2^31, so fastdiv is exact
-    const sycl::uint3 div_blk = init_fastdiv_values(n_blk);
-
-    // one work-item per output block
-    stream->parallel_for(sycl::nd_range<1>(((n + wg - 1) / wg) * wg, wg), [=](sycl::nd_item<1> it) {
-        const int i = (int) it.get_global_id(0);
-        if (i >= n) {
-            return;
-        }
-        const sycl::uint2 rb = fast_div_modulo((uint32_t) i, div_blk);
-        const int         r  = (int) rb.x();
-        const int         b  = (int) rb.y();
-        const int         e0 = b * QK8_0;
-        const float *     xb = x + r * sx + e0;
-        float             v[QK8_0];
-        // whole blocks of x are plain loads that the compiler merges; only a block that straddles nx tests each value
-        if (e0 + QK8_0 <= nx) {
-#pragma unroll
-            for (int j = 0; j < QK8_0; ++j) {
-                v[j] = xb[j];
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < QK8_0; ++j) {
-                v[j] = fill;
-            }
-#pragma nounroll
-            for (int j = 0; j < nx - e0; ++j) {
-                v[j] = xb[j];
-            }
-        }
-        qsa_kpool_store_block(v, dst + (size_t) idx[r] * row + (size_t) b * sizeof(block_q8_0));
-    });
 }
 
 template <typename TIdx>
@@ -480,7 +358,7 @@ static void qsa_kpool_pool(const qsa_kpool_chain & c, const ggml_tensor * sr, dp
                 y              = second ? x0 * sin_theta + x1 * cos_theta : x0 * cos_theta - x1 * sin_theta;
             }
 
-            // the block, rounded as qsa_kpool_store_block() does it
+            // the block, rounded as cpy_blck_f32_q8_0 does it
             const float amax = sycl::reduce_over_group(sg, sycl::fabs(y), sycl::maximum<float>());
             const float d    = amax / ((1 << 7) - 1);
             const float id   = d ? 1.0f / d : 0.0f;
@@ -502,13 +380,9 @@ bool ggml_sycl_qsa_kpool(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, 
         return false;
     }
     ggml_tensor * sr = cgraph->nodes[i];
-    scope_op_debug_print scope_dbg_print(__func__, sr, 2, c.pool ? " (QSA key pool)" : " (QSA key write)");
+    scope_op_debug_print scope_dbg_print(__func__, sr, 2, " (QSA key pool)");
 
     const bool i64 = sr->src[1]->type == GGML_TYPE_I64;
-    if (c.pool) {
-        i64 ? qsa_kpool_pool<int64_t>(c, sr, ctx.stream()) : qsa_kpool_pool<int32_t>(c, sr, ctx.stream());
-    } else {
-        i64 ? qsa_kpool_write<int64_t>(c, sr, ctx.stream()) : qsa_kpool_write<int32_t>(c, sr, ctx.stream());
-    }
+    i64 ? qsa_kpool_pool<int64_t>(c, sr, ctx.stream()) : qsa_kpool_pool<int32_t>(c, sr, ctx.stream());
     return true;
 }
