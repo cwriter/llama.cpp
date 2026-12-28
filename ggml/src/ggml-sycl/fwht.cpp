@@ -432,11 +432,12 @@ static int fwht_set_rows_match(const ggml_cgraph * cgraph, int i) {
         if (root != mm) {
             continue;
         }
-        if (sr->type != GGML_TYPE_Q8_0 || ggml_sycl_is_host_kv(sr) || ggml_sycl_kv_is_soa(sr) || (sr->view_src && ggml_sycl_kv_is_soa(sr->view_src)) ||
+        if (sr->type != GGML_TYPE_Q8_0 || ggml_sycl_kv_is_soa(sr) || (sr->view_src && ggml_sycl_kv_is_soa(sr->view_src)) ||
             !ggml_is_contiguous(sv) || sv->ne[0] % N != 0 || ggml_nrows(x) != (sv->ne[0] / N) * ggml_nrows(sv) ||
             sr->ne[0] != sv->ne[0] || sr->nb[0] != sizeof(block_q8_0) || sr->ne[2] != 1 || sr->ne[3] != 1 || !sr->src[1] ||
             !ggml_is_contiguous(sr->src[1]) || (sr->src[1]->type != GGML_TYPE_I64 && sr->src[1]->type != GGML_TYPE_I32) ||
-            ggml_nelements(sr->src[1]) != ggml_nrows(sv)) {
+            ggml_nelements(sr->src[1]) != ggml_nrows(sv) ||
+            (ggml_sycl_is_host_kv(sr) && !ggml_sycl_host_kv_can_store_rows(sr))) {
             return -1;
         }
         // the cache rows are written at the MUL_MAT: nothing up to the SET_ROWS may touch that cache or its indices
@@ -491,6 +492,19 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
     const int     rows  = (int) ggml_nrows(x);
     const float   hs    = 1.0f / sycl::sqrt((float) N);
 
+    // a cache in host memory: the rows go to device memory in token order first
+    const bool                 host_kv = ggml_sycl_is_host_kv(sr);
+    ggml_sycl_pool_alloc<char> host_kv_rows(ctx.pool());
+    if (host_kv) {
+        cache = host_kv_rows.alloc(crow * (rows / per));
+    }
+    const auto finish = [&]() {
+        if (host_kv) {
+            ggml_sycl_host_kv_store_rows(sr, cache, ctx.stream());
+        }
+        return 1;  // the SET_ROWS is skipped where it stands, see ggml_sycl_fwht_set_rows_done
+    };
+
     const auto launch_regs = [&](auto n_c) {
         constexpr int NC = decltype(n_c)::value;
         ctx.stream()->parallel_for(
@@ -506,10 +520,10 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                     reg[j] *= hs;
                 }
                 ggml_sycl_fwht_regs<NC>(sg, reg);
-                const int64_t row = i64 ? ((const int64_t *) cidx)[tok] : ((const int32_t *) cidx)[tok];
+                const int64_t row = host_kv ? tok : i64 ? ((const int64_t *) cidx)[tok] : ((const int32_t *) cidx)[tok];
                 ggml_sycl_regs_to_q8_0<NC>(sg, reg, cache + (size_t) row * crow + (size_t) sub * (NC / QK8_0) * sizeof(block_q8_0));
             });
-        return 1;  // the SET_ROWS is skipped where it stands, see ggml_sycl_fwht_set_rows_done
+        return finish();
     };
     switch (n) {
         case 64:  return launch_regs(std::integral_constant<int, 64>{});
@@ -543,7 +557,7 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                 const float   d   = amax / ((1 << 7) - 1);
                 const float   id  = d ? 1.0f / d : 0.0f;
                 const int     tok = r / per;
-                const int64_t row = i64 ? ((const int64_t *) cidx)[tok] : ((const int32_t *) cidx)[tok];
+                const int64_t row = host_kv ? tok : i64 ? ((const int64_t *) cidx)[tok] : ((const int32_t *) cidx)[tok];
                 char * blk = cache + (size_t) row * crow + (size_t) (((r % per) * n + t) / QK8_0) * sizeof(block_q8_0);
                 *(sycl::half *) blk = (sycl::half) d;
                 int8_t * qs = (int8_t *) (blk + sizeof(sycl::half));
@@ -553,5 +567,5 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
             }
         });
     });
-    return 1;
+    return finish();
 }
