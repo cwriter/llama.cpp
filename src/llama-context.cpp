@@ -1215,6 +1215,18 @@ void llama_context::sched_reserve() {
         n_input_tensors_tg = this->n_input_tensors;
     }
 
+    // a request that samples on the CPU detaches the samplers. Its graph has other nodes, so ggml-alloc does not find the
+    // worst-case sizes of the graphs with samplers for it and would plan again whenever a tensor grows with the cache
+    if (!cparams.training && !model.no_alloc() && !sampling.samplers.empty()) {
+        auto samplers = std::move(sampling.samplers);
+        sampling.samplers.clear();
+        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+        sampling.samplers = std::move(samplers);
+        if (!gf) {
+            throw std::runtime_error("failed to allocate compute pp buffers");
+        }
+    }
+
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
