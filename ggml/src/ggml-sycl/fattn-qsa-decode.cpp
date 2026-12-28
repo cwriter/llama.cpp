@@ -7,6 +7,7 @@
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -40,6 +41,7 @@ enum qsa_dec_kv {
 static constexpr int QSA_DEC_R        = 64;  // listed slots per work-group, vector kernel
 static constexpr int QSA_DEC_R_XMX    = 64;  // and matrix-engine kernel: one 8-cell tile per thread
 static constexpr int QSA_DEC_MAX_ROWS = 8;  // decode, MTP verify batches
+static constexpr int QSA_DEC_SLICE    = 32; // rows per launch of a prompt batch
 static constexpr int QSA_DEC_PART     = 4;  // floats after the D outputs of a partial: max, sum, pad to 16 B
 
 struct qsa_dec_args {
@@ -713,6 +715,11 @@ static int qsa_decode_enabled() {
     return on;
 }
 
+static bool qsa_decode_xmx() {
+    static const int on = ggml_sycl_get_env("GGML_SYCL_QSA_DECODE_XMX", 1);
+    return on != 0;
+}
+
 static bool aligned16(const void * p, std::initializer_list<size_t> strides) {
     if (((uintptr_t) p) % 16 != 0) {
         return false;
@@ -725,8 +732,7 @@ static bool aligned16(const void * p, std::initializer_list<size_t> strides) {
     return true;
 }
 
-bool ggml_sycl_qsa_decode_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, const ggml_tensor * mask,
-                             const ggml_tensor * idx) {
+static bool qsa_dec_fa(ggml_backend_sycl_context & ctx, const ggml_tensor * fa, const ggml_tensor * mask, const ggml_tensor * idx) {
     if (!qsa_decode_enabled()) {
         return false;
     }
@@ -753,7 +759,7 @@ bool ggml_sycl_qsa_decode_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, 
         K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
         return false;
     }
-    if (Q->ne[1] < 1 || Q->ne[1] > QSA_DEC_MAX_ROWS) {
+    if (Q->ne[1] < 1 || Q->ne[1] > QSA_DEC_SLICE) {
         return false;
     }
     if (K->type != V->type || (K->type != GGML_TYPE_Q8_0 && K->type != GGML_TYPE_F16)) {
@@ -811,9 +817,8 @@ bool ggml_sycl_qsa_decode_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, 
     a.tps_mp    = div_tps.x();
     a.tps_sh    = div_tps.y();
     // the q8_0 cache runs on the matrix engines (GGML_SYCL_QSA_DECODE_XMX=0: the vector kernel)
-    static const int xmx_on = ggml_sycl_get_env("GGML_SYCL_QSA_DECODE_XMX", 1);
     const bool       q8     = K->type == GGML_TYPE_Q8_0;
-    const bool       xmx    = q8 && xmx_on;
+    const bool       xmx    = q8 && qsa_decode_xmx();
     const int        R      = xmx ? QSA_DEC_R_XMX : QSA_DEC_R;
     a.n_chunks  = (a.width + R - 1) / R;
     if (a.n_chunks > QSA_DEC_CMAX) {
@@ -858,5 +863,39 @@ bool ggml_sycl_qsa_decode_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, 
               : qsa_dec_launch<D, G, QSA_DEC_R, QSA_DEC_F16, false>(a, n_rows, stream);
     }
     qsa_dec_combine<D>(a.part, a.dst, n_rows, n_head, a.n_chunks, stream);
+    return true;
+}
+
+bool ggml_sycl_qsa_decode_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, const ggml_tensor * mask,
+                             const ggml_tensor * idx) {
+    const ggml_tensor * Q = fa->src[0];
+    const ggml_tensor * K = fa->src[1];
+    if (Q->ne[1] <= QSA_DEC_MAX_ROWS) {
+        return qsa_dec_fa(ctx, fa, mask, idx);
+    }
+    // A prompt batch: the work of the dense kernel grows with the cache, the work here does not. It runs in slices of
+    // rows, which bounds the partials (0.8 MiB per row) and lets the cells of a slice fit into the window of a cache
+    // in host memory.
+    static const int min_kv = ggml_sycl_get_env("GGML_SYCL_QSA_SPARSE_PREFILL_KV", 12288);
+    if (min_kv <= 0 || K->ne[1] < min_kv || Q->ne[3] != 1 || K->type != GGML_TYPE_Q8_0 || !qsa_decode_xmx()) {
+        return false;
+    }
+    const size_t m_row = !mask ? 0 : ggml_sycl_kq_mask_is_bits(mask) ? ggml_sycl_kq_mask_row_bytes(mask->ne[0]) : mask->nb[1];
+    for (int64_t t = 0; t < Q->ne[1]; t += QSA_DEC_SLICE) {
+        ggml_tensor q = *Q, m = {}, l = *idx, out = *fa;
+        q.ne[1] = l.ne[1] = out.ne[2] = std::min<int64_t>(QSA_DEC_SLICE, Q->ne[1] - t);
+        q.data     = (char *) Q->data + t * Q->nb[1];
+        if (mask) {
+            m      = *mask;
+            m.data = (char *) mask->data + t * m_row;
+        }
+        l.data     = (char *) idx->data + t * idx->nb[1];
+        out.data   = (char *) fa->data + t * fa->nb[2];
+        out.src[0] = &q;
+        if (!qsa_dec_fa(ctx, &out, mask ? &m : nullptr, &l)) {
+            GGML_ASSERT(t == 0);
+            return false;
+        }
+    }
     return true;
 }
