@@ -1246,6 +1246,7 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq1_m, MR> : grouped_gemm_es
 // T is the dpas operand type, sycl::half or bfloat16: the type B is packed in. A is decoded in half
 // either way and converted for bf16 (see the double rounding note at the conversion). AOS: the weight
 // is in the canonical block layout rather than the reorder (SoA) one. A: the grouped_gemm_arch built for.
+// kernel-lint: allow narrow,single (grouped|dense)_gemm_esimd_kernel<  # rows of the tile are a stride apart, so each field is one gather of dwords (16-bit fields as they are), and grid entries are looked up at data dependent indices
 template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct grouped_gemm_esimd_kernel {
     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
 

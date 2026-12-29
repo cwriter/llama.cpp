@@ -897,6 +897,7 @@ static void fused_dequant_gemm_tile(
     }
 }
 
+// kernel-lint: allow narrow,single (fused|grouped)_dequant_gemm_launch<  # a lane decodes one weight block per step: blocks are only 2-byte aligned, so fields load as 16-bit words, and grids and value tables are looked up per value; the ESIMD kernels replace these where they are supported
 template <typename S, typename block_q_t, bool reordered = false>
 static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb * packed, float * dst, const int M,
                                       const int N, const int Npad, const int K, const int ldd,

@@ -87,7 +87,7 @@ static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, co
     }
 }
 
-// kernel-lint: allow narrow launch_fwht(_wide)?<  # rows are block loads; what is left are the per-lane fallback for an f16 row that starts at a 2-byte boundary and the f16 stores
+// kernel-lint: allow narrow launch_fwht<  # f16 rows only: per-lane fallback of the block load for a row that starts at a 2-byte boundary
 template <int N, typename T>
 static void launch_fwht(const T * src, float * dst, const int64_t n_rows, const float scale,
                         dpct::queue_ptr stream) {
@@ -127,18 +127,16 @@ static void fwht_kernel_wide(const T * __restrict__ src,
     constexpr int el_w = N / NT;
     static_assert(el_w >= 1 && N % NT == 0, "row must be a whole number of work-group widths");
 
-    const sycl::sub_group sg   = item.get_sub_group();
-    const int             lane = sg.get_local_linear_id();
-    const int             tid0 = sg.get_group_linear_id() * WARP_SIZE;  // first item of this sub-group
-    const int             tid  = tid0 + lane;
+    const int tid = item.get_local_id(1);
 
     float reg[el_w];
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
-        T x;
-        sg_block_load<1>(sg, src + i * NT + tid0, &x);
-        reg[i] = static_cast<float>(x) * scale;
+        reg[i] = static_cast<float>(src[i * NT + tid]) * scale;
     }
+
+    const sycl::sub_group sg   = item.get_sub_group();
+    const int             lane = sg.get_local_linear_id();
 
     // Butterflies inside the sub-group, same pattern as the narrow kernel.
 #pragma unroll
@@ -190,6 +188,7 @@ static void fwht_kernel_wide(const T * __restrict__ src,
     }
 }
 
+// kernel-lint: allow narrow,single launch_fwht_wide<  # a sub-group already reads 16 consecutive values per message; a block load per register needed as many messages and more instructions
 template <int N, int NT, typename T>
 static void launch_fwht_wide(const T *       src,
                              float *         dst,
