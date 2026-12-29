@@ -1,0 +1,27 @@
+#!/bin/sh
+# ocloc for GGML_SYCL_LINT builds, first in PATH of the link. With line tables it aborts now and then ("Future already
+# retrieved"): try such a kernel again, and at last without line tables.
+self=$(dirname "$(readlink -f "$0")")
+real=
+IFS=:
+for dir in $PATH; do
+    if [ -x "$dir/ocloc" ] && [ "$(readlink -f "$dir")" != "$self" ]; then
+        real=$dir/ocloc
+        break
+    fi
+done
+unset IFS
+[ -n "$real" ] || { echo "ocloc not found" >&2; exit 127; }
+for try in 1 2 3; do
+    "$real" "$@"
+    rc=$?
+    [ $rc -lt 128 ] && exit $rc
+done
+n=$#
+while [ $n -gt 0 ]; do
+    arg=$1
+    shift
+    set -- "$@" "${arg% -g}"
+    n=$((n - 1))
+done
+exec "$real" "$@"

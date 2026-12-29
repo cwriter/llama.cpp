@@ -254,6 +254,17 @@ if (GGML_SYCL_DEVICE_CODE_SPLIT)
     target_link_options(ggml-sycl PRIVATE -fsycl-device-code-split=${GGML_SYCL_DEVICE_CODE_SPLIT})
 endif()
 
+set(_ggml_sycl_lint_g "")
+if (GGML_SYCL_LINT AND GGML_SYCL_DEVICE_ARCH)
+    # line tables for lint/kernel-lint.py, which leave the GPU code as it is but double its size. The driver drops
+    # -gline-tables-only for device code, so it goes to the front end directly.
+    set(_ggml_sycl_lint_g " -g")
+    # a wrapper that retries the kernels ocloc crashes on
+    set_target_properties(ggml-sycl PROPERTIES RULE_LAUNCH_LINK
+        "${CMAKE_COMMAND} -E env --modify PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/lint")
+    target_compile_options(ggml-sycl PRIVATE "SHELL:-Xclang -debug-info-kind=line-tables-only" "SHELL:-Xclang -dwarf-version=4")
+endif()
+
 if (GGML_SYCL_DEVICE_ARCH)
     message(STATUS "GGML_SYCL_DEVICE_ARCH=${GGML_SYCL_DEVICE_ARCH} (AOT via spir64_gen)")
     # AOT (oneAPI 2026.2) ignores the grf_size<256> kernel property on ESIMD kernels and builds them
@@ -263,7 +274,7 @@ if (GGML_SYCL_DEVICE_ARCH)
     # kernel from its register pressure instead (ESIMD kernels too; -ze-opt-large-grf-kernel does not
     # reach them).
     set(GGML_SYCL_AOT_BACKEND_OPTIONS
-        "-device ${GGML_SYCL_DEVICE_ARCH} -options '-ze-intel-greater-than-4GB-buffer-required -ze-opt-enable-auto-large-GRF-mode'")
+        "-device ${GGML_SYCL_DEVICE_ARCH} -options '-ze-intel-greater-than-4GB-buffer-required -ze-opt-enable-auto-large-GRF-mode${_ggml_sycl_lint_g}'")
     target_compile_options(
         ggml-sycl PRIVATE
         -fsycl-targets=spir64_gen
@@ -329,8 +340,9 @@ if (GGML_SYCL_LINT)
     find_package(Python3 COMPONENTS Interpreter)
     if (GGML_SYCL_DEVICE_ARCH AND Python3_FOUND)
         # reports only: a finding does not fail the build
+        find_program(GGML_SYCL_LLVM_SYMBOLIZER llvm-symbolizer HINTS "${_ggml_sycl_cxx_dir}/compiler" "${_ggml_sycl_cxx_dir}" NO_DEFAULT_PATH)
         add_custom_command(TARGET ggml-sycl POST_BUILD VERBATIM
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/lint/kernel-lint.py $<TARGET_FILE:ggml-sycl>
-                    --source ${CMAKE_CURRENT_SOURCE_DIR} || ${CMAKE_COMMAND} -E true)
+                    --source ${CMAKE_CURRENT_SOURCE_DIR} --symbolizer ${GGML_SYCL_LLVM_SYMBOLIZER} || ${CMAKE_COMMAND} -E true)
     endif()
 endif()
