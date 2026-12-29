@@ -71,6 +71,12 @@ struct qsa_dec_args {
     int32_t                  strm;
 };
 
+// Canonical q8_0: 64 bytes of a head row that hold its 34-byte block i, from a 4-byte aligned offset and inside the row
+static inline int qsa_dec_v_off(int i, int row_bytes) {
+    const int off = (34 * i) & ~3;
+    return off + 64 <= row_bytes ? off : row_bytes - 64;
+}
+
 template <int D, int G, int R, int KV, bool MBITS>
 struct qsa_dec_attend_kernel {
     qsa_dec_args a;
@@ -237,9 +243,9 @@ struct qsa_dec_attend_kernel {
         for (int h = 0; h < G; ++h) {
             o[h] = 0.0f;
         }
-        // 17 halves: the scale and 32 quants; 32 lanes, the tail ones repeat the last
-        simd<uint32_t, 32> voff(0, 2);
-        voff.merge(simd<uint32_t, 32>(32), voff > 32);
+        // KQ8: 16-bit words of the loaded V slice before the scale of block i
+        const int voff = qsa_dec_v_off(i, QB);
+        const int vk   = (34 * i - voff) / 2;
         // 16 slots of V in flight at a time; a slot that does not count reads cell 0 and adds 0
         constexpr int VB = 16;
 #pragma unroll
@@ -257,7 +263,7 @@ struct qsa_dec_attend_kernel {
                         block_load<uint16_t, 16>((const uint16_t *) (vp + 32 * i), overaligned_tag<16>{});
                     vraw[jj].template select<8, 1>(16) = block_load<uint16_t, 8>((const uint16_t *) (vp + D), overaligned_tag<16>{});
                 } else if constexpr (KQ8) {
-                    vraw[jj] = gather<uint16_t, 32>((const uint16_t *) (vp + 34 * i), voff);
+                    vraw[jj].template bit_cast_view<uint32_t>() = block_load<uint32_t, 16>((const uint32_t *) (vp + voff), element_aligned_tag{});
                 } else {
                     vraw[jj] = block_load<uint16_t, 32>((const uint16_t *) vp + 32 * i, overaligned_tag<16>{});
                 }
@@ -272,9 +278,9 @@ struct qsa_dec_attend_kernel {
                     simd<int8_t, 32>    qs = vraw[jj].template select<16, 1>(0).template bit_cast_view<int8_t>();
                     vf                     = simd<float, 32>(qs) * d;
                 } else if constexpr (KQ8) {
-                    simd<sycl::half, 1> dh = vraw[jj].template select<1, 1>(0).template bit_cast_view<sycl::half>();
-                    const float         d  = simd<float, 1>(dh)[0];
-                    simd<int8_t, 32>    qs = vraw[jj].template select<16, 1>(1).template bit_cast_view<int8_t>();
+                    simd<uint16_t, 1>   d1 = vraw[jj].template select<1, 1>(vk);
+                    const float         d  = simd<float, 1>(d1.template bit_cast_view<sycl::half>())[0];
+                    simd<int8_t, 32>    qs = vraw[jj].template select<16, 1>(vk + 1).template bit_cast_view<int8_t>();
                     vf                     = simd<float, 32>(qs) * d;
                 } else {
                     vf = vraw[jj].template bit_cast_view<sycl::half>();
@@ -307,12 +313,6 @@ struct qsa_dec_attend_kernel {
 
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
-
-// Canonical q8_0: 64 bytes of a head row that hold its 34-byte block i, from a 4-byte aligned offset and inside the row
-static inline int qsa_dec_v_off(int i, int row_bytes) {
-    const int off = (34 * i) & ~3;
-    return off + 64 <= row_bytes ? off : row_bytes - 64;
-}
 
 // the slots of the cells of list stream strm in the window w of a cache in host memory, -1 where it does not hold them
 template <int N>
