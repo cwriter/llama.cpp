@@ -13,7 +13,6 @@
 
 // Uniform updates let duplicate indices share one selection bit. out[L] = (selected ? value :
 // initial) + addend(L), L the linear index of the SET_ROWS element, which out shares
-// kernel-lint: allow narrow set_rows_filled<  # an f16 output, one value per item: the base of a batch can be any multiple of 2 bytes
 template <typename TO, typename I, typename Addend>
 static void set_rows_filled(ggml_backend_sycl_context & ctx, const ggml_tensor * sr, TO * out, float initial,
                             float value, Addend addend) {
@@ -34,11 +33,11 @@ static void set_rows_filled(ggml_backend_sycl_context & ctx, const ggml_tensor *
                 selected[w] = 0;
             }
             sycl::group_barrier(item.get_group());
-            // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
+            // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per work-group
             const uint32_t b3     = (uint32_t) batch / (uint32_t) ne2;
             const uint32_t b2     = (uint32_t) batch - b3 * (uint32_t) ne2;
+            // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per work-group
             const size_t   offset = (b2 % (uint32_t) ni1) * nb1 + (b3 % (uint32_t) ni2) * nb2;
-            // NOLINTEND(custom-sycl-int-div)
             for (int64_t i = lane; i < ni; i += block) {
                 const int64_t row = *reinterpret_cast<const I *>(ids + offset + i * nb0);
                 if (row >= 0 && row < rows) {
@@ -55,6 +54,7 @@ static void set_rows_filled(ggml_backend_sycl_context & ctx, const ggml_tensor *
                     ++row;
                 }
                 const float   v   = (selected[row >> 5] & (1u << (row & 31))) ? value : initial;
+                // kernel-lint: store16  # an f16 output, one value per item: the base of a batch can be any multiple of 2 bytes
                 out[base + i]     = static_cast<TO>(v + addend(base + i));
             }
         });
@@ -68,6 +68,7 @@ struct set_rows_no_addend {
 template <typename T>
 struct set_rows_dense_addend {
     const T * data;
+    // kernel-lint: load16  # an f16 addend, one value per item
     float operator()(int64_t i) const { return static_cast<float>(data[i]); }
 };
 
@@ -130,6 +131,8 @@ void ggml_sycl_op_set_rows_filled_add(ggml_backend_sycl_context & ctx, ggml_tens
 
 template<typename TIn, typename TOut>
 static inline void convert(const char * src, char * dst) {
+    // kernel-lint: store16  # an f16/bf16 element, the tensor type itself
+    // kernel-lint: store8  # an f8 or 8-bit element, the tensor type itself
     *reinterpret_cast<TOut *>(dst) = ggml_sycl_cast<TOut>(*reinterpret_cast<const TIn *>(src));
 }
 
@@ -158,7 +161,6 @@ struct set_rows_split {
     }
 };
 
-// kernel-lint: allow private,narrow,single set_rows_sycl_q<  # the destination row is data dependent and the quantizers shared by all types write block fields that are 2-byte aligned; f16 sources start anywhere
 template <typename TIn, typename TIdx, typename blockType, int qk, cpy_kernel_t cpyblck>
 static void set_rows_sycl_q(const char * __restrict__ src0_d,
                             const TIdx * __restrict__ src1_d,
@@ -195,6 +197,7 @@ static void set_rows_sycl_q(const char * __restrict__ src0_d,
     }
     const set_rows_split split(ne00 / qk, ne01, ne02, ne11, ne12);
 
+    // kernel-lint: private  # a block is quantized from an array of its values
     stream->parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size), [=](sycl::nd_item<1> item_ct1) {
         const int64_t i = item_ct1.get_global_linear_id();
         if (i >= total_blocks) {
@@ -231,7 +234,6 @@ using quantize_rows_f_t = size_t (*)(const float *, void *, int64_t, int64_t, co
 // Per-row SoA q8_0 write, the layout kv-soa.hpp documents. Same block-per-work-item mapping as
 // set_rows_sycl_q(); only the destination offsets differ: quants pack from the row base, scales
 // follow them in the row's tail.
-// kernel-lint: allow single set_rows_sycl_q8_0_soa  # the 32 source values of one block per lane, already loaded in pairs or fours
 template <typename TIn, typename TIdx>
 static void set_rows_sycl_q8_0_soa(const char * __restrict__ src0_d, const TIdx * __restrict__ src1_d,
                                    char * __restrict__ dst_d,
@@ -286,6 +288,7 @@ static void set_rows_sycl_q8_0_soa(const char * __restrict__ src0_d, const TIdx 
         for (int j = 0; j < QK8_0; ++j) {
             qs[j] = (int8_t) sycl::round(src_f32[j] * id);
         }
+        // kernel-lint: store16  # the f16 factor of a q8_0 block
         ((sycl::half *) (span_base + GGML_SYCL_KV_SOA_SPAN))[iblk_in_span] = (sycl::half) d;
     });
 }
@@ -441,6 +444,7 @@ static void k_set_rows(
     const char * src_elem = src0 + set_rows_offset(nb01, nb02, nb03, p.i01, p.i02, p.i03) + p.i00 * src_type_size;
     char * dst_elem = dst + set_rows_offset(nb1, nb2, nb3, dst_row, p.i02, p.i03) + p.i00 * dst_type_size;
 
+    // kernel-lint: load16  # an f16/bf16 element, the tensor type itself
     convert<TIn, TOut>(src_elem, dst_elem);
 }
 

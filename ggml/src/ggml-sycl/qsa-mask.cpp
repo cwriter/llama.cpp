@@ -452,12 +452,10 @@ static void qsa_top_k_list(ggml_backend_sycl_context & ctx, const ggml_tensor * 
             }
             // the row is the group id: uniform, split once in 32 bits
             const uint32_t r  = (uint32_t) it.get_group(0);
-            // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
-            const uint32_t r1 = r / (uint32_t) ne1;
+            const uint32_t r1 = r / (uint32_t) ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
             const int64_t  i1 = r - r1 * (uint32_t) ne1;
-            const int64_t  i2 = r1 % (uint32_t) ne2;
-            const int64_t  i3 = r1 / (uint32_t) ne2;
-            // NOLINTEND(custom-sycl-int-div)
+            const int64_t  i2 = r1 % (uint32_t) ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+            const int64_t  i3 = r1 / (uint32_t) ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
             int32_t        c  = -1;
             if (w < n_cell) {
                 const sycl::uint2 ik = fast_div_modulo((uint32_t) w, div_blk);

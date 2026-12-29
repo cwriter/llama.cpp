@@ -37,6 +37,7 @@ template <> struct ggml_sycl_q8_0_access<GGML_SYCL_LAYOUT_CANONICAL> {
         return ((const block_q8_0 *) base)[iblk].qs;
     }
     static __dpct_inline__ float d(const char * base, int iblk) {
+        // kernel-lint: load16  # one f16 factor per block
         return (float) ((const block_q8_0 *) base)[iblk].d;
     }
 };
@@ -49,6 +50,7 @@ template <> struct ggml_sycl_q8_0_access<GGML_SYCL_LAYOUT_SOA_SPAN> {
         return (const int8_t *) base + iblk * QK8_0;
     }
     static __dpct_inline__ float d(const char * base, int iblk) {
+        // kernel-lint: load16  # one f16 factor per block
         return (float) ((const sycl::half *) (base + GGML_SYCL_KV_SOA_SPAN))[iblk];
     }
 };
@@ -69,6 +71,7 @@ static __dpct_inline__ int8_t * ggml_sycl_q8_0_soa_qs_mut(char * span, int iblk)
 }
 
 static __dpct_inline__ void ggml_sycl_q8_0_soa_set_d(char * span, int iblk, float d) {
+    // kernel-lint: store16  # one f16 factor per block
     ((sycl::half *) (span + GGML_SYCL_KV_SOA_SPAN))[iblk] = (sycl::half) d;
 }
 

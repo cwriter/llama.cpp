@@ -214,13 +214,13 @@ static void topk_moe_kernel(const float * __restrict__ logits,
     }
 }
 
-// kernel-lint: allow private launch_topk_moe<  # more than 128 experts, the row is held by one sub-group and masked in place
 template <int n_experts>
 static void launch_topk_moe(queue_ptr stream, const float * logits, float * weights, int32_t * ids, int n_rows,
                             int n_expert_used, float clamp_val, float scale_val, const topk_moe_config & config) {
     const sycl::range<1> block_dims(WARP_SIZE);
     const sycl::range<1> block_nums(n_rows);
     stream->parallel_for(sycl::nd_range<1>(block_nums * block_dims, block_dims),
+                         // kernel-lint: private  # more than 128 experts, the row is held by one sub-group and masked in place
                          [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                              topk_moe_kernel<n_experts>(logits, weights, ids, n_rows, n_expert_used, clamp_val,
                                                         scale_val, config);
@@ -337,7 +337,6 @@ static void topk_moe_radix_kernel(const float * __restrict__ logits,
 
 // The group must cover the 256 buckets of the radix scan. Past the row width the extra lanes only
 // idle through every sweep, so the group stops there.
-// kernel-lint: allow single launch_topk_moe_radix  # radix passes move one key and index per item to a data dependent slot
 static void launch_topk_moe_radix(ggml_backend_sycl_context & ctx, const float * logits, float * weights,
                                   int32_t * ids, int n_rows, int n_experts, int n_expert_used, float clamp_val,
                                   float scale_val, const topk_moe_config & config) {

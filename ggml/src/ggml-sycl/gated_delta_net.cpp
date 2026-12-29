@@ -1,3 +1,7 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// The state is column-major per lane: a lane owns one column, and its q, k and v values and the scalars beta and g are one
+// load per token. Rows are block loads where a whole sub-group reads one.
+
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/cache_control_properties.hpp>
 #include "sg-block-io.hpp"
@@ -50,6 +54,7 @@ template <int S_v, int warp_size> static __dpct_inline__ float gdn_qk_norm_facto
     return sycl::rsqrt(warp_reduce_sum<warp_size>(ss) / S_v + qk_eps) * qk_scale;
 }
 
+// kernel-lint-scope: load1  # per token, one value per state column or a scalar
 template <int S_v, int warp_size, int rows_per_lane, bool KDA>
 static __dpct_inline__ gdn_step<rows_per_lane, KDA> gdn_load_step(const float * q_t, const float * k_t, const float * v_t,
                                                                   const float * g_t, const float * beta_t, int col,
@@ -297,7 +302,6 @@ void gated_delta_net_sycl(const float *     q,
     }
 }
 
-// kernel-lint: allow single launch_gated_delta_net<  # rows are block loads; left are one v value per state column and the per-token scalars beta and g
 template <bool KDA, bool keep_rs_t, bool UNCACHED, bool REPLAY>
 static void launch_gated_delta_net(const float *   q_d,
                                    const float *   k_d,
@@ -471,6 +475,7 @@ struct gdn_chunk_args {
 };
 
 // stage 1: one sub-group per (chunk, head, sequence)
+// kernel-lint-scope: load1  # the scalars of a token
 template <int S_v, int warp_size>
 static void gdn_chunk_scalars(const gdn_chunk_args a, const sycl::nd_item<3> & it) {
     const int64_t seq  = it.get_group(0);
@@ -537,6 +542,8 @@ static constexpr int GDN_WY_PARTS = 4;  // XMX stage 2: items per state column
 
 // stage 2: one work-group of S_v items per (chunk, head, sequence)
 // XMX: k.k and q.k of the chunk as f16 tiles with f32 sums, the decay and norm factors applied after in f32
+// kernel-lint-scope: store16  # f16 operands of the state update, one per lane
+// kernel-lint-scope: load1  # a lane owns one column, its rows are a whole state row apart
 template <int S_v, bool XMX>
 static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, float * A, float * X, float * sc) {
     constexpr int C    = GDN_CHUNK;
@@ -1093,6 +1100,7 @@ static void gdn_chunk_pass_xmx_launch(dpct::queue_ptr stream, const gdn_chunk_ar
 }
 
 // stage 3: one sub-group per state column, the chunks in order
+// kernel-lint-scope: load1  # per row of a chunk, one value per state column or a scalar
 template <int S_v, int warp_size, bool UNCACHED>
 static void gdn_chunk_pass(const gdn_chunk_args a, const sycl::nd_item<3> & it, const float * curr_state, float * dst,
                            float * state, const int32_t * s_ids, int64_t s_row_stride, float scale, float * sm) {
@@ -1183,7 +1191,6 @@ static void gdn_chunk_pass(const gdn_chunk_args a, const sycl::nd_item<3> & it, 
     gdn_store_state<rows_per_lane, warp_size, UNCACHED>(state + (seq * a.H + h) * S_v * S_v + col * S_v, s_shard, lane);
 }
 
-// kernel-lint: allow narrow,single gdn_chunked_launch<  # stage 2 without XMX and the f16 operand stores: a lane owns one column, its rows are a whole state row apart
 template <int S_v, bool UNCACHED>
 static void gdn_chunked_launch(ggml_backend_sycl_context & ctx, gdn_chunk_args a, int64_t n_seqs, const float * s_d,
                                float * dst_d, float * state_d, const int32_t * s_ids, int64_t s_row_stride, float scale) {

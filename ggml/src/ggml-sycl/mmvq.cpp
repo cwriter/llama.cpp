@@ -1,3 +1,8 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// Integer mat-vec kernels. A lane owns one block: its codes, scales and f16 factor are narrow loads, because canonical
+// blocks are 2-byte aligned and reordered ones keep the fields in separate streams. Reading several blocks at once needs a
+// thread that owns a run of a row, which is what the ESIMD kernels in dmmv.cpp, dense-mv.cpp and moe-mv-esimd.cpp do.
+
 #include "mmvq.hpp"
 
 #include <type_traits>
@@ -18,24 +23,28 @@
 static __dpct_inline__ float vec_dot_iq2_xxs_q8_1_moe(const void * __restrict__ vbq,
                                                       const block_q8_1 * __restrict__ bq8_1,
                                                       const int & iqs) {
+    // kernel-lint: load16  # codes and factor of a canonical block that is 2-byte aligned
     return vec_dot_iq2_xxs_q8_1(vbq, bq8_1, iqs, iq2xxs_grid, ksigns_iq2xs, kmask_iq2xs);
 }
 
 static __dpct_inline__ float vec_dot_iq2_xs_q8_1_moe(const void * __restrict__ vbq,
                                                      const block_q8_1 * __restrict__ bq8_1,
                                                      const int & iqs) {
+    // kernel-lint: load16  # codes and factor of a canonical block that is 2-byte aligned
     return vec_dot_iq2_xs_q8_1(vbq, bq8_1, iqs, iq2xs_grid);
 }
 
 static __dpct_inline__ float vec_dot_iq3_xxs_q8_1_moe(const void * __restrict__ vbq,
                                                       const block_q8_1 * __restrict__ bq8_1,
                                                       const int & iqs) {
+    // kernel-lint: load16  # codes and factor of a canonical block that is 2-byte aligned
     return vec_dot_iq3_xxs_q8_1(vbq, bq8_1, iqs, iq3xxs_grid);
 }
 
 static __dpct_inline__ float vec_dot_iq3_s_q8_1_moe(const void * __restrict__ vbq,
                                                     const block_q8_1 * __restrict__ bq8_1,
                                                     const int & iqs) {
+    // kernel-lint: load16  # codes and factor of a canonical block that is 2-byte aligned
     return vec_dot_iq3_s_q8_1(vbq, bq8_1, iqs, iq3s_grid);
 }
 
@@ -64,6 +73,7 @@ static __dpct_inline__ float vec_dot_iq1_s_q8_1_moe(const void * __restrict__ vb
 // every row count, so it does not consult this threshold.
 static constexpr int Q4_K_MMVQ_ROW_PAIR_MIN_NROWS = 6272;
 
+// kernel-lint-scope: load16  # f16 factors and activation codes of the one block a lane owns
 template <typename reorder_vec_dot_q_sycl>
 static void mul_mat_vec_q_reorder(const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
                                   const int ncols, const int nrows, const sycl::nd_item<3> & nd_item) {
@@ -117,6 +127,7 @@ static void mul_mat_vec_q_reorder(const void * __restrict__ vx, const void * __r
 
 // With has_fusion, `vgate` is a second weight matrix sharing vx's shape, stride and reorder
 // layout: one pass computes both row dot products and the epilogue writes glu(gate, up).
+// kernel-lint-scope: load16  # f16 factors and activation codes of the one block a lane owns
 template <typename reorder_vec_dot_q_sycl, int ncols_dst, bool has_fusion = false, int rows_per_sg = 1,
           bool shared_weights = reorder_vec_dot_shared_weights<reorder_vec_dot_q_sycl::gtype>::value>
 static void mul_mat_vec_q_reorder_ncols(const void * __restrict__ vx, const void * __restrict__ vgate,
@@ -293,6 +304,7 @@ static void mul_mat_vec_q(const void * __restrict__ vx, const void * __restrict_
             const int iqs = elem + vdr * (item_ct1.get_local_id(2) %
                                           (qi / vdr));  // x block quant index when casting the quants to int
 
+            // kernel-lint: load16 x2  # fields of a canonical block of 18 to 210 bytes, 2-byte aligned
             tmp += vec_dot_q_sycl(&x[ibx], &y[iby], iqs);
         }
     }
@@ -349,6 +361,7 @@ static void mul_mat_vec_q_ncols(
 
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
+                // kernel-lint: load16  # fields of a canonical block of 18 to 210 bytes, 2-byte aligned
                 tmp[j] += vec_dot_q_sycl(&x[ibx], &y[j * stride_col_y + iby], iqs);
             }
         }
@@ -379,7 +392,6 @@ static void dispatch_mmvq_ncols(int ncols_dst, const F & launch) {
     }
 }
 
-// kernel-lint: allow narrow,single launch_mul_mat_vec_q(_glu)?<  # canonical 18 to 210-byte blocks are 2-byte aligned: a lane reads the fields of one block; reordered weights take the block-loading kernels
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl, int assert_qk>
 static void launch_mul_mat_vec_q(const void * vx, const void * vy, float * dst,
                                  const int ncols, const int nrows, const int ncols_dst,
@@ -636,6 +648,7 @@ static void mul_mat_vec_q_iq3_s_q8_1(const void *__restrict__ vx,
 
         const int iqs = vdr * (lane_id % (qi / vdr)); // x block quant index when casting quants to int
 
+        // kernel-lint: load16  # fields of a canonical block of 18 to 210 bytes, 2-byte aligned
         tmp += vec_dot_iq3_s_q8_1(&x[ibx], &y[iby], iqs, iq3s_grid);
     }
 
@@ -684,6 +697,7 @@ static void mul_mat_vec_q_iq1_s_q8_1(const void *__restrict__ vx,
             (item_ct1.get_local_id(2) %
              (qi / vdr)); // x block quant index when casting the quants to int
 
+        // kernel-lint: load16  # fields of a canonical block of 18 to 210 bytes, 2-byte aligned
         tmp += vec_dot_iq1_s_q8_1(&x[ibx], &y[iby], iqs, iq1s_grid_gpu);
     }
 
@@ -1334,7 +1348,6 @@ static void mul_mat_vec_q4_K_q8_1_sycl_switch_ncols(
 }
 
 
-// kernel-lint: allow narrow,single reorder_mul_mat_vec_[0-9a-zA-Z_]+_sycl(_ncols(_impl)?)?[<(]  # a lane owns one block and reads its fields from separate streams, among them f16 factors and packed 4 and 6-bit scales; table lookups are data dependent
 static void reorder_mul_mat_vec_q4_k_q8_1_sycl(const void * vx, const void * vy, float * dst, const int ncols,
     const int nrows, dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
@@ -1536,7 +1549,6 @@ static void mul_mat_vec_q6_K_q8_1_sycl_switch_ncols(
 
 
 
-// kernel-lint: allow narrow,single (^|[^a-z_])mul_mat_vec_(iq|q)[0-9a-zA-Z_]+_q8_1_sycl(_ncols)?[<(]  # canonical 18 to 210-byte blocks are 2-byte aligned, and the importance types look up 8-byte grid entries at data dependent indices
 static void mul_mat_vec_iq2_xxs_q8_1_sycl(const void *vx, const void *vy,
                                           float *dst, const int ncols,
                                           const int nrows,
@@ -2541,10 +2553,13 @@ template <typename block_q_t> struct moe_xmx_traits;
 template <> struct moe_xmx_traits<block_q8_0> {
     using block_t = block_q8_0;
     static constexpr int qk = QK8_0;
+    // kernel-lint: load8  # a code byte or table lookup per value of the tile
     static __dpct_inline__ int8_t quant(const block_t & b, int k) { return b.qs[k]; }
+    // kernel-lint: load16  # the f16 factor of a canonical block, one per row of the tile
     static __dpct_inline__ float  scale(const block_t & b) { return (float) b.d; }
 };
 
+// kernel-lint-scope: load8  # a code byte or table lookup per value of the tile
 template <> struct moe_xmx_traits<block_iq4_nl> {
     using block_t = block_iq4_nl;
     static constexpr int qk = QK4_NL;
@@ -2553,9 +2568,11 @@ template <> struct moe_xmx_traits<block_iq4_nl> {
         const uint8_t q = b.qs[k & 15];
         return kvalues_iq4nl[k < 16 ? (q & 0xf) : (q >> 4)];
     }
+    // kernel-lint: load16  # the f16 factor of a canonical block, one per row of the tile
     static __dpct_inline__ float scale(const block_t & b) { return (float) b.d; }
 };
 
+// kernel-lint-scope: load1  # the row order is data dependent
 template <typename traits, int experts_used>
 [[sycl::reqd_sub_group_size(WARP_SIZE)]]
 static void mul_mat_vec_moe_ordered_xmx(
@@ -2639,6 +2656,7 @@ static void mul_mat_vec_moe_ordered_xmx(
                     const uint32_t slot  = route - token * (experts_used > 0 ? experts_used : n_experts_used);
                     const block_q8_1 * y = (const block_q8_1 *) ((const char *) vy_base +
                         (size_t) token * src1_token_stride + (size_t) slot * src1_row_stride);
+                    // kernel-lint: load8  # an activation code per value of the tile
                     value = y[block].qs[k];
                 }
                 tile_b[index] = value;
@@ -2652,6 +2670,7 @@ static void mul_mat_vec_moe_ordered_xmx(
                     const uint32_t slot  = route - token * (experts_used > 0 ? experts_used : n_experts_used);
                     const block_q8_1 * y = (const block_q8_1 *) ((const char *) vy_base +
                         (size_t) token * src1_token_stride + (size_t) slot * src1_row_stride);
+                    // kernel-lint: load16  # the f16 factor of an activation block
                     scale = (float) y[block].ds[0];
                 }
                 scales_b[route_local] = scale;
@@ -2699,7 +2718,6 @@ static void mul_mat_vec_moe_ordered_xmx(
     }
 }
 
-// kernel-lint: allow narrow,single launch_mul_mat_vec_moe_ordered_xmx_impl<  # row order is data dependent, the f16 factors of a tile are one per row
 template <typename traits, int experts_used>
 static void launch_mul_mat_vec_moe_ordered_xmx_impl(
     const void * vx_base, const void * vy, float * dst_base,
@@ -2793,6 +2811,8 @@ static constexpr int moe_ordered_wide_min_routes = 4;
 // aligned == the caller guarantees blocks_per_row % blocks_tile == 0 and
 // nrows % rows_per_wg == 0, which turns block_count into a compile-time power of two
 // (so both index divisions become shifts) and removes the row bounds checks.
+// kernel-lint-scope: load1  # the row order is data dependent, one route or block word per lane
+// kernel-lint-scope: load8  # a canonical block copied to SLM
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl, bool blocks_aligned,
           int rows_per_wg>
 [[sycl::reqd_sub_group_size(WARP_SIZE)]]
@@ -2874,6 +2894,7 @@ static void mul_mat_vec_q_moe_ordered_slm(
                 const int tile_block = index - tile_row * blocks_tile;
                 const int global_row = group_y * rows_per_wg + tile_row;
                 if (tile_block < load_count && (rows_aligned || global_row < nrows)) {
+                    // kernel-lint: load16  # a canonical block copied to SLM, 2-byte aligned
                     tile_x[buf * x_slots + tile_row * blocks_tile + tile_block] =
                         x[global_row * blocks_per_row + load_base + tile_block];
                 }
@@ -2983,6 +3004,7 @@ static void launch_mul_mat_vec_q_moe_ordered_impl(
         sycl::local_accessor<block_q8_1, 1> tile_y(2 * routes_tile * blocks_tile * y_per_x, cgh);
         cgh.parallel_for(
             sycl::nd_range<1>(global_range, local_range),
+            // kernel-lint: private  # the row sums are indexed by route; the common types take the ESIMD expert kernels
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 mul_mat_vec_q_moe_ordered_slm<qk, qi, block_q_t, vdr, vec_dot_q_sycl, blocks_aligned,
                                               rows_per_wg>(
@@ -3043,6 +3065,8 @@ static void launch_mul_mat_vec_q_moe_ordered(
     dispatch(std::integral_constant<int, 8>{});
 }
 
+// kernel-lint-scope: load16  # fields of a canonical block of an expert, 2-byte aligned
+// kernel-lint-scope: load1  # fields of a canonical block of an expert, one per lane
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl>
 [[sycl::reqd_sub_group_size(WARP_SIZE)]]
 static void mul_mat_vec_q_moe(
@@ -3072,10 +3096,8 @@ static void mul_mat_vec_q_moe(
     auto sg = item_ct1.get_sub_group();
 
     const int wg_idx       = item_ct1.get_group(0);
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit
-    const int route_idx    = wg_idx / block_num_y;
-    const int token_all    = route_idx / n_experts_used;
-    // NOLINTEND(custom-sycl-int-div)
+    const int route_idx    = wg_idx / block_num_y;  // NOLINT(custom-sycl-int-div): 32-bit
+    const int token_all    = route_idx / n_experts_used;  // NOLINT(custom-sycl-int-div): 32-bit
     const int expert_idx   = route_idx - token_all * n_experts_used;
     // weights that share vy and ids_dev are stacked after each other in the grid
     // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
@@ -3134,6 +3156,7 @@ static void mul_mat_vec_q_moe(
 
         for (size_t elem = 0; elem < qi / vdr; elem += WARP_SIZE) {
             const int iqs = elem + vdr * (lane_id % (qi / vdr));
+            // kernel-lint: load8 x2  # packed fields of a canonical block of an expert
             tmp += vec_dot_q_sycl(&x[ibx], &y[iby], iqs);
         }
     }
@@ -3149,7 +3172,6 @@ static void mul_mat_vec_q_moe(
     }
 }
 
-// kernel-lint: allow private,narrow,single launch_mul_mat_vec_q_moe(_ordered_impl)?<  # canonical blocks of an expert, 2-byte aligned; the common types take the ESIMD expert kernels, this is the fallback
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl>
 static void launch_mul_mat_vec_q_moe(
     const void * vx_base, const void * vy, const int32_t * ids_dev,
@@ -3326,6 +3348,7 @@ bool ggml_sycl_mul_mat_vec_q_id(
 // each lane keeps ROWS weight streams in flight. Expert rows are short here (K=640 for the down
 // projection is 360 bytes of IQ4_NL), and with one row per sub-group the reduction and the
 // address setup cost as much as the loads (GGML_SYCL_MOE_MMV_ROWS).
+// kernel-lint-scope: load16  # f16 factors and activation codes of the one block a lane owns
 template <typename reorder_vec_dot_q_sycl, int ROWS = 1>
 static void mul_mat_vec_q_moe_reorder(
     const void * __restrict__ vx_base, const void * __restrict__ vy_base,
@@ -3421,6 +3444,7 @@ static void mul_mat_vec_q_moe_reorder(
 // the same output column and folds them, so the pair never lands in memory and the GLU never gets
 // its own launch. Same indexing as mul_mat_vec_q_moe_reorder(); only the second weight base and
 // the fold at the end differ.
+// kernel-lint-scope: load16  # f16 factors and activation codes of the one block a lane owns
 template <typename reorder_vec_dot_q_sycl, int ROWS = 1>
 static void mul_mat_vec_q_moe_reorder_glu(
     const void * __restrict__ vx_gate_base, const void * __restrict__ vx_up_base,
@@ -3502,7 +3526,6 @@ static void mul_mat_vec_q_moe_reorder_glu(
     }
 }
 
-// kernel-lint: allow narrow,single launch_mul_mat_vec_q_(moe_reorder(_impl|_ordered)|reorder_glu_impl|reorder_multi)<  # fallback of the ESIMD kernels: a lane reads one block's fields from separate streams, f16 factors and packed scales among them
 template <typename reorder_vec_dot_q_sycl, bool has_glu>
 static void launch_mul_mat_vec_q_moe_reorder_impl(
     const void * vx_gate_base, const void * vx_up_base, const void * vy, const int32_t * ids_dev,
@@ -3526,6 +3549,7 @@ static void launch_mul_mat_vec_q_moe_reorder_impl(
                             expert_weight_stride, dst_row_stride, src1_row_stride,
                             ids_token_stride, dst_token_stride, src1_token_stride, glu_op, item);
                     } else {
+                        // kernel-lint: load16  # f16 factors and activation codes of the one block a lane owns
                         mul_mat_vec_q_moe_reorder<reorder_vec_dot_q_sycl, ROWS>(
                             vx_gate_base, vy, dst_base, ids_dev, ncols, nrows,
                             expert_weight_stride, dst_row_stride, src1_row_stride,
@@ -3557,6 +3581,9 @@ static void launch_mul_mat_vec_q_moe_reorder_glu(
         dst_token_stride, src1_token_stride, glu_op, g_ggml_sycl_moe_mmv_rows, stream);
 }
 
+// kernel-lint-scope: load1  # the row order is data dependent, a lane owns one block
+// kernel-lint-scope: load8  # activation codes of the one block a lane owns
+// kernel-lint-scope: load16  # f16 factors and activation codes of the one block a lane owns
 template <typename reorder_vec_dot_q_sycl>
 static void mul_mat_vec_q_moe_reorder_ordered(
     const void * __restrict__ vx_base,
@@ -3661,6 +3688,7 @@ static void launch_mul_mat_vec_q_moe_reorder_ordered(
     stream->parallel_for(
         sycl::nd_range<1>(global_range, local_range),
         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            // kernel-lint: load16  # f16 factors and activation codes of the one block a lane owns
             mul_mat_vec_q_moe_reorder_ordered<reorder_vec_dot_q_sycl>(
                 vx_base, vy, dst_base, route_order.expert_offsets, route_order.sorted_routes,
                     route_order.active_experts, route_order.n_active,
@@ -3806,6 +3834,7 @@ static void launch_mul_mat_vec_q_reorder_glu(const void * vx, const void * vgate
 // mul_mat_vec_q exactly, so results are bit-identical to running the three
 // nodes separately.
 // ---------------------------------------------------------------------------
+// kernel-lint-scope: load16  # fields of a canonical block, 2-byte aligned
 template <int qi_g, typename block_g_t, int vdr_g, vec_dot_q_sycl_t vec_dot_g,
           int qi_u, typename block_u_t, int vdr_u, vec_dot_q_sycl_t vec_dot_u, int ncols_dst>
 static void mul_mat_vec_q_glu(const void * __restrict__ vxg, const void * __restrict__ vxu,
@@ -4069,6 +4098,7 @@ static void mul_mat_vec_q_reorder_multi(
                 const int8_t      * q8_1_quant_ptr = (const int8_t *) vy_j + iby * QK8_1;
                 const sycl::half2 * q8_1_ds_ptr    = (const sycl::half2 *) (vy_j + ncols + iby * sizeof(sycl::half2));
 
+                // kernel-lint: load16  # f16 factors and activation codes of the one block a lane owns
                 partial_sum[j] += reorder_vec_dot_q_sycl()(vx, bx_offset, d_offset, q8_1_quant_ptr, q8_1_ds_ptr, iqs);
             }
         }

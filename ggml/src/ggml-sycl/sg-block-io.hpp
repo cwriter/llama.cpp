@@ -17,6 +17,7 @@ template <int N, typename T> static inline void sg_block_load(const sycl::sub_gr
     static_assert(N % M == 0, "whole messages");
 #pragma unroll
     for (int i = 0; i < N; i += M) {
+        // kernel-lint: load16  # the fallback for rows that are not aligned for a block load
         syclex::group_load(
             sg, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p + i * WARP_SIZE),
             sycl::span<T, M>(out + i, M), syclex::properties(syclex::data_placement_striped, syclex::full_group));

@@ -10,6 +10,16 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// Block decoders of the generic paths: a lane expands 1 to 8 values of a packed block. Blocks of 9 to 292 bytes are 1- or
+// 2-byte aligned, codes of 1 to 6 bits straddle bytes, and the IQ types look up values and grids at data dependent
+// indices, so there is no wider aligned load to use. Faster code decodes whole blocks in registers from reordered
+// weights: esimd.hpp, moe-mv-esimd.cpp, fused-gemm-esimd.cpp.
+// kernel-lint-file: load8  # a byte of codes, signs or scales, or a table lookup
+// kernel-lint-file: load16  # the f16 factor or a byte pair of a block that is 2-byte aligned
+// kernel-lint-file: load1  # a factor pair or code word per lane
+// kernel-lint-file: store16  # an f16 output, the values of a lane are not next to each other
+
 #ifndef GGML_SYCL_DEQUANTIZE_HPP
 #define GGML_SYCL_DEQUANTIZE_HPP
 

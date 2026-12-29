@@ -15,12 +15,10 @@ static void rwkv_wkv6_f32_kernel(
     const int bid = item_ct1.get_group(2);
 
     const int head_size = block_size;
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
-    const int batch_i = bid / H;
-    const int head_i = bid % H;
+    const int batch_i = bid / H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+    const int head_i = bid % H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
     const int state_size = C * head_size;
-    const int n_seq_tokens = T / B;
-    // NOLINTEND(custom-sycl-int-div)
+    const int n_seq_tokens = T / B;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
 
     // Set up shared memory pointers
     float* _k = shared_mem;
@@ -109,12 +107,10 @@ static void rwkv_wkv7_f32_kernel(
     const int bid = item_ct1.get_group(2);
 
     const int head_size = block_size;
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
-    const int batch_i = bid / H;
-    const int head_i = bid % H;
+    const int batch_i = bid / H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+    const int head_i = bid % H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
     const int state_size = C * head_size;
-    const int n_seq_tokens = T / B;
-    // NOLINTEND(custom-sycl-int-div)
+    const int n_seq_tokens = T / B;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
 
     float* _r = shared_mem;
     float* _w = _r + head_size;
@@ -183,7 +179,6 @@ static void rwkv_wkv7_f32_kernel(
     }
 }
 
-// kernel-lint: allow single ggml_sycl_op_rwkv_wkv6  # one state column per item, read once before the token loop, rows are a head size apart
 void ggml_sycl_op_rwkv_wkv6(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/6);
     const float* k_d = (const float*)dst->src[0]->data;

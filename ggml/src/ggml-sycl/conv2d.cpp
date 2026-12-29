@@ -73,11 +73,9 @@ static void conv2d_kernel(const float * input, const T * kernel, float * output,
     }
 
     // work-item ids are below 2^31
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
-    const uint32_t row   = (uint32_t) global_idx / (uint32_t) P.OW;
-    const uint32_t plane = row / (uint32_t) P.OH;
-    const int64_t n      = plane / (uint32_t) P.OC;
-    // NOLINTEND(custom-sycl-int-div)
+    const uint32_t row   = (uint32_t) global_idx / (uint32_t) P.OW;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const uint32_t plane = row / (uint32_t) P.OH;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const int64_t n      = plane / (uint32_t) P.OC;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
     const int64_t out_x  = global_idx - row * P.OW;
     const int64_t out_y  = row - plane * P.OH;
     const int64_t c_out  = plane - n * P.OC;
@@ -92,6 +90,7 @@ static void conv2d_kernel(const float * input, const T * kernel, float * output,
             for (int64_t kx = bounds.x_min; kx < bounds.x_max; ++kx) {
                 const int64_t in_x = calculate_input_coord(out_x, kx, P.ST_X, P.DL_X, P.PD_X);
                 const float input_val  = input[CWHN ? cwhn_input_index(n, c_in, in_y, in_x, P) : whcn_input_index(n, c_in, in_y, in_x, P)];
+                // kernel-lint: load16  # an f16 kernel weight, the layout is only known at run time
                 const T     kernel_val = kernel[CWHN ? cwhn_kernel_index(c_out, c_in, ky, kx, P) : whcn_kernel_index(c_out, c_in, ky, kx, P)];
                 acc += input_val * ggml_sycl_cast<float>(kernel_val);
             }

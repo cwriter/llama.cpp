@@ -1,3 +1,11 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// A lane converts one element, or one block, between any two types and strides. 8/16-bit elements take one narrow
+// access each; blocks of 18 to 34 bytes are 2-byte aligned, so their fields cannot be loaded as dwords.
+// kernel-lint-file: load16  # an f16/bf16 element, or a field of a block that is 2-byte aligned
+// kernel-lint-file: load8  # an f8 element, or a byte of packed 2-bit fields
+// kernel-lint-file: store16  # an f16/bf16 element, or a field of a block that is 2-byte aligned
+// kernel-lint-file: store8  # an f8 element, or a byte of a block
+
 #include "cpy.hpp"
 
 #include <float.h>
@@ -361,7 +369,6 @@ static void ggml_cpy_f32_f32_sycl(const char * cx, char * cdst, const int ne, co
 
 // Copy of transposed matrices to a contiguous dst, as CUDA cpy_scalar_transpose: each 32x32 tile goes through SLM, so reads and writes coalesce.
 // T sets only the element size: 4 bytes for f32 and i32, 2 bytes for f16, bf16 and i16.
-// kernel-lint: allow narrow ggml_cpy_transpose_sycl<  # 16-bit elements move through an SLM tile whose edges may be cut at any column
 template <typename T>
 static void ggml_cpy_transpose_sycl(const char * cx, char * cdst, const int64_t ne00, const int64_t ne01,
                                     const int64_t nmat, queue_ptr stream) {
@@ -544,7 +551,6 @@ static void ggml_cpy_f32_q8_0_sycl(const char * cx, char * cdst, const int ne, c
                          });
 }
 
-// kernel-lint: allow narrow,single ggml_cpy_[a-z0-9_]+_f32_sycl  # expanding copy, one packed block of 16 to 34 bytes per lane, 2-byte aligned; rarely used
 static void ggml_cpy_q8_0_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
                                    const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
                                    const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
@@ -686,7 +692,6 @@ static void ggml_cpy_q2_0_f32_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
-// kernel-lint: allow narrow,single ggml_cpy_(f32|f16)_[a-z0-9_]+_sycl  # quantizing copy, one 18 to 34-byte block per lane, 2-byte aligned; rarely used
 static void ggml_cpy_f32_q4_0_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
                                    const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
                                    const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
@@ -994,7 +999,6 @@ inline float ggml_sycl_src_to_f32<ggml_bf16_t>(const ggml_bf16_t & x) {
 }
 #endif
 
-// kernel-lint: allow spill,private,narrow,single ggml_sycl_quantize_rows_q<  # rarely used quantizer shared by all types: one block per lane, its bytes are written one by one at 2-byte alignment
 template <typename SrcScalar, cpy_kernel_t quantize_block, int qk>
 static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_t ne,
                                       const int64_t ne00, const int64_t ne01, const int64_t ne02,
@@ -1010,6 +1014,8 @@ static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_
     const int64_t grid_size = ceil_div(total_blocks, (int64_t) block_size);
 
     stream->parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size),
+                        // kernel-lint: private  # the quantizers index the values of a block at run time
+                        // kernel-lint: spill  # the quantizers index the values of a block at run time
                         [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
         const int64_t block_idx = item_ct1.get_global_linear_id();
         if (block_idx >= total_blocks) {
@@ -1017,11 +1023,11 @@ static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_
         }
 
         // both shapes hold whole blocks per row
-        // NOLINTBEGIN(custom-sycl-int-div): 32-bit block positions, the two shapes can differ
         const uint32_t sblk = ne00 / qk, dblk = ne10 / qk;
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit block positions, the two shapes can differ
         const uint32_t s1 = (uint32_t) block_idx / sblk, s2 = s1 / (uint32_t) ne01, s3 = s2 / (uint32_t) ne02;
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit block positions, the two shapes can differ
         const uint32_t d1 = (uint32_t) block_idx / dblk, d2 = d1 / (uint32_t) ne11, d3 = d2 / (uint32_t) ne12;
-        // NOLINTEND(custom-sycl-int-div)
         const size_t x_offset = (size_t) ((uint32_t) block_idx - s1 * sblk) * qk * nb00 + (s1 - s2 * (uint32_t) ne01) * nb01 +
                                 (s2 - s3 * (uint32_t) ne02) * nb02 + s3 * nb03;
         const size_t dst_offset = ((uint32_t) block_idx - d1 * dblk) * nb10 + (d1 - d2 * (uint32_t) ne11) * nb11 +
@@ -1166,7 +1172,6 @@ static void ggml_cpy_i32_i32_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
-// kernel-lint: allow single ggml_cpy_([a-zA-Z0-9_]+)_\1[<(]  # copies one block struct per lane as dwords, both sides strided by the graph; rarely used
 static void ggml_cpy_q8_0_q8_0(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
                                    const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
                                    const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,

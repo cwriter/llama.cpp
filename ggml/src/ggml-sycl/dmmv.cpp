@@ -1,3 +1,9 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// Mat-vec kernels. The canonical SPMD ones expand one or two values of a packed block per lane, and blocks of 18 to 292
+// bytes are 2-byte aligned, so the fields cannot be read as dwords; they are fallbacks. The ESIMD ones load the codes as
+// blocks. What stays narrow there are the f16 factors: they lie behind the codes of a row or expert and start at an odd
+// multiple of 2 bytes every other time. Padding them would change the reordered layout of every type.
+
 #include <atomic>
 #include <cstdio>
 
@@ -20,6 +26,7 @@ static void convert_f16(const void * vx, const int64_t ib, const int iqs, dfloat
     const sycl::half *x = (const sycl::half *)vx;
 
     // automatic half -> float type cast if dfloat == float
+    // kernel-lint: load1  # one activation pair per lane, the block size sets the stride
     v.x() = x[ib + iqs + 0];
     v.y() = x[ib + iqs + 1];
 }
@@ -80,6 +87,7 @@ static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * 
             // matrix multiplication
             // for qr = 2 the y index needs to increase by 1 per j iter because of y_offset = qk/2
 #ifdef GGML_SYCL_F16
+            // kernel-lint: load1  # one activation pair per lane, the block size sets the stride
             dfloat2 t1{y[iybs + iqs + j / qr + 0],
                         y[iybs + iqs + j / qr + y_offset]};
 
@@ -107,6 +115,7 @@ static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * 
     }
 }
 
+// kernel-lint-scope: load1  # one activation pair per lane, the block size sets the stride
 template <int qk, int qr, int qbytes, dequantize_kernel_t_reorder dequantize_kernel_reorder>
 static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const dfloat * __restrict__ y, float * __restrict__ dst, const int ncols, const int nrows,
                                    const sycl::nd_item<3> &item_ct1) {
@@ -187,6 +196,7 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
             // matrix multiplication
             // for qr = 2 the y index needs to increase by 1 per j iter because of y_offset = qk/2
 #ifdef GGML_SYCL_F16
+            // kernel-lint: load16  # one f16 factor per block and lane
             dfloat2 t1{y[iybs + iqs + j / qr + 0],
                         y[iybs + iqs + j / qr + y_offset]};
 
@@ -214,7 +224,6 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
     }
 }
 
-// kernel-lint: allow single convert_mul_mat_vec_f16_sycl  # fallback for f16 rows that are not vector aligned, loads two pairs per step
 static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
                                          float *dst, const int ncols,
                                          const int nrows,
@@ -240,6 +249,7 @@ static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
 // bf16 weights times f32 activations, summed in f32. Not dequantize_mul_mat_vec: with GGML_SYCL_F16 its dfloat is
 // half, so it would round every weight (and the activation) to f16, and a bf16 weight can be far above 65504 -- it
 // would become inf and the row inf or NaN. A bf16 value is the top half of an f32, so the widening is exact.
+// kernel-lint-scope: load16  # two bf16 weights per lane, rows of an arbitrary stride
 static void mul_mat_vec_bf16_f32(const uint16_t * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
                                  const int ncols, const int nrows, const sycl::nd_item<3> & item_ct1) {
     const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
@@ -278,6 +288,8 @@ static void convert_mul_mat_vec_bf16_sycl(const void *vx, const float *y,
 }
 #endif
 
+// kernel-lint-scope: load1  # one activation, factor pair or scale word per lane and step
+// kernel-lint-scope: load8  # a byte of packed fields of a super-block
 static void dequantize_mul_mat_vec_q2_k(const void *__restrict__ vx,
                                         const float *__restrict__ yy,
                                         float *__restrict__ dst,
@@ -399,6 +411,8 @@ static void dequantize_mul_mat_vec_q2_k(const void *__restrict__ vx,
     }
 }
 
+// kernel-lint-scope: load1  # one activation, factor pair or scale word per lane and step
+// kernel-lint-scope: load8  # a byte of packed fields of a super-block
 static void dequantize_mul_mat_vec_q2_k_reorder(const void *__restrict__ vx,
                                                 const float *__restrict__ yy,
                                                 float *__restrict__ dst,
@@ -497,6 +511,8 @@ static void dequantize_mul_mat_vec_q2_k_reorder(const void *__restrict__ vx,
     }
 }
 
+// kernel-lint-scope: load8  # a byte of packed fields of a super-block
+// kernel-lint-scope: load1  # one activation, factor pair or scale word per lane and step
 static void dequantize_mul_mat_vec_q3_k(const void *__restrict__ vx,
                                         const float *__restrict__ yy,
                                         float *__restrict__ dst,
@@ -536,6 +552,7 @@ static void dequantize_mul_mat_vec_q3_k(const void *__restrict__ vx,
     for (int i = ix; i < num_blocks_per_row; i += K_QUANTS_PER_ITERATION) {
 
         const uint8_t * h = x[i].hmask + l0;
+        // kernel-lint: load16  # f16 factors or packed scales of a super-block that is 2-byte aligned
         const float d = x[i].d;
 
         for (int im = 0; im < 2; ++im) {
@@ -609,6 +626,8 @@ static void dequantize_mul_mat_vec_q3_k(const void *__restrict__ vx,
     }
 }
 
+// kernel-lint-scope: load1  # one activation, factor pair or scale word per lane and step
+// kernel-lint-scope: load8  # a byte of packed fields of a super-block
 static void dequantize_mul_mat_vec_q3_k_reorder(const void *__restrict__ vx,
                                                 const float *__restrict__ yy,
                                                 float *__restrict__ dst,
@@ -656,6 +675,7 @@ static void dequantize_mul_mat_vec_q3_k_reorder(const void *__restrict__ vx,
 
         const uint8_t * h  = hmask_base + bi * (QK_K / 8) + l0;
 
+        // kernel-lint: load16  # f16 factors or packed scales of a super-block that is 2-byte aligned
         const float d = d_base[bi];
 
         for (int im = 0; im < 2; ++im) {
@@ -707,6 +727,8 @@ static void dequantize_mul_mat_vec_q3_k_reorder(const void *__restrict__ vx,
     }
 }
 
+// kernel-lint-scope: load1  # one activation, factor pair or scale word per lane and step
+// kernel-lint-scope: load16  # f16 factors or packed scales of a super-block that is 2-byte aligned
 static void dequantize_mul_mat_vec_q4_k(const void *__restrict__ vx,
                                         const float *__restrict__ yy,
                                         float *__restrict__ dst,
@@ -855,6 +877,8 @@ static void dequantize_mul_mat_vec_q4_k(const void *__restrict__ vx,
     }
 }
 
+// kernel-lint-scope: load1  # one activation, factor pair or scale word per lane and step
+// kernel-lint-scope: load16  # f16 factors or packed scales of a super-block that is 2-byte aligned
 static void dequantize_mul_mat_vec_q4_k_reorder(const void *__restrict__ vx,
                                                 const float *__restrict__ yy,
                                                 float *__restrict__ dst,
@@ -1013,6 +1037,7 @@ static void dequantize_mul_mat_vec_q4_k_reorder(const void *__restrict__ vx,
     }
 }
 
+// kernel-lint-scope: load16  # f16 factors or packed scales of a super-block that is 2-byte aligned
 static void dequantize_mul_mat_vec_q5_k(const void *__restrict__ vx,
                                         const float *__restrict__ yy,
                                         float *__restrict__ dst,
@@ -1144,6 +1169,7 @@ static void dequantize_mul_mat_vec_q5_k(const void *__restrict__ vx,
     }
 }
 
+// kernel-lint-scope: load16  # f16 factors or packed scales of a super-block that is 2-byte aligned
 static void dequantize_mul_mat_vec_q5_k_reorder(const void *__restrict__ vx,
                                                 const float *__restrict__ yy,
                                                 float *__restrict__ dst,
@@ -1262,6 +1288,8 @@ static void dequantize_mul_mat_vec_q5_k_reorder(const void *__restrict__ vx,
     }
 }
 
+// kernel-lint-scope: load1  # one activation, factor pair or scale word per lane and step
+// kernel-lint-scope: load8  # a byte of packed fields of a super-block
 static void dequantize_mul_mat_vec_q6_k(const void * __restrict__ vx, const float * __restrict__ yy, float * __restrict__ dst, const int ncols, int nrows,
                                         const sycl::nd_item<3> &item_ct1) {
 
@@ -1379,6 +1407,8 @@ static void dequantize_mul_mat_vec_q6_k(const void * __restrict__ vx, const floa
     }
 }
 
+// kernel-lint-scope: load1  # one activation, factor pair or scale word per lane and step
+// kernel-lint-scope: load8  # a byte of packed fields of a super-block
 static void dequantize_mul_mat_vec_q6_k_reorder(const void * __restrict__ vx, const float * __restrict__ yy, float * __restrict__ dst, const int ncols, int nrows,
                                                 const sycl::nd_item<3> &item_ct1) {
 
@@ -1423,6 +1453,7 @@ static void dequantize_mul_mat_vec_q6_k_reorder(const void * __restrict__ vx, co
     for (int i = ix; i < num_blocks_per_row; i += K_QUANTS_PER_ITERATION) {
         const int bi = ib0 + i;
 
+        // kernel-lint: load16  # f16 factors or packed scales of a super-block that is 2-byte aligned
         const float d = d_base[bi];
 
         for (int im = 0; im < 2; ++im) {
@@ -1504,7 +1535,6 @@ static void dequantize_mul_mat_vec_q6_k_reorder(const void * __restrict__ vx, co
     }
 }
 
-// kernel-lint: allow narrow,single launch_dequantize_mul_mat_vec(_reorder)?<  # generic fallback that expands two values of a packed block per lane; block sizes of 18, 22 and 34 bytes are 2-byte aligned
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
 static void launch_dequantize_mul_mat_vec(const void *vx, const dfloat *y, float *dst,
                                           const int ncols, const int nrows,
@@ -1543,13 +1573,13 @@ static void launch_dequantize_mul_mat_vec_reorder(const void *vx, const dfloat *
         stream->parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                // kernel-lint: load16  # the inlined row loop of the kernels above, blocks are 2-byte aligned
                 dequantize_mul_mat_vec_reorder<qk, qr, qbytes, dequantize_kernel>(
                     vx, y, dst, ncols, nrows, item_ct1);
             });
     }
 }
 
-// kernel-lint: allow narrow,single launch_dequantize_mul_mat_vec_k  # generic row loop over canonical or reordered super-blocks: per-lane quant bytes, packed scales and f16 factors, 2-byte aligned; the common types take the ESIMD kernels
 template <int ny, auto kernel>
 static void launch_dequantize_mul_mat_vec_k(const void *vx, const float *y, float *dst,
                                             const int ncols, const int nrows,
@@ -1561,6 +1591,9 @@ static void launch_dequantize_mul_mat_vec_k(const void *vx, const float *y, floa
     stream->parallel_for(
         sycl::nd_range<3>(block_nums * block_dims, block_dims),
         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            // kernel-lint: load1  # the inlined row loop of the kernels above
+            // kernel-lint: load16  # the inlined row loop of the kernels above, blocks are 2-byte aligned
+            // kernel-lint: load8  # the inlined row loop of the kernels above, packed fields
             kernel(vx, y, dst, ncols, nrows, item_ct1);
         });
 }
@@ -1680,7 +1713,6 @@ ESIMD_INLINE void dequantize_mul_mat_vec_reorder_esimd(
     }
 }
 
-// kernel-lint: allow narrow dequantize_mul_mat_vec_(q[2-6]_K_sycl|glu)_reorder_esimd[<(]  # the f16 factor of a super-block, 2-byte aligned for an odd block index
 static void dequantize_mul_mat_vec_q2_K_sycl_reorder_esimd(const void *vx, const float *y,
                                                            float *dst, const int ncols,
                                                            const int nrows,
@@ -1785,6 +1817,7 @@ ESIMD_INLINE void q6_k_persist_block(const uint8_t * vx, const size_t nb, const 
         simd<uint32_t, 32> ql = block_load<uint32_t, 32>((const uint32_t *) (vx + ib * (QK_K / 2)));
         simd<uint32_t, 16> qh = block_load<uint32_t, 16>((const uint32_t *) (vx + nb * (QK_K / 2) + ib * (QK_K / 4)));
         simd<int8_t, 16>   sc = block_load<int8_t, 16>((const int8_t *) (vx + nb * (QK_K / 2 + QK_K / 4) + ib * (QK_K / 16)));
+        // kernel-lint: load16  # f16 factors, 2-byte aligned for an odd block index
         const float        d  = ((const sycl::half *) (vx + nb * (QK_K / 2 + QK_K / 4 + QK_K / 16)))[ib];
 
         simd<float, QK_K>  v  = (convert<float>(ggml_sycl_esimd::q6_k_codes(ql, qh)) - 32.0f) * yv;
@@ -1801,7 +1834,6 @@ ESIMD_INLINE void q6_k_persist_block(const uint8_t * vx, const size_t nb, const 
 
 // MUL_MAT_STREAM on B60, 2 rows per unit: 10240 x 2560 243 -> 215 us, 6144 x 2560 235 -> 206, 248320 x 2560 1286 -> 1172
 // (1 and 4 rows, 2 super-blocks per step and the activation staged in SLM were no faster)
-// kernel-lint: allow narrow (q6_[kK]_(persist_esimd|esimd_ncols)|moe_reorder_esimd|mv_siblings)_launch[<(]  # the f16 factor of a super-block, 2-byte aligned for an odd block index; one message for all of a step
 template <int WG, int R>
 static void q6_k_persist_esimd_launch(const void * vx, const float * y, float * dst, const int ncols, const int nrows,
                                       const int n_wg, dpct::queue_ptr stream) {
@@ -1833,6 +1865,7 @@ static void q6_k_persist_esimd_launch(const void * vx, const float * y, float * 
 
 // Q8_0 SOA reorder layout: [qs: nb*QK8_0] [d: nb*sizeof(half)].
 // Process eight blocks per stripe and process remaining blocks one at a time.
+// kernel-lint-scope: load16  # f16 factors, 2-byte aligned for an odd block index
 template <int NBLK>
 ESIMD_INLINE void q8_0_mac_stripe(
         const int8_t * qs_a, const int8_t * qs_b,
@@ -1946,7 +1979,6 @@ ESIMD_INLINE void dequantize_mul_mat_vec_q8_0_reorder_esimd(
     }
 }
 
-// kernel-lint: allow narrow q8_0_(esimd|glu_esimd|moe_esimd|siblings|esimd_ncols)_launch(_tail|_rows|_rows_f32)?[<(]  # f16 block scales behind the quants, 2-byte aligned for a row or slice with an odd number of blocks; one message for all scales of a step
 template <int WG, bool TAIL>
 static void q8_0_esimd_launch_tail(const void * vx, const float * y, float * dst, const int ncols,
                                    const int nrows, dpct::queue_ptr stream) {
@@ -1988,6 +2020,7 @@ ESIMD_INLINE void q8_0_mac_stripe_rows_loaded(
 #pragma unroll
     for (int r = 0; r < NR; ++r) {
         q[r]  = block_load<int8_t, 32 * NBLK>(qs + (base[r] + b) * QK8_0);
+        // kernel-lint: load16  # f16 factors, 2-byte aligned for an odd block index
         // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         dh[r] = block_load<sycl::half, NBLK>(d + base[r] + b, element_aligned_tag{});
     }
@@ -2690,11 +2723,10 @@ template <typename P> struct esimd_moe_route_policy {
     ESIMD_INLINE const void * w_a() const { return inner.w_a(); }
     ESIMD_INLINE const void * w_b() const { return inner.w_b(); }
 
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per thread
-    ESIMD_INLINE int  row_a(int g) const { return inner.row_a(g % per); }
-    ESIMD_INLINE int  row_b(int g) const { return inner.row_b(g % per); }
+    ESIMD_INLINE int  row_a(int g) const { return inner.row_a(g % per); }  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+    ESIMD_INLINE int  row_b(int g) const { return inner.row_b(g % per); }  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per thread
     ESIMD_INLINE bool has_b(int g, int nrows) const { return inner.has_b(g % per, nrows); }
-    // NOLINTEND(custom-sycl-int-div)
 
     ESIMD_INLINE void epilogue(int g, int nrows, float sum_a, float sum_b) const {
         // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per thread
@@ -2706,7 +2738,7 @@ template <typename P> struct esimd_moe_route_policy {
 // expert slice has the layout of a reordered dense weight of nrows rows, so the dense kernel runs on it
 // unchanged. GLU: gate and up of one row per work-group, fused SwiGLU/GEGLU; otherwise a row pair per work-group.
 // The activation is read as f32, so the q8_1 quantize of the sub-group path is skipped.
-// kernel-lint: allow call moe_reorder_esimd_launch  # the group index is divided once per thread
+// kernel-lint-scope: call  # an emulated division, once per thread
 template <ggml_type T, bool GLU>
 static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, const float * y_base, const int32_t * ids_dev,
                                      float * dst_base, const int ncols, const int nrows, const int n_experts_used,
@@ -2806,6 +2838,7 @@ ESIMD_INLINE sycl::ext::intel::esimd::simd<float, 32 * NBLK> q8_0_dequant_stripe
     simd<sycl::half, NBLK>  dh = 0;
     if (valid) {
         q  = block_load<int8_t, 32 * NBLK>(qs);
+        // kernel-lint: load16  # f16 factors, 2-byte aligned for an odd block index
         // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         dh = block_load<sycl::half, NBLK>(d, element_aligned_tag{});
     }
@@ -3092,6 +3125,7 @@ ESIMD_INLINE void iq4_nl_moe_mac_stripe(
         const int    row = row0 + r < nrows ? row0 + r : nrows - 1;
         const size_t ib  = (size_t) row * blocks_per_row + b;
         q.template select<16 * NBLK, 1>(r * 16 * NBLK) = block_load<uint8_t, 16 * NBLK>(qs + ib * (QK4_NL / 2));
+        // kernel-lint: load16  # f16 factors, 2-byte aligned for an odd block index
         // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         dh.template select<NBLK, 1>(r * NBLK) = block_load<sycl::half, NBLK>(d + ib, element_aligned_tag{});
     }
@@ -3176,7 +3210,6 @@ ESIMD_INLINE void mul_mat_vec_iq4_nl_moe_reorder_esimd(
     }
 }
 
-// kernel-lint: allow narrow,single (iq4_nl_moe(_persist|_row)?|iq4_xs_moe_glu_persist|iq3_s_moe_glu(_dp4a|_dp4a_ks)?|moe_glu_dp4a_persist|q_moe_down_dp4a_persist)_esimd_launch[<(]  # f16 factors behind the quants of an expert, 2-byte aligned for an odd block index, gathered per step; single loads are the per-row block meta, tried as aligned and merged records without gain
 template <int R, int WG>
 static void iq4_nl_moe_esimd_launch(const void * vx_base, const float * y, const int32_t * ids_dev, float * dst_base,
                                     const int ncols, const int nrows, const int n_experts_used, const int n_tokens,
@@ -3339,6 +3372,7 @@ ESIMD_INLINE void q_moe_down_row_lanes(const uint8_t * slice, const size_t nb, c
         const size_t ib = (size_t) row * NB;
         simd<uint32_t, 4 * NB>   qs = block_load<uint32_t, 4 * NB>((const uint32_t *) (slice + ib * (QK5_0 / 2)));
         simd<uint32_t, NB>       qh = block_load<uint32_t, NB>((const uint32_t *) (slice + (QK5_0 / 2) * nb) + ib, element_aligned_tag{});
+        // kernel-lint: load16  # f16 factors behind the codes of an expert, 2-byte aligned for an odd block index
         // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         simd<sycl::half, NB>     dh = block_load<sycl::half, NB>((const sycl::half *) (slice + (QK5_0 / 2 + 4) * nb) + ib, element_aligned_tag{});
         auto w2 = w.template bit_cast_view<uint32_t, NB, 8>();
@@ -3353,6 +3387,7 @@ ESIMD_INLINE void q_moe_down_row_lanes(const uint8_t * slice, const size_t nb, c
     } else {
         constexpr int NB = 10;
         constexpr int RB = NB * (int) sizeof(block_q2_0);
+        // kernel-lint: load1  # one dword per row of the step: the rows of an expert are a stride apart, or the expert index of the token
         simd<uint32_t, RB / 4> r = block_load<uint32_t, RB / 4>((const uint32_t *) (slice + (size_t) row * RB), element_aligned_tag{});
         auto rb = r.template bit_cast_view<uint8_t>();
         auto rh = r.template bit_cast_view<sycl::half>();
@@ -3411,6 +3446,7 @@ static void q_moe_down_dp4a_persist_esimd_launch(const void * vx_base, const flo
             for (int u = it.get_group(2) * WG + tid; u < total; u += n_threads) {
                 const int e    = unit_div.div(u);
                 const int row0 = (u - e * n_units) * R;
+                // kernel-lint: load1  # one dword per row of the step: the rows of an expert are a stride apart, or the expert index of the token
                 const int i02  = *(const int32_t *) ((const char *) ids_dev + (size_t) token_idx * ids_token_stride + e * sizeof(int32_t));
                 float *   dst  = (float *) ((char *) dst_base + (size_t) token_idx * dst_token_stride + (size_t) e * dst_row_stride);
                 if (i02 < 0) { // skipped slot (id -1)
@@ -3457,6 +3493,7 @@ struct iq4_xs_row_meta {
     sycl::ext::intel::esimd::simd<uint32_t, 16> sl;
 };
 
+// kernel-lint-scope: load1  # one dword per row of the step: the rows of an expert are a stride apart, or the expert index of the token
 template <int BPR>
 ESIMD_INLINE iq4_xs_row_meta iq4_xs_load_row_meta(const uint8_t * slice, const size_t nb, const int row) {
     using namespace sycl::ext::intel::esimd;
@@ -3544,6 +3581,7 @@ static void iq4_xs_moe_glu_persist_esimd_launch(const void * vx_gate_base, const
             for (int u = it.get_group(2) * WG + it.get_local_id(2); u < total; u += n_threads) {
                 const int e   = unit_div.div(u);
                 const int row = u - e * nrows;
+                // kernel-lint: load1  # one dword per row of the step: the rows of an expert are a stride apart, or the expert index of the token
                 const int i02 = *(const int32_t *) ((const char *) ids_dev + (size_t) token_idx * ids_token_stride + e * sizeof(int32_t));
                 float *   dst = (float *) ((char *) dst_base + (size_t) token_idx * dst_token_stride + (size_t) e * dst_row_stride);
                 if (i02 < 0) { // skipped slot (id -1)
@@ -3581,6 +3619,7 @@ ESIMD_INLINE void iq3_s_moe_mac_block(const uint8_t * vx, const size_t nb, const
     simd<uint8_t, 64>  qs   = block_load<uint8_t, 64>(vx + ib * 64);
     simd<uint8_t, 8>   qh   = block_load<uint8_t, 8>(vx + nb * 64 + ib * 8);
     simd<uint8_t, 32>  sg   = block_load<uint8_t, 32>(vx + nb * 72 + ib * 32);
+    // kernel-lint: load16  # f16 factors and scales of the blocks of a step, 2-byte aligned for an odd block index
     // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<uint16_t, 3>  meta = block_load<uint16_t, 3>((const uint16_t *) (vx + nb * 104 + ib * 6), element_aligned_tag{});
 
@@ -3599,6 +3638,7 @@ ESIMD_INLINE void iq3_s_moe_mac_block(const uint8_t * vx, const size_t nb, const
     const simd<uint16_t, 64> lane64(0, 1);
     simd<uint16_t, 64> qh64 = qh.template replicate_vs_w_hs<8, 1, 8, 0>(0);
     simd<uint32_t, 64> idx  = qs | (((qh64 >> (lane64 & 7)) & 1) << 8);
+    // kernel-lint: load1  # grid entries at data dependent indices
     simd<uint32_t, 64> grid = gather<uint32_t, 64>(iq3s_grid, idx * (uint32_t) sizeof(uint32_t));
 
     simd<uint8_t, QK_K>  mag  = grid.template bit_cast_view<uint8_t>();
@@ -3741,6 +3781,7 @@ ESIMD_INLINE void iq3_s_moe_dp4a_blocks(const uint8_t * vx, const size_t nb, con
     simd<uint8_t, 64 * NB> qs   = block_load<uint8_t, 64 * NB>(vx + ib * 64);
     simd<uint8_t, 8 * NB>  qh   = block_load<uint8_t, 8 * NB>(vx + nb * 64 + ib * 8);
     simd<uint8_t, 32 * NB> sg   = block_load<uint8_t, 32 * NB>(vx + nb * 72 + ib * 32);
+    // kernel-lint: load16  # f16 factors and scales of the blocks of a step, 2-byte aligned for an odd block index
     // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<uint16_t, 3 * NB> meta = block_load<uint16_t, 3 * NB>((const uint16_t *) (vx + nb * 104 + ib * 6), element_aligned_tag{});
 
@@ -3909,6 +3950,7 @@ static void iq3_s_moe_glu_dp4a_esimd_launch(const void * vx_gate_base, const voi
 // [qs: nb*96] [d: nb halves]: 64 grid indices, then 8 words of 4 x 7 sign bits and a 4-bit
 // scale per 32-value sub-block. Grid entry k holds the magnitudes of elements 4k..4k+3; the 8th sign bit of each group
 // is the parity of its 7 (ksigns_iq2xs), computed here.
+// kernel-lint-scope: load16  # f16 factors, 2-byte aligned for an odd block index
 template <int NB>
 ESIMD_INLINE void iq3_xxs_moe_dp4a_blocks(const uint8_t * vx, const size_t nb, const size_t ib,
                                           const sycl::ext::intel::esimd::simd<int32_t, 64 * NB> & yq,
@@ -3973,6 +4015,7 @@ ESIMD_INLINE void iq3_xxs_moe_dp4a_blocks(const uint8_t * vx, const size_t nb, c
 // [qs: nb*64] [qh: nb*8] [scales: nb*8] [d: nb halves]. Group g of 8 values takes grid entry
 // qs[g] | 2 bits of qh[g/4] << 8 and sign byte qs[32 + g]; lane k holds elements 4k..4k+3, half k%2 of group k/2.
 // A 4-bit scale covers 16 values, so the dp4a sums are reduced to 16-value groups.
+// kernel-lint-scope: load16  # f16 factors, 2-byte aligned for an odd block index
 template <int NB>
 ESIMD_INLINE void iq2_s_moe_dp4a_blocks(const uint8_t * vx, const size_t nb, const size_t ib,
                                         const sycl::ext::intel::esimd::simd<int32_t, 64 * NB> & yq,
@@ -4479,7 +4522,6 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
 // loop and streams the 5.2 MiB at ~67% of the VRAM bandwidth.
 // EPI 0: dst = a.b; 1: sigmoid(a.b); 2: softplus(a.b + bias[m]) * scale[m] (the qwen4exp alpha gate)
 // TA = sycl::half or mv_bf16 reads a 16-bit copy of the weights (half the bytes); the sums stay f32
-// kernel-lint: allow call f32_mat_vec2?_esimd_launch  # log1p of the softplus epilogue, once per row
 template <int KS, int RG, int CH, int EPI = 0, typename TA = float>
 static void f32_mat_vec_esimd_launch(const TA * a, const float * b, float * dst, const int M, const int K,
                                      const int lda, dpct::queue_ptr stream, const float * bias = nullptr,
@@ -4492,6 +4534,7 @@ static void f32_mat_vec_esimd_launch(const TA * a, const float * b, float * dst,
             using namespace sycl::ext::intel::esimd;
             slm_init<WG * sizeof(float)>();
             const int tid = it.get_local_id(0);
+            // kernel-lint: call  # an emulated division, once per thread
             const int rg  = tid / KS;
             const int ks  = tid % KS;
             const int m   = it.get_group(0) * RG + rg;
@@ -4577,6 +4620,7 @@ static void f32_mat_vec2_esimd_launch(f32_mv_seg s0, f32_mv_seg s1, const float 
             using namespace sycl::ext::intel::esimd;
             slm_init<WG * sizeof(float)>();
             const int  tid = it.get_local_id(0);
+            // kernel-lint: call  # an emulated division, once per thread
             const int  rg  = tid / KS;
             const int  ks  = tid % KS;
             const int  r   = it.get_group(0) * RG + rg;

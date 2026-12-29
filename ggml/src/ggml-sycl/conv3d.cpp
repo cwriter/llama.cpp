@@ -21,10 +21,10 @@ static inline void ggml_sycl_conv3d_write_output(
     const int64_t n_batch = patch_total / (dst_w * dst_h * dst_d);
 
     stream->parallel_for(sycl::range<3>(n_batch * oc, dst_d * dst_h, dst_w), [=](sycl::id<3> id) {
-        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, a range has three dimensions
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, a range has three dimensions
         const int64_t batch_idx = (uint32_t) id[0] / (uint32_t) oc;
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, a range has three dimensions
         const int64_t dst_z = (uint32_t) id[1] / (uint32_t) dst_h;
-        // NOLINTEND(custom-sycl-int-div)
         const int64_t out_ch = id[0] - batch_idx * oc;
         const int64_t dst_y = id[1] - dst_z * dst_h;
         const int64_t dst_x = id[2];
@@ -40,6 +40,7 @@ static inline void ggml_sycl_conv3d_write_output(
     });
 }
 
+// kernel-lint: load16  # an f16 kernel weight or source value per lane
 void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
@@ -140,14 +141,12 @@ void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         const uint32_t k_index = row;
         const uint32_t patch_idx = col;
 
-        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, a range has three dimensions
-        const uint32_t k_plane = k_index / (uint32_t) KW;
-        const uint32_t k_slice = k_plane / (uint32_t) KH;
-        const uint32_t p_plane = patch_idx / (uint32_t) PW;
-        const uint32_t p_slice = p_plane / (uint32_t) PH;
-        const int64_t ic = k_slice / (uint32_t) KD;
-        const int64_t batch_idx = p_slice / (uint32_t) PD;
-        // NOLINTEND(custom-sycl-int-div)
+        const uint32_t k_plane = k_index / (uint32_t) KW;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
+        const uint32_t k_slice = k_plane / (uint32_t) KH;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
+        const uint32_t p_plane = patch_idx / (uint32_t) PW;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
+        const uint32_t p_slice = p_plane / (uint32_t) PH;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
+        const int64_t ic = k_slice / (uint32_t) KD;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
+        const int64_t batch_idx = p_slice / (uint32_t) PD;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
         const int64_t kz = k_slice - ic * KD;
         const int64_t ky = k_plane - k_slice * KH;
         const int64_t kx = k_index - k_plane * KW;

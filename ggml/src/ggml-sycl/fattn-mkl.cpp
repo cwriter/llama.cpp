@@ -78,6 +78,7 @@ static void mkl_fa_pack_q_fp16(
                         + q * q_row_stride
                         + (int64_t)iqh * q_head_stride;
 
+                    // kernel-lint: store16  # an f16 value per lane, the rows of a query group are not contiguous
                     dst_g[e] = sycl::half(
                         q_src[src_off] * q_scale);
                 });
@@ -217,6 +218,7 @@ static void mkl_fa_online_softmax_chunk(
                     }
                     // SEL 2 folds the causal mask into the bit, so the dense mask is not read
                     if (SEL != 2 && mask_h) {
+                        // kernel-lint: load16  # an f16 mask cell per lane
                         s += (float)mask_h[q_row * m_stride + c];
                     }
                     return s;
@@ -242,6 +244,7 @@ static void mkl_fa_online_softmax_chunk(
                 for (int i = local_id; i < chunk_size; i += local_size) {
                     float s = score(i);
                     float val = sycl::native::exp(s - new_max);
+                    // kernel-lint: store16  # an f16 score per lane
                     S_row[i] = sycl::half(val);
                     local_sum += val;
                 }
@@ -260,7 +263,6 @@ static void mkl_fa_online_softmax_chunk(
 // or past n are padding. first: the accumulator holds no data yet, so it is not rescaled.
 static constexpr int MKL_FA_SM_NV = 8;  // float4 per item: rows up to MKL_FA_WG_SIZE * 32 cells
 
-// kernel-lint: allow single mkl_fa_softmax_chunk_1p  # scores and mask are vectors of 4; the single loads are the selection words, one per 32 cells
 template <int SEL>
 static void mkl_fa_softmax_chunk_1p(
     dpct::queue_ptr stream,
@@ -533,10 +535,12 @@ static void mkl_fa_q8_kq_tile(
             const char *   xrow = mkl_fa_q8_row(K_desc, ikvh, chunk_start + row);
             const int8_t * bq;
             float          bd;
+            // kernel-lint: load16  # the f16 factor or codes of a block of 34 bytes, or an f16 score
             mkl_fa_q8_block(K_desc, xrow, kb, bq, bd);
             const sycl::half2  d    = sycl::half2((sycl::half)bd);
 #pragma unroll
             for (int j = 0; j < MKL_FA_XMX_KSTEP / 2; ++j) {
+                // kernel-lint: load1  # two code bytes per lane from SLM
                 a[j] = d * sycl::half2((sycl::half)bq[2 * j], (sycl::half)bq[2 * j + 1]);
             }
         } else {
@@ -601,7 +605,6 @@ static void mkl_fa_q8_kq_tile(
     }
 }
 
-// kernel-lint: allow single mkl_fa_q8_kq  # the 32 quants of the one q8_0 block a lane stages per step, already dwords
 static void mkl_fa_q8_kq(
     dpct::queue_ptr stream, const mkl_fa_kv_desc & K_desc, const sycl::half * packed_q, float * dst,
     int ikvh, int chunk_start, int M, int N, int K, int q0, int q_padded, int ldd) {
@@ -630,6 +633,7 @@ static constexpr int MKL_FA_VKQ_DN      = 16;
 static constexpr int MKL_FA_VKQ_TK      = 16;
 static constexpr int MKL_FA_VKQ_WG_SIZE = MKL_FA_VKQ_QGROUP * WARP_SIZE;
 
+// kernel-lint-scope: load16  # the f16 factor or codes of a block of 34 bytes, or an f16 score
 [[sycl::reqd_sub_group_size(WARP_SIZE)]]
 static void mkl_fa_q8_vkq_tile(
     const mkl_fa_kv_desc V_desc,
@@ -663,6 +667,7 @@ static void mkl_fa_q8_vkq_tile(
                 const uint16_t * bw = (const uint16_t *)(bq + d0 % QK8_0);
 #pragma unroll
                 for (int d = 0; d < MKL_FA_VKQ_DN; d += 2) {
+                    // kernel-lint: load1  # two code bytes per lane from SLM
                     const uint32_t w = bw[d / 2];
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
@@ -714,7 +719,6 @@ static void mkl_fa_q8_vkq_tile(
     }
 }
 
-// kernel-lint: allow narrow,single mkl_fa_q8_vkq  # q8_0 rows of 34-byte blocks, one per lane: one f16 scale and pairs of quants, only 2-byte aligned
 static void mkl_fa_q8_vkq(
     dpct::queue_ptr stream, const mkl_fa_kv_desc & V_desc, const sycl::half * S, float * dst,
     int ikvh, int chunk_start, int chunk_size, int q_rows, int DV, int s_stride) {
@@ -747,6 +751,7 @@ static void mkl_fa_dequant_q8_0(dpct::queue_ptr stream, const char * base, sycl:
             return;
         }
         const block_q8_0 * b = (const block_q8_0 *) base + i / (QK8_0 / 8);
+        // kernel-lint: load16  # the f16 factor of a block
         const dfloat       d = b->d;
         sycl::vec<int8_t, 8> q;
         memcpy(&q, b->qs + i % (QK8_0 / 8) * 8, sizeof(q));
@@ -762,7 +767,6 @@ static void mkl_fa_dequant_q8_0(dpct::queue_ptr stream, const char * base, sycl:
 }
 
 // Dequant one KV-head chunk into a dense [this_chunk x D] fp16 buffer.
-// kernel-lint: allow narrow mkl_fa_dequant_chunk  # fallback for f16 cache rows that are not whole 16-byte aligned vectors
 static void mkl_fa_dequant_chunk(
     dpct::queue_ptr stream, const mkl_fa_kv_desc & d, ggml_tensor * dst_ctx,
     sycl::half * out, int ikvh, int chunk_start, int this_chunk) {
@@ -803,6 +807,8 @@ static void mkl_fa_dequant_chunk(
                 [=](sycl::item<2> it) {
                     int64_t r = it.get_id(0);
                     int64_t c = it.get_id(1);
+                    // kernel-lint: load16  # fallback for f16 cache rows that are not whole 16-byte aligned vectors
+                    // kernel-lint: store16  # fallback for f16 cache rows that are not whole 16-byte aligned vectors
                     out[r * D + c] = src[r * row_halfs + c];
                 });
             break;

@@ -20,11 +20,9 @@ inline void set_f32(const float* src, float* dst,
 
     // Convert linear index to 4D indices
     // work-item ids are below 2^31
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
-    const uint32_t row = (uint32_t) idx / (uint32_t) ne0;
-    const uint32_t plane = row / (uint32_t) ne1;
-    const size_t i3 = plane / (uint32_t) ne2;
-    // NOLINTEND(custom-sycl-int-div)
+    const uint32_t row = (uint32_t) idx / (uint32_t) ne0;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const uint32_t plane = row / (uint32_t) ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const size_t i3 = plane / (uint32_t) ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
     const size_t i2 = plane - i3 * ne2;
     const size_t i1 = row - plane * ne1;
     const size_t i0 = idx - row * ne0;

@@ -191,8 +191,10 @@ static void kq_mask_add_bits_launch(const char * a, const char * bits, char * d,
                              const int64_t     i2  = i32.y();
                              const int64_t     i3  = i32.x();
                              const int64_t     r   = it.get_group(0) * ne1 + i1;
+                             // kernel-lint: load16  # an f16 score per lane, rows of an arbitrary stride
                              const TA x = *(const TA *) (a + i1 * a1 + i2 * a2 + i3 * a3 + c * sizeof(TA));
                              const float m = kq_mask_bit(bits, rbyte, r, c) ? 0.0f : -INFINITY;
+                             // kernel-lint: store16  # an f16 cell per lane, rows of an arbitrary stride
                              *(TD *) (d + i1 * d1 + i2 * d2 + i3 * d3 + c * sizeof(TD)) = (TD) ((float) x + m);
                          });
 }
@@ -269,6 +271,7 @@ static void kq_mask_unpack_launch(const char * bits, TD * y, int64_t ne0, int64_
                                  return;
                              }
                              const int64_t r = it.get_global_id(0);
+                             // kernel-lint: store16  # an f16 cell per lane, rows of an arbitrary stride
                              y[r * ne0 + c]  = (TD) (kq_mask_bit(bits, rbyte, r, c) ? 0.0f : -INFINITY);
                          });
 }

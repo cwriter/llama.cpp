@@ -3567,6 +3567,7 @@ static void mul_mat_p021_f16_f32(
         // x is transposed and permuted
         const int ix = row_x*nchannels_x*ncols_x + channel_x*ncols_x + col_x;
         const float xi =
+            // kernel-lint: load16  # one f16/bf16 weight per lane, rows of an arbitrary stride
             sycl::vec<sycl::half, 1>(x[ix])
                 .convert<float, sycl::rounding_mode::automatic>()[0];
 
@@ -3621,6 +3622,7 @@ static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
 
         const int ix = channel_x*stride2_x + row_x*stride1_x + col_x*stride0_x;
         const int iy = channel*channel_stride_y + col_x;
+        // kernel-lint: load16  # one f16/bf16 weight per lane, rows of an arbitrary stride
         tmp += (float) x[ix] * y[iy];
     }
 
@@ -3671,6 +3673,7 @@ static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
         const int iy = channel * channel_stride_y + row_y;
 
         const float xi =
+            // kernel-lint: load16  # one f16/bf16 weight per lane, rows of an arbitrary stride
             sycl::vec<sycl::half, 1>(x[ix])
                 .convert<float, sycl::rounding_mode::automatic>()[0];
 
@@ -3714,6 +3717,8 @@ static inline void ggml_sycl_swap(T & a, T & b) {
     b = tmp;
 }
 
+// kernel-lint-scope: load1  # compares two values picked by a data dependent index
+// kernel-lint-scope: load16  # compares two f16 values picked by a data dependent index
 template <ggml_sort_order order, typename T>
 __dpct_inline__ static void
 k_argsort_i32(const T *x, int *dst, const int ncols, int ncols_pad,
@@ -3907,6 +3912,7 @@ static void init_argsort_indices_padded(
     idx[gid] = (uint32_t) gid % (uint32_t) ncols_pad;  // work-item ids are below 2^31
 }
 
+// kernel-lint-scope: load16  # compares two f16 values picked by a data dependent index
 template <ggml_sort_order order, typename T>
 static void argsort_i32_global_pass(const T *                x,
                                         int *                    idx,
@@ -3986,7 +3992,6 @@ static void copy_argsort_indices_unpadded(const int *              idx_padded,
     dst[(size_t) row * (size_t) ncols + (size_t) col] = idx_padded[(size_t) row * (size_t) ncols_pad + (size_t) col];
 }
 
-// kernel-lint: allow narrow,single argsort_i32_sycl  # compares keys at data dependent indices
 template<typename T>
 static void argsort_i32_sycl(const T *x, int *dst, const int ncols,
                                  const int nrows, ggml_sort_order order,
@@ -4132,6 +4137,7 @@ static void top_k_scan_merge(
     float kth = -INFINITY;
 
     for (int col = begin + tid; col < end; col += block_size) {
+        // kernel-lint: load16  # an f16 source value per lane
         float val = (float) src_vals[col];
 
         if (val > kth) {
@@ -4334,6 +4340,7 @@ static void top_k_sycl(
                 const auto    grp = item_ct1.get_group();
 
                 // NaN is never preferred, and every round still has a winner since k <= ncols
+                // kernel-lint: load16  # an f16 source value per lane
                 const float x     = tid < ncols ? (float) src[row * ncols + tid] : -INFINITY;
                 const float val   = sycl::isnan(x) ? -INFINITY : x;
                 bool        taken = tid >= ncols;
@@ -4402,6 +4409,7 @@ static void argmax_i32_sycl(const T *x, int *dst, const int ncols,
 
                 const T * src = x + row * s01 + tid * s00;
                 for (int col = tid; col < ncols; col += SYCL_ARGMAX_BLOCK_SIZE, src += col_step) {
+                    // kernel-lint: load16  # an f16 source value per lane
                     const T val = *src;
                     if (val >= max_val) {
                         max_val = val;
@@ -4564,6 +4572,7 @@ static bool ggml_sycl_mv16_weight_type_ok(ggml_type type) {
 
 // the 16-bit copy of weight w, made on first use and kept as long as its buffer; empty when off, w is not an f32
 // weight, or the queue is recording a graph
+// kernel-lint-scope: store16  # a bf16 activation value per lane, the row is copied once per GEMM
 static ggml_sycl_mv16_weight ggml_sycl_mv16_copy(const ggml_tensor * w, const queue_ptr & stream) {
     // already 16-bit: the kernels widen it and sum in f32, as for the copy
     if ((w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16) && ggml_sycl_mv16_weight_type_ok(w->type) &&
@@ -4622,7 +4631,7 @@ static int64_t ggml_sycl_bf16x3_min_rows() {
     return rows;
 }
 
-// kernel-lint: allow narrow ggml_sycl_op_mul_mat_sycl  # splits an f32 activation into three bf16 parts ahead of a GEMM, one 2-byte store each
+// kernel-lint-scope: store16  # an f32 activation split into three bf16 parts ahead of a GEMM
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -5608,10 +5617,8 @@ static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::h
         return;
     }
 
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per item
-    const int64_t i03 = (uint32_t) i13 / (uint32_t) r3;
-    const int64_t i02 = (uint32_t) i12 / (uint32_t) r2;
-    // NOLINTEND(custom-sycl-int-div)
+    const int64_t i03 = (uint32_t) i13 / (uint32_t) r3;  // NOLINT(custom-sycl-int-div): 32-bit, once per item
+    const int64_t i02 = (uint32_t) i12 / (uint32_t) r2;  // NOLINT(custom-sycl-int-div): 32-bit, once per item
 
     const uint8_t * src0_bytes = reinterpret_cast<const uint8_t *>(src0_as_f16);
     const uint8_t * src1_bytes = reinterpret_cast<const uint8_t *>(src1_as_f16);
@@ -7944,7 +7951,6 @@ static const ggml_tensor * ggml_sycl_moe_reordered_slices(const ggml_tensor * te
 // Converts n expert slices between the canonical blocks and the planes of ggml_sycl_reorder_planes(), from src to dst
 // on the queue: into the planes for the slices the MoE cache fills, back for the ones it copies out. Every byte
 // range of these types is even, so each work item moves one 16-bit word and the writes are coalesced
-// kernel-lint: allow narrow ggml_sycl_moe_convert_slices  # layout change at upload: fields are multiples of 2 bytes, one 2-byte unit per item
 static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, uint8_t * dst, size_t slice_bytes,
                                          int64_t n, bool to_planes, const queue_ptr & stream) {
     struct segments {
@@ -7985,7 +7991,6 @@ static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, ui
         const size_t   e    = id[0];
         const uint32_t o    = (uint32_t) id[1] * 2;  // the byte written in the slice
         uint32_t       from = 0;
-        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per uploaded word
         // constant indices keep the table out of private memory
         _Pragma("unroll")
         for (int k = 0; k < 8; ++k) {
@@ -7995,19 +8000,22 @@ static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, ui
             if (to_planes) {
                 if (o >= sg.pstart[k] && o < sg.pend[k]) {
                     const uint32_t r = o - sg.pstart[k];
-                    const uint32_t w = r % sg.step[k];
+                    const uint32_t w = r % sg.step[k];  // NOLINT(custom-sycl-int-div): 32-bit, once per uploaded word
                     if (w >= sg.segoff[k] && w < sg.segoff[k] + sg.size[k]) {
+                        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per uploaded word
                         from = r / sg.step[k] * block + sg.aos[k] + (w - sg.segoff[k]);
                     }
                 }
             } else {
-                const uint32_t ob = o % block;
+                const uint32_t ob = o % block;  // NOLINT(custom-sycl-int-div): 32-bit, once per uploaded word
                 if (ob >= sg.aos[k] && ob < sg.aos[k] + sg.size[k]) {
+                    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per uploaded word
                     from = sg.pstart[k] + o / block * sg.step[k] + sg.segoff[k] + (ob - sg.aos[k]);
                 }
             }
         }
-        // NOLINTEND(custom-sycl-int-div)
+        // kernel-lint: load16  # a layout change at upload: fields are multiples of 2 bytes
+        // kernel-lint: store16  # a layout change at upload: fields are multiples of 2 bytes
         *(uint16_t *) (dst + e * slice_bytes + o) = *(const uint16_t *) (src + e * slice_bytes + from);
     })));
 }
@@ -12133,7 +12141,8 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
     delete comm_ctx;
 }
 
-// kernel-lint: allow narrow ggml_backend_sycl_comm_allreduce_tensor  # f16 element sum of two buffers without an alignment promise, next to a cross-device copy that takes far longer
+// kernel-lint-scope: load16  # one f16/bf16 value per lane, bound by the transfer
+// kernel-lint-scope: store16  # one f16/bf16 value per lane, bound by the transfer
 bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) try {
     if (comm_ctx_v == nullptr) {
         return false;

@@ -5,7 +5,6 @@
 #include <algorithm>
 
 
-// kernel-lint: allow narrow,single top_k_radix_sycl  # radix passes move one key and index per item to a data dependent slot
 template<typename T>
 static void top_k_radix_sycl(
     ggml_backend_sycl_context & ctx,
@@ -157,6 +156,7 @@ static void top_k_radix_split_pass(
     const int col1  = std::min(ncols, col0 + chunk);
 
     for (int col = col0 + tid; col < col1; col += block_size) {
+        // kernel-lint: load16  # an f16 key per item
         const uint32_t key = top_k_radix_key(src[col]);
         if ((key & mask) == prefix) {
             const uint32_t bucket = (key >> shift) & (SYCL_TOP_K_RADIX_BUCKETS - 1);
@@ -218,6 +218,7 @@ static void top_k_radix_split_pass(
     }
 }
 
+// kernel-lint-scope: load16  # an f16 key per item
 template<typename T>
 static void top_k_radix_split_emit(
     const T *       src,

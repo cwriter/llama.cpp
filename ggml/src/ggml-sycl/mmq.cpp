@@ -10,6 +10,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// The integer GEMM without XMX, a fallback. It copies canonical blocks to SLM one per lane; blocks of 18 to 292 bytes are
+// 2-byte aligned, and one tile loader per type picks their fields apart.
+// kernel-lint-file: load16  # fields of a block that is 2-byte aligned
+// kernel-lint-file: load1  # a factor pair or scale word per block of the tile
+
 #include "mmq.hpp"
 #include "vecdotq.hpp"
 
@@ -1752,7 +1758,6 @@ template <bool need_check> static void
         tile_x_dm, tile_x_qh, tile_x_sc, item_ct1, tile_y_qs, tile_y_ds);
 }
 
-// kernel-lint: allow narrow,single ggml_mul_mat_q[0-9]_[01K]_q8_1_sycl  # legacy tile kernels for devices without XMX: a tile is copied to SLM field by field from 18 to 292-byte blocks that are only 2-byte aligned
 static void ggml_mul_mat_q4_0_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,

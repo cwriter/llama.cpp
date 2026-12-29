@@ -39,16 +39,17 @@ const ggml_tensor * ggml_sycl_li_k_gather(const ggml_tensor * k) {
 
 static inline float li_mask_val(const char * row, int64_t i, bool bits) {
     if (bits) {
+        // kernel-lint: load1  # a mask word per key
         const uint32_t w = ((const uint32_t *) row)[i >> 5];
         return (w >> (i & 31)) & 1u ? 0.0f : -INFINITY;
     }
+    // kernel-lint: load16  # an f16 mask cell per key
     return static_cast<float>(((const sycl::half *) row)[i]);
 }
 
 // one sub-group of 4 x WARP_SIZE work-items per row: the most rows one launch can take
 static constexpr int64_t LI_F32_MAX_ROWS = INT32_MAX / (4 * WARP_SIZE) * 4;
 
-// kernel-lint: allow narrow,single lightning_indexer_f32_sycl  # generic kernel for every key type, one 8-value piece of a row per lane; f16, f32, bf16 and gathered q8_0 keys take the vector and XMX kernels
 template <typename Weight>
 static void lightning_indexer_f32_sycl(
         const char * q, const char * k, Weight w, const char * m, float * dst,
@@ -86,12 +87,14 @@ static void lightning_indexer_f32_sycl(
                 return;
             }
 
-            // NOLINTBEGIN(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
+            // NOLINTNEXTLINE(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
             const int64_t i_bs     = row / n_kv;
+            // NOLINTNEXTLINE(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
             const int64_t i_kv     = row % n_kv;
+            // NOLINTNEXTLINE(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
             const int64_t i_batch  = i_bs / n_stream;
+            // NOLINTNEXTLINE(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
             const int64_t i_stream = i_bs % n_stream;
-            // NOLINTEND(custom-sycl-int-div)
 
             // load K row slice into registers (row is contiguous, nbk0 == type size)
             const char * k_base = k + i_kv*nbk2 + i_stream*nbk3;
@@ -180,6 +183,7 @@ static void lightning_indexer_f32_sycl(
                 for (int64_t j = 0; j < ELEMS_PER_LANE; ++j) {
                     const int64_t i = lane*ELEMS_PER_LANE + j;
                     if (i < n_embd) {
+                        // kernel-lint: load1  # one query value per lane and step
                         dot += q_row[i] * k_local[j];
                     }
                 }
@@ -246,6 +250,7 @@ struct li_k_gather_q8_0 {
     }
     void load8(const char * row, int e, float * out) const {
         const block_q8_0 * b = (const block_q8_0 *) row + e / QK8_0;
+        // kernel-lint: load16  # the f16 factor of a key block of 34 bytes, the key row is data dependent
         const float        d = (float) b->d;
         const int8_t *     q = b->qs + e % QK8_0;
 #pragma unroll
@@ -255,7 +260,6 @@ struct li_k_gather_q8_0 {
     }
 };
 
-// kernel-lint: allow narrow,single lightning_indexer_vec_sycl<  # q8_0 keys are 34-byte blocks at listed rows; single loads are per-head weights and one mask value per key
 template <typename KA, typename Weight>
 static void lightning_indexer_vec_sycl(
         const char * q, KA ka, Weight w, const char * m, char * dst,
@@ -365,7 +369,6 @@ static bool li_xmx_supported(queue_ptr stream) {
     return false;
 }
 
-// kernel-lint: allow narrow,single lightning_indexer_xmx_sycl<  # one mask value, weight and score per token of the tile, a whole row stride apart; q8_0 keys are 34-byte blocks at listed rows
 template <typename KA, typename Weight>
 static void lightning_indexer_xmx_sycl(
         ggml_backend_sycl_context & ctx,
@@ -436,6 +439,7 @@ static void lightning_indexer_xmx_sycl(
 #pragma unroll
                         for (int e = 0; e < LI_EMBD; e += 8) {
                             float kf[8];
+                            // kernel-lint: load16  # the f16 factor of a key block of 34 bytes, the key row is data dependent
                             ka.load8(k_row, e, kf);
 #pragma unroll
                             for (int j = 0; j < 8; j += 2) {

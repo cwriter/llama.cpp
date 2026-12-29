@@ -9,6 +9,7 @@ static __dpct_inline__ float warp_prefix_inclusive_sum_f32(float x, const sycl::
     return sycl::inclusive_scan_over_group(item.get_sub_group(), x, sycl::plus<float>());
 }
 
+// kernel-lint-scope: load1  # the first value of a lane, or the few of its segment
 static void cumsum_f32_kernel(
         const float * __restrict__ src, float * __restrict__ dst,
         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
@@ -96,7 +97,6 @@ static void cumsum_f32_kernel(
     }
 }
 
-// kernel-lint: allow single ggml_sycl_op_cumsum  # running sum through an arbitrary byte stride, one row per item; rarely used
 inline void ggml_sycl_op_cumsum(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 

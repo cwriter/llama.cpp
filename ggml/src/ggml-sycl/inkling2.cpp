@@ -26,11 +26,9 @@ static void situ_f32_sycl(const float * gate, const float * up, float * dst, con
             return;
         }
         const int row = it.get_global_id(0);
-        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
-        const int i1  = row % ne1;
-        const int i2  = (row / ne1) % ne2;
-        const int i3  = row / (ne1 * ne2);
-        // NOLINTEND(custom-sycl-int-div)
+        const int i1  = row % ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+        const int i2  = (row / ne1) % ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+        const int i3  = row / (ne1 * ne2);  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
 
         const float g = gate[i3 * g_s3 + i2 * g_s2 + i1 * g_s1 + i0];
         const float u = up[i3 * u_s3 + i2 * u_s2 + i1 * u_s1 + i0];
@@ -156,7 +154,7 @@ struct ggml_sycl_short_conv_args {
 // one work-item per (channel, run of tokens of one sequence)
 // the last K columns of x stay in registers, right-aligned in M = GGML_SYCL_SHORT_CONV_MAX_K slots with zero weights in front, so K needs no template and the sums keep their order
 // a work-item reads cur at a token before it writes dst there and never again
-// kernel-lint: allow single short_conv_f32_sycl<  # a lane owns one channel and slides over tokens, which are a whole row apart
+// kernel-lint-scope: load1  # a lane owns one channel and slides over tokens, which are a whole row apart
 template <bool has_dyn, bool has_res>
 static void short_conv_f32_sycl(const ggml_sycl_short_conv_args a, queue_ptr stream) {
     constexpr int M = GGML_SYCL_SHORT_CONV_MAX_K;
@@ -266,7 +264,7 @@ static void ggml_sycl_op_short_conv(ggml_backend_sycl_context & ctx, const ggml_
 // the depth mix: one work-group per (query, token) does the dot products of the B stack rows and of cur with the query, the softmax over the B + 1 rows and the weighted sum, written as [n, Q, T]
 // the norm of cur is a scale of its dot product
 
-// kernel-lint: allow single ggml_sycl_op_depth_mix  # one load per stack row and item; block reads would need a second path for hidden sizes that are no multiple of the sub-group
+// kernel-lint-scope: load1  # one value per stack row and item; block reads would need a second path for hidden sizes that are no multiple of the sub-group
 static void ggml_sycl_op_depth_mix(ggml_backend_sycl_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
                                    bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst) {
     constexpr int MAX = GGML_SYCL_DEPTH_MIX_MAX_ROWS;

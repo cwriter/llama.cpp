@@ -17,12 +17,10 @@ static void conv2d_transpose_kernel(const float * input, const kernel_t * kernel
         return;
     }
 
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
-    const int out_x = global_idx % out_w;
-    const int out_y = (global_idx / out_w) % out_h;
-    const int c_idx = (global_idx / (out_w * out_h)) % c_out;
-    const int n_idx = global_idx / (out_w * out_h * c_out);
-    // NOLINTEND(custom-sycl-int-div)
+    const int out_x = global_idx % out_w;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const int out_y = (global_idx / out_w) % out_h;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const int c_idx = (global_idx / (out_w * out_h)) % c_out;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const int n_idx = global_idx / (out_w * out_h * c_out);  // NOLINT(custom-sycl-int-div): 32-bit, once per element
 
     float acc = 0.0f;
 
@@ -55,6 +53,7 @@ static void conv2d_transpose_kernel(const float * input, const kernel_t * kernel
                 const int kernel_idx = (kernel_h * kernel_w * c_out) * c_in_idx + (kernel_h * kernel_w) * c_idx +
                                        kernel_w * kh + kw;
 
+                // kernel-lint: load16  # an f16 kernel weight, the layout is only known at run time
                 acc += input[input_idx] * ggml_sycl_cast<float>(kernel[kernel_idx]);
             }
         }

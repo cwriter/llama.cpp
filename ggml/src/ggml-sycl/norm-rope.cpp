@@ -359,6 +359,7 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                 const float id = d ? 1.0f / d : 0.0f;
                 const int64_t row = host_kv ? i2 : i64 ? ((const int64_t *) cidx)[i2] : ((const int32_t *) cidx)[i2];
                 char * blk = cache + (size_t) row * crow + (size_t) ((i1 * D + t) / QK8_0) * sizeof(block_q8_0);
+                // kernel-lint: store16  # the f16 factor of a q8_0 block of 34 bytes
                 *(sycl::half *) blk = (sycl::half) d;
                 int8_t * qs = (int8_t *) (blk + sizeof(sycl::half));
                 for (int j = 0; j < QK8_0; ++j) {

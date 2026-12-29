@@ -42,6 +42,7 @@ template <int N> static inline void ggml_sycl_fwht_regs(const sycl::sub_group & 
 }
 
 // The row in registers as N / 32 q8_0 blocks at blk, rounded as cpy_blck_f32_q8_0 does it.
+// kernel-lint-scope: store8  # q8_0 codes, one per lane behind a 2-byte factor
 template <int N> static inline void ggml_sycl_regs_to_q8_0(const sycl::sub_group & sg, const float (&reg)[N / WARP_SIZE], char * blk) {
     static_assert(WARP_SIZE * 2 == QK8_0 && N % QK8_0 == 0, "a block is two registers");
     const int lane = sg.get_local_linear_id();
@@ -52,6 +53,7 @@ template <int N> static inline void ggml_sycl_regs_to_q8_0(const sycl::sub_group
         const float d  = amax / ((1 << 7) - 1);
         const float id = d ? 1.0f / d : 0.0f;
         if (lane == 0) {
+            // kernel-lint: store16  # the f16 factor of a q8_0 block of 34 bytes
             *(sycl::half *) blk = (sycl::half) d;
         }
         int8_t * qs = (int8_t *) (blk + sizeof(sycl::half));

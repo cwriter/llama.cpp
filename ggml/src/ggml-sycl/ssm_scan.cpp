@@ -20,11 +20,10 @@ static void ssm_scan_f32_group(
     const int warp_idx = item.get_group(1) * c_factor + warp;
     const int seq_idx  = item.get_group(0);
 
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per sub-group
-    const int head_idx = warp_idx / d_head;
-    const int head_off = (warp_idx % d_head) * sizeof(float);
+    const int head_idx = warp_idx / d_head;  // NOLINT(custom-sycl-int-div): 32-bit, once per sub-group
+    const int head_off = (warp_idx % d_head) * sizeof(float);  // NOLINT(custom-sycl-int-div): 32-bit, once per sub-group
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
     const int group_off = (head_idx / (n_head / n_group)) * d_state * sizeof(float);
-    // NOLINTEND(custom-sycl-int-div)
 
     const float * s0_warp = (const float *) ((const char *) src0 + src6[seq_idx] * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
     const float * x_warp  = (const float *) ((const char *) src1 + (seq_idx * src1_nb3) + (warp_idx * sizeof(float)));

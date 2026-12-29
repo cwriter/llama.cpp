@@ -15,10 +15,8 @@ static void diag_kernel(T * __restrict__ dst, const T * __restrict__ src,
     }
 
     // work-item ids are below 2^31
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
-    const uint32_t row       = (uint32_t) i / (uint32_t) ne0;
-    const int64_t  batch_idx = row / (uint32_t) ne1;
-    // NOLINTEND(custom-sycl-int-div)
+    const uint32_t row       = (uint32_t) i / (uint32_t) ne0;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const int64_t  batch_idx = row / (uint32_t) ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
     const int64_t  i0        = i - row * ne0;
     const int64_t  i1        = row - batch_idx * ne1;
 

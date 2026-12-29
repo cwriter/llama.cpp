@@ -17,6 +17,10 @@
  *     Sycl backend specific quantization functions
  **************************************************************************/
 
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// A lane stores the codes of its few values, next to those of the other lanes.
+// kernel-lint-file: store16  # int8 codes, two per lane
+
 #pragma once
 
 #include <sycl/nd_item.hpp>
@@ -76,10 +80,10 @@ template <int ElementsPerWI> struct quantize_and_reorder_q8_1_soa {
         quantize_q8_1_impl<ElementsPerWI>(x, quantized_values, d, sum, it);
 
         const int num_blocks_per_row = kx / QK8_1;
-        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per sub-group
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
         auto      row                = subgroup_id / num_blocks_per_row;
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
         auto      col                = subgroup_id % num_blocks_per_row;
-        // NOLINTEND(custom-sycl-int-div)
         auto      row_offset         = row * (kx_padded / QK8_1) * sizeof(block_q8_1);
         auto      col_offset         = QK8_1 * col + wi_id * ElementsPerWI;
 

@@ -47,6 +47,7 @@ static __dpct_inline__ uint32_t sparse_fa_word(const sycl::half * mask, int64_t 
     for (int64_t r = 0; r < n_rows; ++r) {
         const sycl::half * row = mask + (size_t) r * s1 + c0;
         for (int b = 0; b < nc; ++b) {
+            // kernel-lint: load16  # an f16 mask cell, picked by a data dependent row or key
             if (sycl::isfinite((float) row[b])) {
                 bits |= 1u << b;
             }
@@ -232,7 +233,6 @@ static void sparse_fa_gather_rows_soa(sycl::queue * stream,
 
 // n_rows_g >= n_rows: the extra rows are -inf, so a tile kernel that reads a whole ncols1 group
 // past the last query finds nothing visible there.
-// kernel-lint: allow narrow sparse_fa_gather_mask  # an f16 mask cell at a data dependent column
 static void sparse_fa_gather_mask(sycl::queue * stream,
                                   const sycl::half * __restrict__ mask,
                                   sycl::half * __restrict__ mask_g,
@@ -250,8 +250,10 @@ static void sparse_fa_gather_mask(sycl::queue * stream,
 
             sycl::half v = sycl::half(-INFINITY);
             if (r < n_rows && slot < (int64_t) *count) {
+                // kernel-lint: load16  # an f16 mask cell, picked by a data dependent row or key
                 v = mask[(size_t) r * mask_s1 + (size_t) indices[slot]];
             }
+            // kernel-lint: store16  # an f16 mask cell per lane
             mask_g[(size_t) r * n_kv_g + slot] = v;
         });
 }

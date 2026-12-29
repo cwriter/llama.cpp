@@ -94,6 +94,7 @@ bool ggml_sycl_host_kv_can_store_rows(const ggml_tensor * dst) {
 template <int N> ESIMD_INLINE void host_kv_copy_blocks(const char * src, char * dst, int & o, int n) {
     using namespace esimd;
     for (; o + N * 4 <= n; o += N * 4) {
+        // kernel-lint: load1  # the tail of a cache row, or tags at hashed slots
         block_store<uint32_t, N>((uint32_t *) (dst + o), block_load<uint32_t, N>((const uint32_t *) (src + o), element_aligned_tag{}),
                                  element_aligned_tag{});
     }
@@ -175,7 +176,7 @@ void ggml_sycl_host_kv_store_rows(const ggml_tensor * dst, const char * rows, qu
     }
 }
 
-// kernel-lint: allow single ggml_sycl_host_kv_fetch  # tags and rows of the listed cells are data dependent, the row copy itself is block loads
+// kernel-lint-scope: load1  # the tail of a cache row, or tags at hashed slots
 void ggml_sycl_host_kv_fetch(const ggml_tensor * K, const ggml_sycl_host_kv_window & wk, const ggml_tensor * V,
                              const ggml_sycl_host_kv_window & wv, int32_t strm, const ggml_tensor * lists, queue_ptr stream) {
     constexpr int CPT = 4; // cells per thread

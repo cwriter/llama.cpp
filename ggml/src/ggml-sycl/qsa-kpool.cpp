@@ -289,8 +289,8 @@ int ggml_sycl_qsa_kpool_absorbs(const ggml_cgraph * cgraph, int node_idx) {
     return qsa_kpool_reader_of(cgraph, node_idx) >= 0 ? 1 : 0;
 }
 
-// kernel-lint: allow narrow,single qsa_kpool_pool  # the pooled q8_0 blocks are 34 bytes, so 2-byte aligned, one lane writes one block; single loads are the angle and position of its pair
 template <typename TIdx>
+// kernel-lint: load16  # the f16 factor of a q8_0 block of 34 bytes
 static void qsa_kpool_pool(const qsa_kpool_chain & c, const ggml_tensor * sr, dpct::queue_ptr stream) {
     const ggml_tensor * gr  = c.gather;
     const ggml_tensor * ro  = c.rope;
@@ -332,6 +332,7 @@ static void qsa_kpool_pool(const qsa_kpool_chain & c, const ggml_tensor * sr, dp
             for (int m = 0; m < kpool; ++m) {
                 const char * blk = cache + (size_t) gidx[ip * kpool + m] * crow + (size_t) b * sizeof(block_q8_0);
                 const float  d   = (float) *(const sycl::half *) blk;
+                // kernel-lint: load8  # q8_0 codes behind a 2-byte factor
                 const float  v   = ((const int8_t *) (blk + sizeof(sycl::half)))[lane] * d;
                 acc              = m == 0 ? v : acc + v;
             }
@@ -365,8 +366,10 @@ static void qsa_kpool_pool(const qsa_kpool_chain & c, const ggml_tensor * sr, dp
             const float id   = d ? 1.0f / d : 0.0f;
             char *      blk  = dst + (size_t) rep[ip] * drow + (size_t) b * sizeof(block_q8_0);
             if (lane == 0) {
+                // kernel-lint: store16  # the f16 factor of a q8_0 block of 34 bytes
                 *(sycl::half *) blk = (sycl::half) d;
             }
+            // kernel-lint: store8  # q8_0 codes behind a 2-byte factor
             ((int8_t *) (blk + sizeof(sycl::half)))[lane] = (int8_t) sycl::round(y * id);
         });
     });

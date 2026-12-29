@@ -74,6 +74,7 @@ static inline uint32_t top_k_radix_key(T v) {
     return (u & sign) ? (U) ~u : (U) (u | sign);
 }
 
+// kernel-lint-scope: load16  # an f16 key per item
 template<typename T>
 static inline void top_k_radix_select(
     const T *       src,

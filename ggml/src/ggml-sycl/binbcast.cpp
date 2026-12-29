@@ -1,3 +1,11 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// One kernel serves every type, stride and broadcast, so a lane moves one element and 8/16-bit types take one narrow
+// access each. Sub-group block accesses need contiguous rows, a work-group along the row and a second path for its tail.
+// kernel-lint-file: load16  # an f16/bf16 element, the tensor type itself
+// kernel-lint-file: load8  # an f8 or 8-bit element, the tensor type itself
+// kernel-lint-file: store16  # an f16/bf16 element, the tensor type itself
+// kernel-lint-file: store8  # an f8 or 8-bit element, the tensor type itself
+
 #include "binbcast.hpp"
 #include "kq-mask-bits.hpp"
 
@@ -500,7 +508,6 @@ static void k_bin_bcast3_unravel(const src0_t * src0, const src1_t * src1, const
 
 template<float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename src2_t,
          typename dst_t, float (*bin_op2)(const float, const float) = bin_op>
-// kernel-lint: allow narrow launch_bin_bcast3<  # f16 operands of a broadcast with arbitrary strides, one element per item
 static void launch_bin_bcast3(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                               const ggml_tensor * src2, ggml_tensor * dst) {
     dpct::queue_ptr stream = ctx.stream();
@@ -805,7 +812,6 @@ static void k_add_n_f32_grouped(const std::array<const float *, n_linear> linear
     dst[index] = sum * scale + bias;
 }
 
-// kernel-lint: allow single launch_add_n_f32_(strided|grouped_impl|contiguous)<  # one element from each of up to nine tensors; the last work-group is partial, so a block load would need a second path
 template <int n_operands>
 static void launch_add_n_f32_strided(ggml_backend_sycl_context & ctx,
                                      const std::array<const ggml_tensor *, 9> & tensors,

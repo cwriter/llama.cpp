@@ -1,3 +1,11 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// Tensors packed for the transfer between devices: one element or block per lane of the types that are not sent as they
+// are. Blocks are 2-byte aligned and the iq4 values come from a table; the time goes into the copy, not into this.
+// kernel-lint-file: load8  # a value table lookup or a packed scale
+// kernel-lint-file: load16  # an f16 element or factor
+// kernel-lint-file: load1  # one mask cell or value per lane
+// kernel-lint-file: store16  # a bf16 element
+
 #include "send-recv.hpp"
 #include "kq-mask-bits.hpp"
 
@@ -55,7 +63,6 @@ static inline int64_t recv_decode(const void * vx, int64_t ib0, uint32_t u, floa
 
 // y [ne] = the package rows [sne] expanded to f32 and repeated over dims 1 to 3 (ne[0] == sne[0]).
 // Each source row is decoded once and written to all its repeats
-// kernel-lint: allow narrow,single recv_rows<  # iq4_nl and iq4_xs values are per-nibble table lookups, f16 the rows that are not whole vectors
 template <ggml_type type>
 static void recv_rows(const void * vx, float * y, const int64_t ne[4], const int64_t sne[4], queue_ptr stream) {
     const int64_t ne0 = ne[0], ne1 = ne[1], ne2 = ne[2];
@@ -206,7 +213,6 @@ bool ggml_sycl_send_supported(const ggml_tensor * op) {
 }
 
 // one work-item per package word: 32 values of one row, bit set where the value is 0
-// kernel-lint: allow narrow,single send_mask_bits<  # fallback loop for unaligned rows and the cut last word, whole words load as vectors
 template <typename T>
 static void send_mask_bits(const ggml_tensor * src, uint32_t * y, int64_t nw, queue_ptr stream) {
     const char *  x   = (const char *) src->data;

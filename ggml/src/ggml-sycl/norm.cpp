@@ -587,11 +587,9 @@ static void l2_norm_f32_batch(l2_batch_ptrs p, l2_batch_strides st, const int nc
     const int r   = item_ct1.get_group(2);  // flattened row over ne1*ne2*ne3
     const int tid = item_ct1.get_local_id(2);
 
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
-    const int i1 = r % st.ne1;
-    const int i2 = (r / st.ne1) % st.ne2;
-    const int i3 = r / (st.ne1 * st.ne2);
-    // NOLINTEND(custom-sycl-int-div)
+    const int i1 = r % st.ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+    const int i2 = (r / st.ne1) % st.ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+    const int i3 = r / (st.ne1 * st.ne2);  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
 
     const float * x   = p.src[t] + i3 * st.ss3 + i2 * st.ss2 + i1 * st.ss1;
     float *       dst = p.dst[t] + i3 * st.ds3 + i2 * st.ds2 + i1 * st.ds1;
@@ -608,7 +606,6 @@ static void l2_norm_f32_batch(l2_batch_ptrs p, l2_batch_strides st, const int nc
     }
 }
 
-// kernel-lint: allow private l2_norm_f32_batch_sycl  # the pointer and stride tables are indexed by tensor
 template <int warp_size>
 static void l2_norm_f32_batch_sycl(l2_batch_ptrs p, l2_batch_strides st, const int n_tensors,
                                    const int ncols, const int nrows_total, const float eps,
@@ -617,6 +614,7 @@ static void l2_norm_f32_batch_sycl(l2_batch_ptrs p, l2_batch_strides st, const i
     const dpct::dim3 block_dims(warp_size, 1, 1);
     stream->submit([&](sycl::handler & cgh) {
         cgh.parallel_for(sycl::nd_range<3>(blocks_num * block_dims, block_dims),
+            // kernel-lint: private  # one sum per row of the batch, indexed by row
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
                 l2_norm_f32_batch<warp_size>(p, st, ncols, eps, item_ct1);
             });
@@ -741,7 +739,6 @@ void ggml_sycl_op_rms_norm_gate_fused(ggml_backend_sycl_context & ctx, const ggm
 }
 
 // BLOCK: ncols is a multiple of WARP_SIZE and dst is 16 B aligned, so whole sub-groups use block messages
-// kernel-lint: allow narrow,single rms_norm_gate_submit<false  # fallback for rows that are not whole sub-groups of block loads
 template <bool BLOCK, typename TD>
 static void rms_norm_gate_submit(queue_ptr stream, const float * x, const float * w, const float * g, TD * dst,
                                  float eps, bool sigmoid, int ncols, int64_t nrows, int64_t n_wg, int rows_per_wg) {
@@ -794,6 +791,7 @@ static void rms_norm_gate_submit(queue_ptr stream, const float * x, const float 
                 if constexpr (BLOCK) {
                     sg_block_store<1, true>(sg, dr + c0, &out);
                 } else {
+                    // kernel-lint: store16  # an f16 output per lane
                     dr[c0 + lane] = out;
                 }
             };
@@ -1175,10 +1173,8 @@ void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * d
                 const int row = item_ct1.get_group(2);
                 const int tid = item_ct1.get_local_id(2);
 
-                // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
-                const int     r1 = row / (int) n1;
-                const int64_t i3 = r1 / (int) n2;
-                // NOLINTEND(custom-sycl-int-div)
+                const int     r1 = row / (int) n1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+                const int64_t i3 = r1 / (int) n2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
                 const int64_t i1 = row - r1 * n1;
                 const int64_t i2 = r1 - i3 * n2;
 

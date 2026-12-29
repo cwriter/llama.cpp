@@ -1,3 +1,9 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// One kernel serves every type, stride and broadcast, so a lane moves one element and 8/16-bit types take one narrow
+// access each. Sub-group block accesses need contiguous rows, a work-group along the row and a second path for its tail.
+// kernel-lint-file: load16  # an f16/bf16 element, the tensor type itself
+// kernel-lint-file: store16  # an f16/bf16 element, the tensor type itself
+
 #include "common.hpp"
 #include "ggml-sycl/presets.hpp"
 #include "ggml.h"

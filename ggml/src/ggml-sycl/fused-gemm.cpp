@@ -1,3 +1,13 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// The SPMD dequantizing GEMM. It runs where the ESIMD kernels of fused-gemm-esimd.cpp do not, with ESIMD off or on other
+// devices. A lane decodes one weight block per step from the canonical or reordered layout: fields are 1- or 2-byte
+// aligned, grids and value tables are looked up per value, and the XMX tiles leave few registers for the decoded block.
+// Fixing it means decoding in the dpas operand layout, which is what the ESIMD kernels are.
+// kernel-lint-file: load8  # a byte of codes, signs or scales, or a table lookup
+// kernel-lint-file: load16  # the f16 factor or a byte pair of a block that is 2-byte aligned
+// kernel-lint-file: load1  # one code word, factor pair or grid entry per lane
+// kernel-lint-file: store16  # joint_matrix operands staged in SLM and the packed activation
+
 #include "fused-gemm.hpp"
 #include "fused-gemm-esimd.hpp"
 
@@ -897,7 +907,6 @@ static void fused_dequant_gemm_tile(
     }
 }
 
-// kernel-lint: allow spill,private,narrow,single (fused|grouped)_dequant_gemm_launch<  # a lane decodes one weight block per step: blocks are only 2-byte aligned, so fields load as 16-bit words, and grids and value tables are looked up per value; the ESIMD kernels replace these where they are supported; fallback of the ESIMD kernels, a tile of decoded weights does not fit in the registers
 template <typename S, typename block_q_t, bool reordered = false>
 static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb * packed, float * dst, const int M,
                                       const int N, const int Npad, const int K, const int ldd,
@@ -907,6 +916,8 @@ static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb *
         sycl::local_accessor<float, 1>          tile_c(FG_KSPLIT * S::SG_ROWS * S::BN, cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * S::WG_SIZE), sycl::range<2>(1, S::WG_SIZE)),
+            // kernel-lint: private  # the decoded block is indexed by the value of the step
+            // kernel-lint: spill  # the XMX tiles and one decoded block per lane do not fit the registers
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(ggml_sycl_xmx::hw_sub_group_size(S::SG))]] {
                 const int n0 = item.get_group(0) * S::BN;
                 fused_dequant_gemm_tile<S, block_q_t, reordered>((const block_q_t *) src0, packed, dst, M, Npad, K,
@@ -936,6 +947,8 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
         sycl::local_accessor<float, 1>          tile_c(FG_KSPLIT * S::SG_ROWS * S::BN, cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(n_tiles, groups_m * S::WG_SIZE), sycl::range<2>(1, S::WG_SIZE)),
+            // kernel-lint: private  # the decoded block is indexed by the value of the step
+            // kernel-lint: spill  # the XMX tiles and one decoded block per lane do not fit the registers
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(ggml_sycl_xmx::hw_sub_group_size(S::SG))]] {
                 const int                         t    = item.get_group(0);
                 const ggml_sycl_grouped_gemm_tile tile = tiles_ptr[t];

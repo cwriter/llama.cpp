@@ -82,6 +82,7 @@ template <typename T, int F> constexpr field field_of() {
 
 // Where one thread's rows sit in an expert's slice, in either layout. nblocks counts the stored blocks
 // of the slice, bpr those of one row, bs is the size of one block.
+// kernel-lint-scope: load1  # dwords per row of the tile, the rows are a stride apart
 template <int MR, typename HW> struct slice {
     const uint8_t * x;
     int             M;
@@ -105,10 +106,12 @@ template <int MR, typename HW> struct slice {
     }
 
     ESIMD_INLINE simd<uint32_t, MR> u8(const field & f, const int ib, const int inner) const {
+        // kernel-lint: load8  # one byte per row of the tile, the rows are a stride apart
         return gather<uint8_t, MR>(x, at(f, ib, inner));
     }
 
     ESIMD_INLINE simd<uint16_t, MR> u16(const field & f, const int ib, const int inner) const {
+        // kernel-lint: load16  # a 16-bit field per row of the tile, the rows are a stride apart
         return gather<uint16_t, MR>((const uint16_t *) x, at(f, ib, inner));
     }
 

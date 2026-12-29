@@ -11,6 +11,7 @@ static void fill_kernel(T * dst, const int64_t k, const T value,
     if (i >= k) {
         return;
     }
+    // kernel-lint: store16  # an f16/bf16 element, the tensor type itself
     dst[i] = value;
 }
 

@@ -45,6 +45,7 @@ ESIMD_INLINE void scale_blocks(step & v, simd<float, 8> s, simd<float, 8> m) {
 }
 
 template <int N> ESIMD_INLINE simd<float, N> load_half(const uint8_t * p) {
+    // kernel-lint: load16  # f16 factors, 2-byte aligned for an odd block index
     // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<sycl::half, N> h = esimd::block_load<sycl::half, N>((const sycl::half *) p, esimd::element_aligned_tag{});
     return esimd::convert<float>(h);
@@ -143,6 +144,7 @@ struct iq4_nl {
     }
 };
 
+// kernel-lint-scope: load16  # the f16 factor and packed scales of one super-block, 2-byte aligned for an odd block index
 struct iq4_xs {
     static constexpr bool SPLIT = true;
     static constexpr int  QK = 256;
@@ -164,6 +166,7 @@ struct iq2_s {
         simd<uint32_t, 16> qs = esimd::block_load<uint32_t, 16>((const uint32_t *) (w + ib * 64));
         simd<uint32_t, 2>  qh = esimd::block_load<uint32_t, 2>((const uint32_t *) (w + nb * 64 + ib * 8));
         simd<uint8_t, 8>   sc = esimd::block_load<uint8_t, 8>(w + nb * 72 + ib * 8);
+        // kernel-lint: load16  # the f16 factor and packed scales of one super-block, 2-byte aligned for an odd block index
         const float        d  = ((const sycl::half *) (w + nb * 80))[ib];
         simd<uint32_t, 32> index = simd<uint8_t, 32>(qs.template bit_cast_view<uint8_t>().template select<32, 1>(0));
         simd<uint32_t, 8>  h     = simd<uint8_t, 8>(qh.template bit_cast_view<uint8_t>());
@@ -181,6 +184,7 @@ struct iq2_xs {
     ESIMD_INLINE static void load(const uint8_t * w, size_t nb, size_t ib, step & o) {
         simd<uint32_t, 16> qs = esimd::block_load<uint32_t, 16>((const uint32_t *) (w + ib * 64));
         simd<uint8_t, 8>   sc = esimd::block_load<uint8_t, 8>(w + nb * 64 + ib * 8);
+        // kernel-lint: load16  # the f16 factor and packed scales of one super-block, 2-byte aligned for an odd block index
         const float        d  = ((const sycl::half *) (w + nb * 72))[ib];
         simd<uint16_t, 32> q  = qs.template bit_cast_view<uint16_t>();
         simd<uint32_t, 32> s  = simd<uint32_t, 32>(q) >> 9;
@@ -198,7 +202,6 @@ struct iq2_xs {
     }
 };
 
-// kernel-lint: allow narrow ggml_sycl_dense_mv::(dequant_)?kernel<  # f16 block scales, 2-byte aligned for an odd block index
 template <typename F, int C, int R, bool GRF256> struct kernel {
     const uint8_t *  w;
     const float *    y;
@@ -299,6 +302,7 @@ template <typename F> struct dequant_kernel {
         for (int g = 0; g < 16; ++g) {
             h.template select<16, 1>(group_offset<F::SPLIT>(g)) = t.template select<16, 1>(16 * g);
         }
+        // kernel-lint: store16  # a row of f16 output can start at any multiple of 2 bytes
         // NOLINTNEXTLINE(custom-esimd-narrow-alignment): the caller sets the alignment of out
         esimd::block_store<sycl::half, 256>(out + i * 256, h, esimd::element_aligned_tag{});
     }

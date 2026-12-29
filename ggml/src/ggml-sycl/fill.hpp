@@ -13,6 +13,7 @@ struct ggml_sycl_value_reader {
         if constexpr (constant) {
             return value;
         } else {
+            // kernel-lint: load1  # one element per item
             return *reinterpret_cast<const T *>(data + offset);
         }
     }

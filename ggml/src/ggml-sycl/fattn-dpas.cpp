@@ -1,3 +1,9 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// K and V are read from cache rows that are only known at run time. Blocks of 18 and 34 bytes start at any multiple of 2
+// bytes, so a lane loads single dwords and shifts them; block loads of a row fetch 32 or 64 values of one key, and the
+// dpas operand needs one value pair of 16 keys. The mask is f16 per cell. Reading less per lane needs the SoA cache layout
+// (kv-soa.hpp).
+
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include "dpct/helper.hpp"
@@ -207,6 +213,7 @@ static inline void fa_dpas_f16(const fa_dpas_short8 & a, const fa_dpas_int8 & b,
 
 // Block b of a row = f16 scale + NQ dwords of quants (q4_0: 18 bytes, NQ 4; q8_0: 34 bytes, NQ 8), at byte (2 + 4 NQ) b.
 // w = the NQ + 1 dwords from that byte / 4. An odd block starts 2 bytes into w[0].
+// kernel-lint-scope: load1  # the dwords of a block, inlined from a load that is one dword per lane because the cache row is data dependent
 template <int NQ> static inline void fa_dpas_split_block(const uint32_t * w, bool odd, uint32_t & sc, uint32_t * q) {
     if (!odd) {
         sc = w[0] & 0xFFFFu;
@@ -229,11 +236,13 @@ static inline void fa_dpas_split_block_q4_1(const uint32_t * w, uint32_t & sc, u
     mn = w[0] >> 16;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
+        // kernel-lint: load1  # the dwords of a block, inlined from a load that is one dword per lane because the cache row is data dependent
         q[i] = w[i + 1];
     }
 }
 
 static inline float fa_dpas_half(uint32_t bits) {
+    // kernel-lint: load1  # the dwords of a block, inlined from a load that is one dword per lane because the cache row is data dependent
     return static_cast<float>(sycl::bit_cast<sycl::half>((uint16_t) bits));
 }
 
@@ -272,7 +281,8 @@ struct fa_dpas_params {
 // KR: K/V rows are read through p.kv_rows; a separate variant so that the kernels without it are unchanged.
 // PIPE (ST 2, 16 rows): load each tile into registers one phase early, so the V loads overlap Q.K and the K loads overlap P.V.
 // PIPE P.V takes whole V blocks: the sub-groups of one block split its key groups and add their O at the end.
-// kernel-lint: allow spill,private,narrow,single fattn_dpas_kernel<  # a lane loads the blocks of one cache row as dwords, 18 and 34-byte blocks of odd index shifted by 2 bytes; mask cells are f16 per lane; the quant dwords of a block are picked by a runtime index, spills are refilled once per key tile
+// kernel-lint-scope: load1  # one dword of a block, row index or query code per lane: the cache row is data dependent and blocks of 18 and 34 bytes are 2-byte aligned
+// kernel-lint-scope: load16  # f16 mask cells per lane, their rows start at any multiple of 2 bytes
 template <int D, int NR16, int KG, int TC, int ST, bool LG, ggml_type KT, bool KR, bool PIPE>
 static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int RMAX  = 16 * NR16;
@@ -846,6 +856,8 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 }
             };
 
+        // kernel-lint: private  # the code dwords of a block are picked by a runtime index
+        // kernel-lint: spill  # refilled once per key tile, the dpas operands take the registers
         struct kern_props {
             decltype(kern_raw) k;
             void               operator()(sycl::nd_item<3> it) const { k(it); }
@@ -871,7 +883,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
 // F16 K/V decode at head size 128. One sub-group per KV split and per group of up to 16 query heads of one KV head.
 // Each lane keeps one query head and its online softmax, so all heads of the group share each K and V load.
 // S = K Q^T and O^T += V^T P^T by f16 DPAS, f32 softmax and accumulation.
-// kernel-lint: allow spill,single fattn_dpas_f16_decode  # f16 rows with an arbitrary stride, one key per row of the dpas operand; spills are outside the key loop
+// kernel-lint-scope: load1  # f16 rows with an arbitrary stride, one key pair per row of the dpas operand
 static void fattn_dpas_f16_decode(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int D    = 128;
     const int     ngrp = (p.G + 15) / 16;
@@ -986,6 +998,7 @@ static void fattn_dpas_f16_decode(const fa_dpas_params p, const int nkvh, const 
             }
         };
 
+        // kernel-lint: spill  # outside the key loop
         struct kern_props {
             decltype(kern_raw) k;
             void               operator()(sycl::nd_item<3> it) const { k(it); }
@@ -1133,7 +1146,8 @@ enum fa_pf_rows {
     FA_PF_GATHERED = 2, // row j of the sequence's gathered copy, if kv_rows[j] is a valid row
 };
 
-// kernel-lint: allow private,narrow,single fattn_dpas_prefill_kernel<  # mask cells: the last tile clamps the key index, so its lanes do not read consecutive cells; block loads of Q made the kernel longer at head sizes 96 and 256; the row maxima and sums are indexed by row
+// kernel-lint-scope: load16  # f16 mask cells: the last tile clamps the key index, so its lanes do not read consecutive cells
+// kernel-lint-scope: load1  # one cache row index or key pair per lane; block loads of the query made the kernel longer at head sizes 96 and 256
 template <int D, int KR>
 static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int NC  = D / 16;           // 16-dim chunks
@@ -1150,6 +1164,7 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
         sycl::local_accessor<int, 1>          sFlag(sycl::range<1>(2), cgh);          // tile liveness
         const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * p.nqc, nkvh, (size_t) p.nsplit * WG),
                                     sycl::range<3>(1, 1, WG));
+        // kernel-lint: private  # the row maxima and sums are indexed by row
         auto kern = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
             const int tid   = it.get_local_id(2);
             const int split = it.get_group(2);
@@ -1398,7 +1413,8 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
 
 // Dequantize the listed rows of a q4_0 / q4_1 / q8_0 cache to f16 as [D, n_kv, n_head, n_slices].
 // Rows outside the cache and padding become zeros.
-// kernel-lint: allow narrow,single fattn_dpas_gather_f16<  # the cache row is data dependent and its 18, 20 or 34-byte blocks are 2-byte aligned
+// kernel-lint-scope: load1  # one row index, code word or factor pair per lane, the cache row is data dependent
+// kernel-lint-scope: load16  # codes and factors of a block of 18, 20 or 34 bytes, 2-byte aligned
 template <ggml_type KT>
 static void fattn_dpas_gather_f16(const ggml_tensor * src, sycl::half * dst, const int32_t * rows, const int64_t n_kv,
                                   const int64_t n_slices, dpct::queue_ptr stream) {
@@ -1425,6 +1441,7 @@ static void fattn_dpas_gather_f16(const ggml_tensor * src, sycl::half * dst, con
 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
                     lo[i] = d * x->qs[i];
+                    // kernel-lint: load8  # codes of a block that is 2-byte aligned
                     hi[i] = d * x->qs[i + 16];
                 }
             } else if constexpr (KT == GGML_TYPE_Q4_1) {

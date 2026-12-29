@@ -1,3 +1,7 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// Codes are block loads. The f16 factors behind them and canonical blocks of 18 to 210 bytes start at any multiple of 2
+// bytes, so they are gathered; one message fetches all factors of a step.
+
 #include "moe-mv-esimd.hpp"
 
 #include <algorithm>
@@ -246,7 +250,7 @@ template <ggml_type T, bool GLU> struct moe_mv_f32_pair {
 
 // Walks the (expert, R rows) units of one token with one thread per hardware thread slot: each thread takes every
 // n_threads-th unit, so there is one launch wave and no barrier in the main loop.
-// kernel-lint: allow narrow,single moe_mv_launch<  # the f16 factors of a step in one message, 2-byte aligned for an odd block index or a canonical 18 to 210-byte block; single loads are table gathers
+// kernel-lint: load16  # f16 factors, 2-byte aligned for an odd block index
 template <typename K> static void moe_mv_launch(const ggml_sycl_moe_mv & mv, dpct::queue_ptr stream) {
     // 8 thread slots per compute unit
     const int n_wg = std::max(1, (int) stream->get_device().get_info<sycl::info::device::max_compute_units>() * 8 / MOE_MV_WG);
@@ -267,11 +271,13 @@ template <typename K> static void moe_mv_launch(const ggml_sycl_moe_mv & mv, dpc
             for (int u = it.get_global_id(0); u < total; u += n_threads) {
                 const int     e    = unit_div.div(u);
                 const int     row0 = (u - e * n_units) * R;
+                // kernel-lint: load1  # the expert index of the thread
                 const int32_t id   = mv.ids[e];
                 float *       dst  = (float *) ((char *) mv.dst + (size_t) e * mv.dst_stride) + row0;
                 const int     nr   = std::min(R, mv.nrows - row0);
                 if (id < 0) { // skipped slot
                     for (int r = 0; r < nr; ++r) {
+                        // kernel-lint: store8  # the output of a skipped expert is cleared
                         dst[r] = 0.0f;
                     }
                     continue;
@@ -291,6 +297,7 @@ template <int N> ESIMD_INLINE simd<uint32_t, N> moe_mv_spread_bits(simd<uint32_t
 }
 
 // N bytes of a canonical row, whose blocks may start at 2 mod 4
+// kernel-lint-scope: load1  # a canonical block of 18 to 210 bytes that is 2-byte aligned
 template <int N> ESIMD_INLINE simd<uint8_t, N> moe_mv_load_bytes(const uint8_t * p) {
     simd<uint8_t, N> r;
     if ((uintptr_t) p & 2) {
@@ -306,6 +313,7 @@ template <int N> ESIMD_INLINE simd<uint8_t, N> moe_mv_load_bytes(const uint8_t *
 }
 
 template <int N> ESIMD_INLINE simd<float, N> moe_mv_load_half(const uint8_t * p) {
+    // kernel-lint: load16  # f16 factors, 2-byte aligned for an odd block index
     // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<sycl::half, N> h = block_load<sycl::half, N>((const sycl::half *) p, element_aligned_tag{});
     return simd<float, N>(h);
@@ -811,6 +819,7 @@ struct moe_mv_iq4_nl : moe_mv_format {
 };
 
 // iq4_xs: [qs 128] [d 2] [scales_h 2] [scales_l 4] per block
+// kernel-lint-scope: load16  # the packed scales and f16 factor of one super-block, 2-byte aligned for an odd block index
 struct moe_mv_iq4_xs : moe_mv_format {
     static constexpr int unit = QK_K;
     using steps               = moe_mv_steps<1>;

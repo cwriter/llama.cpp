@@ -104,6 +104,7 @@ template <int MR, int SPAN = 0> struct kv_slice {
         return stride % 4 == 0 && (x0 + b) % 4 == 0 && (SPAN > 0 ? f.size : bs) % 4 == 0;
     }
     ESIMD_INLINE simd<uint16_t, MR> u16(const field & f, const int ib, const int inner) const {
+        // kernel-lint: load16  # the f16 factor of a block, 2-byte aligned for an odd block index
         return gather<uint16_t, MR>((const uint16_t *) x, at(f, ib, inner));
     }
     ESIMD_INLINE simd<uint32_t, MR> u32(const field & f, const int ib, const int inner) const { return rows<1>(f, ib, inner); }
@@ -208,18 +209,16 @@ struct fa_xmx_params {
     float *      ml;        // [kvh][wg][max, sum][row]
 };
 
-// kernel-lint: allow call fa_xmx_(pack_q|attend|finish)<  # the thread index is divided once per thread
 template <int D> void fa_xmx_pack_q(sycl::queue & q, const fa_xmx_params p) {
     constexpr int R = FA_XMX_R;
     // ESIMD kernels go out as nd_range: a plain range may be rounded up by the runtime, and the extra
     // work-items, which an ESIMD kernel cannot see, would read and write past the buffers
     q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh * p.nwg, R }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int      g = it.get_global_id(0), r = it.get_global_id(1);
-        // NOLINTBEGIN(custom-sycl-int-div): once per thread
-        const int      w = g % p.nwg;
-        const int      h = g / p.nwg * p.G + w / p.nwq;
-        const int      t = w % p.nwq * R + r;
-        // NOLINTEND(custom-sycl-int-div)
+        const int      w = g % p.nwg;  // NOLINT(custom-sycl-int-div): once per thread
+        // kernel-lint: call x2  # emulated divisions, once per thread
+        const int      h = g / p.nwg * p.G + w / p.nwq;  // NOLINT(custom-sycl-int-div): once per thread
+        const int      t = w % p.nwq * R + r;  // NOLINT(custom-sycl-int-div): once per thread
         simd<float, D> x = 0.0f;
         if (t < p.nq) {
             x.copy_from((const float *) (p.Q + h * p.nbq2 + t * p.nbq1), element_aligned);
@@ -235,7 +234,6 @@ template <int D> void fa_xmx_pack_q(sycl::queue & q, const fa_xmx_params p) {
 }
 
 // keys c0 .. c1 - 1 to f16, in the dpas B layout of Q K^T (IS_V false) or P V (IS_V true)
-// kernel-lint: allow narrow,single fa_xmx_unpack_kv<  # 16 cache rows per thread, gathered as dwords because the rows may come from a list; f16 scales sit in 18, 22 or 34-byte blocks
 template <typename block_t, int SPAN, int D, bool IS_V> void fa_xmx_unpack_kv(sycl::queue & q, const fa_xmx_params p, const int bs, const int c0, const int c1) {
     static_assert(D % 32 == 0, "whole blocks a head");
     q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh, (size_t) (c1 - c0 + 15) / 16 }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
@@ -277,6 +275,7 @@ template <typename block_t, int SPAN, int D, bool IS_V> void fa_xmx_unpack_kv(sy
 
 // One work-group = R rows of one head. Per step each thread scores 16 keys, the group agrees on the row maxima, and
 // each thread then accumulates its own 16 dims of P V over the keys of all threads. O stays in registers.
+// kernel-lint-scope: call  # emulated divisions, once per thread
 template <int D, bool MASK> void fa_xmx_attend(sycl::queue & q, const fa_xmx_params p, const int c0, const int c1) {
     constexpr int R   = FA_XMX_R;
     constexpr int T   = D / 16;
@@ -292,10 +291,8 @@ template <int D, bool MASK> void fa_xmx_attend(sycl::queue & q, const fa_xmx_par
             slm_init<S_S + T * R * 4>();
             const int    gi = it.get_group(0);
             const int    w  = it.get_local_id(1);
-            // NOLINTBEGIN(custom-sycl-int-div): once per thread
-            const int    h  = gi / p.nwg;
-            const int    t0 = gi % p.nwg % p.nwq * R;
-            // NOLINTEND(custom-sycl-int-div)
+            const int    h  = gi / p.nwg;  // NOLINT(custom-sycl-int-div): once per thread
+            const int    t0 = gi % p.nwg % p.nwq * R;  // NOLINT(custom-sycl-int-div): once per thread
             const half * qp = p.q + (size_t) gi * D * R;
             const half * kp = p.k + (size_t) h * p.kg_stride * 16 * D;
             const half * vp = p.v + (size_t) h * p.kg_stride * 16 * D;
@@ -444,11 +441,10 @@ template <int D> void fa_xmx_finish(sycl::queue & q, const fa_xmx_params p) {
     constexpr int R = FA_XMX_R;
     q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh * p.nwg * R, D / 16 }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int g = it.get_global_id(0) / R, r = it.get_global_id(0) % R, d = it.get_global_id(1);
-        // NOLINTBEGIN(custom-sycl-int-div): once per thread
-        const int w = g % p.nwg;
-        const int h = g / p.nwg * p.G + w / p.nwq;
-        const int t = w % p.nwq * R + r;
-        // NOLINTEND(custom-sycl-int-div)
+        const int w = g % p.nwg;  // NOLINT(custom-sycl-int-div): once per thread
+        // kernel-lint: call x2  # emulated divisions, once per thread
+        const int h = g / p.nwg * p.G + w / p.nwq;  // NOLINT(custom-sycl-int-div): once per thread
+        const int t = w % p.nwq * R + r;  // NOLINT(custom-sycl-int-div): once per thread
         if (t < p.nq) {
             simd<float, 16> x;
             x.copy_from(p.o + (((size_t) g * (D / 16) + d) * R + r) * 16);

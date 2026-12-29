@@ -138,7 +138,6 @@ static __dpct_inline__ void cross_entropy_loss_back_f32_kernel(
     }
 }
 
-// kernel-lint: allow single ggml_sycl_cross_entropy_loss(_back)?\(  # training op: one logit and one label per item and pass
 void ggml_sycl_cross_entropy_loss(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 

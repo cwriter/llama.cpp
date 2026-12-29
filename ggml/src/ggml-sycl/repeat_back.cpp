@@ -5,7 +5,6 @@
 #define GGML_ASSERT_TENSOR_FITS_INT(t) \
     GGML_ASSERT((t)->ne[0] < INT_MAX && (t)->ne[1] < INT_MAX && (t)->ne[2] < INT_MAX && (t)->ne[3] < INT_MAX)
 
-// kernel-lint: allow single ggml_sycl_op_repeat_back  # training op: sums the repeats of one element, a tensor row or more apart
 void ggml_sycl_op_repeat_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
@@ -62,6 +61,7 @@ void ggml_sycl_op_repeat_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst
             for (int j = 0; j < repeat_count; ++j) {
                 const float * ptr = (const float *) (base + (i0 + j0 * ne0) * nb0 + (i1 + j1 * ne1) * nb1 +
                     (i2 + j2 * ne2) * nb2 + (i3 + j3 * ne3) * nb3);
+                // kernel-lint: load1  # the repeats of an element are a whole tensor apart
                 acc += *ptr;
 
                 int carry = (++j0 >= nr0);

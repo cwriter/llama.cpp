@@ -1,3 +1,9 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// The vector kernel handles one key per lane group, so keys, their rows and mask cells come one at a time. Running maxima
+// and sums are indexed by query.
+// kernel-lint-file: load16  # an f16 mask cell, or codes of a block that is 2-byte aligned
+// kernel-lint-file: load1  # one row index, key word or running value per lane
+
 #ifndef GGML_SYCL_FATTN_VEC_HPP
 #define GGML_SYCL_FATTN_VEC_HPP
 
@@ -38,7 +44,6 @@ template <int D,
           int warp_size,
           int nthreads,
           bool use_kv_rows>  // D == head size
-// kernel-lint: allow spill,private,narrow,single flash_attn_ext_vec<  # generic decode kernel for every K and V type: a lane expands its part of a cache row whose packed blocks are 2-byte aligned, rows start at arbitrary strides; its accumulators are arrays indexed by a runtime loop
 static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const char* __restrict__ K,
                         const char* __restrict__ V,

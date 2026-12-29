@@ -1,3 +1,13 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// Quantizers of one block per lane, shared by CPY, SET_ROWS and the online weight cache. They follow the scalar
+// reference: values are packed one at a time into blocks of 9 to 34 bytes that are 1- or 2-byte aligned. Faster versions
+// build the block in registers and store it as words, per type (see cpy_blck_f32_q8_0_wide).
+// kernel-lint-file: load8  # a table lookup per value, or the byte a value is packed into
+// kernel-lint-file: load16  # the binary search in a value table
+// kernel-lint-file: load1  # one source value per step, the source stride is only known at run time
+// kernel-lint-file: store8  # one packed byte
+// kernel-lint-file: store16  # the f16 factor or a byte pair of a block that is 2-byte aligned
+
 #ifndef GGML_SYCL_CPY_HPP
 #define GGML_SYCL_CPY_HPP
 

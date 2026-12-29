@@ -83,7 +83,6 @@ static void dsv4_hc_comb_norm_rows(float * comb, float eps) {
     }
 }
 
-// kernel-lint: allow single dsv4_hc_comb_f32_sycl  # the 16 mixing weights of a token are read once each, through strides the graph chooses
 static void dsv4_hc_comb_f32_sycl(
         const float * mixes,
         const float * scale,
@@ -721,7 +720,6 @@ static constexpr int64_t dsv4_hc_pre_up_max_cols = 2048;
 // for all NT tokens to local memory. Then one sub-group per i0 takes the HC weight rows of element
 // i0, so the combine needs no other sub-group, and reads them once for all tokens. Lane l takes
 // the 4-byte words l, l + WARP_SIZE, ... of a row.
-// kernel-lint: allow narrow,single dsv4_hc_pre_up_q8_0_sycl  # fallback of the ESIMD kernel: a block scale is an f16 of its own shared by 8 lanes
 template <int HC, int NT>
 static void dsv4_hc_pre_up_q8_0_sycl(
         const float * lo, const void * vw, const float * x, float * dst,
@@ -776,6 +774,7 @@ static void dsv4_hc_pre_up_q8_0_sycl(
                     for (int h = 0; h < HC; ++h) {
                         const int64_t row = i0 + h*n_embd;
                         const sycl::vec<int8_t, 4> q = *(const sycl::vec<int8_t, 4> *) (qs + row*ncols + 4*w);
+                        // kernel-lint: load16  # one f16 factor per block and lane
                         const float dq = d[row*nblk + ib];
 #pragma unroll
                         for (int t = 0; t < NT; ++t) {
@@ -806,7 +805,6 @@ static void dsv4_hc_pre_up_q8_0_sycl(
 // NI * NB scales per stream, all before any arithmetic, and computes the activation itself: no local memory, no
 // barrier and no cross-lane reductions. The sub-group kernel above loads 4 bytes per lane, ~3 times per row, and
 // spends 4 reductions and a barrier on each element; at 10240 x 320 it streams at ~58% of the VRAM bandwidth.
-// kernel-lint: allow single dsv4_hc_pre_up_q8_0_esimd<4, 1, 10>  # one-stream case: a mixing weight and a stream element per step, streams have their own strides
 template <int HC, int NI, int NB>
 static void dsv4_hc_pre_up_q8_0_esimd(
         const float * lo, const void * vw, const float * x, float * dst,

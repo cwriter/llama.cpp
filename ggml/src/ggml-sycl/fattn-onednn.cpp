@@ -143,7 +143,6 @@ using namespace dnnl;
 using namespace dnnl::graph;
 
 // strided src (f16 or f32) -> contiguous f16 [ne0,ne1,ne2,ne3] (ne0 innermost). nb* are BYTE strides.
-// kernel-lint: allow narrow,single cont_to_f16_sycl<  # already 8 values per item in the aligned case; narrow is the fallback for unaligned rows
 template <typename src_t>
 static void cont_to_f16_sycl(const char * src, sycl::half * dst,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
@@ -156,12 +155,15 @@ static void cont_to_f16_sycl(const char * src, sycl::half * dst,
         stream->parallel_for(sycl::range<3>(ne2 * ne3, ne1, ne0 / VL), [=](sycl::id<3> ix) {
             const sycl::uint2 i32 = fast_div_modulo((uint32_t) ix[0], ne2_fd);
             const char *      row = src + ix[1] * nb1 + i32.y() * nb2 + i32.x() * nb3;
+            // kernel-lint: load1  # one vector of a row with an arbitrary stride
+            // kernel-lint: load16  # the row tail of an f16 source
             const auto        v   = ((const sycl::vec<src_t, VL> *) row)[ix[2]];
             sycl::vec<sycl::half, VL> o;
 #pragma unroll
             for (int k = 0; k < VL; ++k) {
                 o[k] = (sycl::half) v[k];
             }
+            // kernel-lint: store16  # an f16 row of an arbitrary length
             ((sycl::vec<sycl::half, VL> *) (dst + (ix[0] * ne1 + ix[1]) * ne0))[ix[2]] = o;
         });
     };
@@ -181,6 +183,7 @@ static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
         constexpr int VL = decltype(vl)::value;
         stream->parallel_for(sycl::range<3>(mb * H, q, d / VL), [=](sycl::id<3> ix) {
             const sycl::uint2 bh = fast_div_modulo((uint32_t) ix[0], H_fd);
+            // kernel-lint: load16  # the row tail of an f16 output
             const auto        v  = ((const sycl::vec<sycl::half, VL> *) (out + (ix[0] * q + ix[1]) * d))[ix[2]];
             float *           o  = dst + ((bh.x() * q + ix[1]) * H + bh.y()) * d + ix[2] * VL;
 #pragma unroll
@@ -414,6 +417,7 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         scbuf.emplace(ctx.pool(), 1);
         scale_dev = scbuf->get();
     }
+    // kernel-lint: store16  # one scalar
     stream->single_task([=]() { *scale_dev = scale_h; });
 
     // f16 contiguous SDPA out [mb,H,q,d]

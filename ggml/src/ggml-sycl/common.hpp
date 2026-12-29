@@ -1233,6 +1233,7 @@ static constexpr int ggml_sycl_get_max_cpy_bytes() {
 }
 
 // Aligned memory transfers of 8/16 bytes can be faster than 2 transfers with 4 bytes.
+// kernel-lint-scope: load1  # a copy of a few elements, one per item
 template <int nbytes, int alignment = 0>
 static __dpct_inline__ void ggml_sycl_memcpy_1(void * dst, const void * src) {
     if constexpr (alignment != 0) {
@@ -1245,6 +1246,7 @@ static __dpct_inline__ void ggml_sycl_memcpy_1(void * dst, const void * src) {
         if constexpr (nb_per_cpy == 1) {
             ((char *) dst)[i] = ((const char *) src)[i];
         } else if constexpr (nb_per_cpy == 2) {
+            // kernel-lint: load16  # a copy of a few 2-byte elements, one per item
             ((short *) dst)[i] = ((const short *) src)[i];
         } else if constexpr (nb_per_cpy == 4) {
             ((int *) dst)[i] = ((const int *) src)[i];

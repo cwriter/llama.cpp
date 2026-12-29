@@ -1,3 +1,9 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// The f16 factors of 1 to 32 super-blocks a step. They lie packed behind the codes, 2-byte aligned for an odd block index,
+// so they cannot be read as dwords. The codes themselves are block loads.
+// kernel-lint-file: load16  # f16 factors, 2-byte aligned for an odd block index
+// kernel-lint-file: load1  # 12-byte scale records of 16 blocks, gathered as dwords
+
 #ifndef GGML_SYCL_ESIMD_HPP
 #define GGML_SYCL_ESIMD_HPP
 
@@ -1367,7 +1373,6 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
 
 // KS_MAX bounds the threads that split K for one tile, the launch uses as few as keep every thread to the same
 // number of super-blocks as the busiest one
-// kernel-lint: allow narrow,single xmx_mul_mat_launch_ks<  # f16 block scales, one per row and block, 2-byte aligned for an odd block index
 template <typename HW, typename T, int NC, int KS_MAX, bool FUSED>
 static void xmx_mul_mat_launch_ks(const void *    vx,
                                   const void *    vg,

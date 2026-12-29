@@ -43,9 +43,11 @@ static void col2im_1d_sycl(
             float sum = 0.0f;
             for (int t_in = t_in_min; t_in <= t_in_max; ++t_in) {
                 const int k = t_abs - t_in * s0;
+                // kernel-lint: load16  # an f16/bf16 element, the tensor type itself
                 sum += static_cast<float>(col[(oc * K + k) + t_in * K_OC]);
             }
 
+            // kernel-lint: store16  # an f16/bf16 element, the tensor type itself
             dst[idx] = static_cast<T>(sum);
         });
 }

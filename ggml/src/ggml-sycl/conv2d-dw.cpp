@@ -93,6 +93,7 @@ static void conv2d_dw_kernel(const float * input, const KernelT * kernel, float 
         for (int kx = bounds.x_min; kx < bounds.x_max; ++kx) {
             const int in_x = dw_calculate_input_coord(out_x, kx, p.stride_x, p.dilation_x, p.padding_x);
             acc += input[Layout::input_index(n, c, in_y, in_x, p)] *
+                   // kernel-lint: load16  # an f16 kernel weight, the layout is only known at run time
                    static_cast<float>(kernel[Layout::kernel_index(c, ky, kx, p)]);
         }
     }

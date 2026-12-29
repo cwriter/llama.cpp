@@ -77,8 +77,9 @@ static inline int qsa_dec_v_off(int i, int row_bytes) {
     return off + 64 <= row_bytes ? off : row_bytes - 64;
 }
 
-// kernel-lint: allow call qsa_dec_attend_kernel<  # the group index is divided once per thread
 template <int D, int G, int R, int KV, bool MBITS>
+// kernel-lint: call  # emulated divisions of the thread index, once per thread
+// kernel-lint: load16  # f16 factors of the key blocks, 34 bytes apart
 struct qsa_dec_attend_kernel {
     qsa_dec_args a;
 
@@ -98,14 +99,12 @@ struct qsa_dec_attend_kernel {
 
         const int i     = it.get_local_id(0);
         int       w     = it.get_group(0);
-        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per thread
-        const int chunk = w % a.n_chunks;
-        w /= a.n_chunks;
-        const int g = w % a.n_head_kv;
-        w /= a.n_head_kv;
-        const int t = w % a.n_tps;
-        const int s = w / a.n_tps;
-        // NOLINTEND(custom-sycl-int-div)
+        const int chunk = w % a.n_chunks;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        w /= a.n_chunks;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        const int g = w % a.n_head_kv;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        w /= a.n_head_kv;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        const int t = w % a.n_tps;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        const int s = w / a.n_tps;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
         const int r = s * a.n_tps + t;
 
         // q of the G heads, features [32i, 32i+32) per thread, into shared memory as half
@@ -367,6 +366,7 @@ ESIMD_INLINE void qsa_dec_load_v(sycl::ext::intel::esimd::simd<uint16_t, 32> (&v
 //            cells times the softmax weights of heads 0-7 and 8-(G-1), four f16 dpas
 // WIN: K/V in host memory, read from the windows where they hold the row
 template <int D, int G, int R, bool SOA, bool MBITS, bool WIN>
+// kernel-lint: load16  # f16 factors of the key blocks, 34 bytes apart
 struct qsa_dec_attend_xmx_kernel {
     qsa_dec_args a;
 

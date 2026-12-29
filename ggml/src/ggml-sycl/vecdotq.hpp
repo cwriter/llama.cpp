@@ -10,6 +10,15 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// Block dot products of the generic paths: a lane multiplies one block, or part of it, with the int8 activation.
+// Canonical blocks of 18 to 210 bytes are 2-byte aligned; reordered ones keep factors, scales and codes in separate
+// streams, which a lane reads one field at a time. The IQ types look up grids at data dependent indices. Wider loads need
+// a kernel that owns several blocks of a row, as the ESIMD ones do.
+// kernel-lint-file: load8  # a byte of codes, signs or packed scales
+// kernel-lint-file: load16  # an f16 factor, or codes and activations of a block that is 2-byte aligned
+// kernel-lint-file: load1  # one word of codes, activations or grid per step of a lane
+
 #ifndef GGML_SYCL_VECDOTQ_HPP
 #define GGML_SYCL_VECDOTQ_HPP
 

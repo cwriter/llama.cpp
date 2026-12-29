@@ -11,6 +11,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// The offsets of a reordered block. The operations belong to the loads that use them, see vecdotq.hpp.
+// kernel-lint-file: load8  # packed scales at the offsets computed here
+// kernel-lint-file: load16  # f16 factors at the offsets computed here
+// kernel-lint-file: load1  # factor pairs at the offsets computed here
+
 #ifndef GGML_SYCL_QUANTS_HPP
 #define GGML_SYCL_QUANTS_HPP
 

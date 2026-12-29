@@ -49,12 +49,14 @@ static __dpct_inline__ int get_rows_item(const sycl::nd_item<3> & item_ct1) {
 
 // dequantize_iq4_xs() for an even iqs: both values share the scale and sit in neighbouring bytes, so the block header
 // is one 8 byte load and the quants one 2 byte load. The blocks must be 8 byte aligned.
+// kernel-lint-scope: load8  # a value table lookup
 static __dpct_inline__ void dq_iq4_xs_pair(const void * vx, const int64_t ib, const int iqs, dfloat2 & v) {
     const block_iq4_xs * x   = (const block_iq4_xs *) vx + ib;
     const sycl::uint2    h   = *(const sycl::uint2 *) x;
     const int            ib8 = iqs / 32;
     const int            r   = iqs % 32;
 
+    // kernel-lint: load16  # codes of a super-block that is 2-byte aligned
     const uint32_t q  = *(const uint16_t *) (x->qs + 16 * ib8 + r % 16) >> (r < 16 ? 0 : 4);
     const int      ls = ((h.y() >> (4 * ib8)) & 0xf) | (((h.x() >> (16 + 2 * ib8)) & 3) << 4);
     const float    d  = (float) sycl::bit_cast<sycl::half>((uint16_t) h.x()) * (ls - 32);
@@ -167,6 +169,7 @@ static void k_get_rows_float(
         }
         *(sycl::vec<dst_t, vec_width> *) (dst_row + vec_width*i00) = out;
     } else {
+        // kernel-lint: load16  # an f16/bf16 element, the tensor type itself
         dst_row[i00] = src0_row[i00];
     }
 }
@@ -214,7 +217,6 @@ static void get_rows_launch_chunked(int64_t ne1112, int64_t ne10, int64_t block_
     }
 }
 
-// kernel-lint: allow narrow get_rows_sycl(_f32)?[<(]  # the source row is data dependent and a lane expands two values of one packed block, whose size is only a multiple of 2 for most types
 template <int qk, int qr, dequantize_kernel_t dq>
 static void get_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor *src0, const ggml_tensor *src1,
                           ggml_tensor *dst, const void *src0_dd,
@@ -290,7 +292,6 @@ static void get_rows_sycl_reorder(const ggml_tensor *src0, const ggml_tensor *sr
 }
 
 // K-quants in reorder layout: one work-group dequantizes one QK_K block of one row
-// kernel-lint: allow narrow get_rows_sycl_reorder_(k|iq3)[<(]  # the source row is data dependent; a lane reads one quant byte, its scale and the f16 factor from separate streams
 template <int dims, int nthreads, int nlocal, typename F>
 static void get_rows_sycl_reorder_k(const ggml_tensor *src0, const ggml_tensor *src1,
                                     ggml_tensor *dst, const int32_t *src1_dd, float *dst_dd,
@@ -516,6 +517,7 @@ static void k_get_rows_back_float(const src0_t * src0, const int32_t * src1, flo
             if (src1[i10*s10 + i11*s11] != dst_row) {
                 continue;
             }
+            // kernel-lint: load16  # an f16/bf16 element, the tensor type itself
             sum += (float) src0[col + i10*s01 + i11*s02];
         }
 
@@ -691,6 +693,7 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                 const void * vx = dst->src[0]->data;
                 get_rows_sycl_reorder_k<3, 64, 1>(dst->src[0], dst->src[1], dst, src1_i32, (float *)dst->data, ctx.stream(),
                     [=](float * y, int64_t ib, uint8_t * scales_local, const sycl::nd_item<3> & item_ct1, int64_t nb) {
+                        // kernel-lint: load8  # packed bits of a super-block
                         dequantize_block_q3_K_reorder(vx, y, ib, item_ct1, nb);
                         GGML_UNUSED(scales_local);
                     });

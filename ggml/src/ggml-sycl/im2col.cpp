@@ -10,6 +10,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// A lane copies one element of a patch, and patches overlap and leave the image, so no run of elements is known to be
+// contiguous.
+// kernel-lint-file: store16  # an f16/bf16 element, the tensor type itself
+
 #include "im2col.hpp"
 
 #define MAX_GRIDDIM_Z 65535
@@ -222,7 +227,6 @@ static  void im2col_3d_kernel(
 }
 
 // [N*IC, ID, IH, IW] => [N*OD, OH, OW, IC * KD * KH * KW]
-// kernel-lint: allow narrow im2col_3d_sycl<  # one f16 output per item, padding is decided per element; rarely used
 template <typename T>
 static void im2col_3d_sycl(const float *   src,
                            T *             dst,

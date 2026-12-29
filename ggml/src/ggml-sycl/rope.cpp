@@ -1,3 +1,9 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// A lane rotates one pair of elements that are half a row apart or neighbours, for any stride. 8/16-bit types take
+// one narrow access per element; block accesses would need contiguous rows and a second path for the row tail.
+// kernel-lint-file: load16  # an f16/bf16 element, the tensor type itself
+// kernel-lint-file: store16  # an f16/bf16 element, the tensor type itself
+
 #include "rope.hpp"
 #include "convert.hpp"
 #include "ggml-sycl/common.hpp"
@@ -296,7 +302,6 @@ static void rope_vision(const T *x, T *dst, const int ne00, const int ne01,
     dst[idst + n_dims] = x0 * sin_theta + x1 * cos_theta;
 }
 
-// kernel-lint: allow narrow,single rope_(norm|neox|multi|vision)_sycl<  # a lane rotates one pair: two channels, half a head apart in the neox layout, and one position and frequency factor
 template <bool forward, typename T, typename D>
 static void
 rope_norm_sycl(const T *x, D *dst, const int ne00, const int ne01,

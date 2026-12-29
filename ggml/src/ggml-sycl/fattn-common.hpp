@@ -1,3 +1,9 @@
+// Slow GPU operations that stay in this file (lint/kernel-lint.py):
+// Block dot products and block decoders of the SPMD flash attention kernels. K and V are canonical blocks of 18, 20 and
+// 34 bytes, 2-byte aligned, and the cache row is only known at run time; the DPAS and XMX kernels read whole rows.
+// kernel-lint-file: load16  # the f16 factor or codes of a block that is 2-byte aligned
+// kernel-lint-file: load1  # one factor pair, mask pair or bias entry per lane
+
 #pragma once
 
 #include "kv-soa.hpp"
@@ -864,6 +870,8 @@ static void flash_attn_combine_results(const float * __restrict__ VKQ_parts,
 // kernel properties via get(properties_tag), in place of the
 // reqd_sub_group_size attribute and the deprecated parallel_for overload.
 template <typename KernelFunc, uint32_t Size, bool UseGrf>
+// kernel-lint: private  # the tile kernels of large heads index their row arrays at run time
+// kernel-lint: spill  # the tile kernels of large heads; the DPAS and XMX kernels replace them where supported
 struct props_kernel {
     KernelFunc kernel;
 
@@ -950,7 +958,6 @@ static void lauch_kernel(
 }
 
 // use_large_grf lets the compiler choose the large register file. Opt in where spilling limits the kernel, not thread occupancy.
-// kernel-lint: allow single launch_fattn<  # combine and row count passes of the generic attention: one element per item from each split, the number of splits is a run-time value
 template <int DV, int ncols1, int ncols2, fattn_kernel_t fattn_kernel, int warp_size, bool use_large_grf = false>
 void launch_fattn(
     ggml_backend_sycl_context & ctx, ggml_tensor * dst, const int nwarps, const size_t nbytes_shared,

@@ -29,10 +29,9 @@ static __dpct_inline__ void ssm_conv_element(
     // src is token-contiguous per channel, dst is channel-contiguous per token,
     // so indexing token-fastest coalesces the d_conv loads.
     // work-item ids are below 2^31
-    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
     const uint32_t row     = static_cast<uint32_t>(idx) / static_cast<uint32_t>(n_t);
-    const int      seq     = row / static_cast<uint32_t>(d_inner);
-    // NOLINTEND(custom-sycl-int-div)
+    const int      seq     = row / static_cast<uint32_t>(d_inner);  // NOLINT(custom-sycl-int-div): 32-bit, once per element
     const int      token   = static_cast<uint32_t>(idx) - row * n_t;
     const int      channel = row - seq * d_inner;
 
@@ -51,6 +50,7 @@ static __dpct_inline__ void ssm_conv_element(
         }
     } else {
         for (int i0 = 0; i0 < d_conv; ++i0) {
+            // kernel-lint: load16  # an f16 state or kernel value per lane
             sumf += static_cast<float>(s[i0]) * static_cast<float>(c[i0]);
         }
     }
@@ -70,7 +70,6 @@ static __dpct_inline__ void ssm_conv_element(
 
 // FUSED=false keeps apply_silu/bias out of the kernel capture list, so the unfused launch
 // takes the pre-fusion argument list; matters at n_t == 1, where the op is launch-bound.
-// kernel-lint: allow narrow,single kernel_ssm_conv(_impl|_tiled)<  # a window of d_conv inputs and weights per item: windows overlap and start at any element
 template <int DC, bool FUSED, typename TX, typename TW>
 static void kernel_ssm_conv_impl(
     queue &q,
@@ -555,7 +554,6 @@ struct conv_window_slots {
 // output are coalesced; the window slides along the run, so each x value is loaded about once.
 // Window column w is state[w] for w < 3, else x[w - 3]. Column w of a new state is written by
 // the work-item of token max(0, w - 3), the lowest token whose window holds it.
-// kernel-lint: allow single kernel_ssm_conv_window<  # a lane owns one channel, its state columns and tokens are a graph-chosen stride apart
 template<typename TW>
 static void kernel_ssm_conv_window(queue & q, const float * state, const float * x, const TW * weights,
                                    const float * bias, float * dst, conv_window_slots slots, int d_inner, int n_t,

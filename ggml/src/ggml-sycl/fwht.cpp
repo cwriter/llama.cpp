@@ -87,7 +87,6 @@ static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, co
     }
 }
 
-// kernel-lint: allow narrow launch_fwht<  # f16 rows only: per-lane fallback of the block load for a row that starts at a 2-byte boundary
 template <int N, typename T>
 static void launch_fwht(const T * src, float * dst, const int64_t n_rows, const float scale,
                         dpct::queue_ptr stream) {
@@ -132,6 +131,7 @@ static void fwht_kernel_wide(const T * __restrict__ src,
     float reg[el_w];
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
+        // kernel-lint: load16  # an f16 source value per lane
         reg[i] = static_cast<float>(src[i * NT + tid]) * scale;
     }
 
@@ -188,7 +188,6 @@ static void fwht_kernel_wide(const T * __restrict__ src,
     }
 }
 
-// kernel-lint: allow narrow,single launch_fwht_wide<  # a sub-group already reads 16 consecutive values per message; a block load per register needed as many messages and more instructions
 template <int N, int NT, typename T>
 static void launch_fwht_wide(const T *       src,
                              float *         dst,
@@ -303,7 +302,6 @@ static void kronecker_kernel(const T * __restrict__ src,
     }
 }
 
-// kernel-lint: allow single launch_kronecker<  # the 12 or 20 values of a kron block belong to one lane and f16 blocks are only 2-byte aligned
 template <int N, int m, typename T>
 static void launch_kronecker(const T *       src,
                              float *         dst,
@@ -479,7 +477,6 @@ bool ggml_sycl_fwht_set_rows_done(const ggml_cgraph * cgraph, int k) {
     return false;
 }
 
-// kernel-lint: allow narrow,single ggml_sycl_(fwht_set_rows|rms_norm_rope)  # q8_0 cache blocks are 34 bytes with the quants 2 bytes in, each lane writes one block; the single loads are in the SLM fallback for odd row sizes, one element per item
 int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     const int k = fwht_set_rows_match(cgraph, i);
     if (k < 0) {
@@ -569,6 +566,7 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                 const int     tok = r / per;  // NOLINT(custom-sycl-int-div): 32-bit, once per block
                 const int64_t row = host_kv ? tok : i64 ? ((const int64_t *) cidx)[tok] : ((const int32_t *) cidx)[tok];
                 char * blk = cache + (size_t) row * crow + (size_t) (((r - tok * per) * n + t) / QK8_0) * sizeof(block_q8_0);
+                // kernel-lint: store16  # the f16 factor of a q8_0 block of 34 bytes
                 *(sycl::half *) blk = (sycl::half) d;
                 int8_t * qs = (int8_t *) (blk + sizeof(sycl::half));
                 for (int j = 0; j < QK8_0; ++j) {
