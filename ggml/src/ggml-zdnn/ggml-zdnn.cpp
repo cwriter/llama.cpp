@@ -551,8 +551,6 @@ ggml_backend_buffer_type_t ggml_backend_zdnn_buffer_type(void) {
             /* .get_max_size        = */ NULL,
             /* .get_alloc_size      = */ ggml_backend_zdnn_buffer_type_get_alloc_size,  // used with autofitting
             /* .get_alloc_size_n    = */ NULL,
-            /* .get_max_alloc_size  = */ NULL, // defaults to get_alloc_size
-            /* .set_tensor_is_copy  = */ NULL, // defaults to true
             /* .is_host             = */ ggml_backend_zdnn_buffer_type_is_host,
         },
         /* .device  = */ &g_ggml_backend_zdnn_device,

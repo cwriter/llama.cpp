@@ -5005,8 +5005,6 @@ static ggml_backend_buffer_type_i ggml_backend_webgpu_buffer_type_i = {
     /* .get_max_size     = */ ggml_backend_webgpu_buffer_type_get_max_size,
     /* .get_alloc_size   = */ ggml_backend_webgpu_buffer_type_get_alloc_size,
     /* .get_alloc_size_n = */ NULL,
-    /* .get_max_alloc_size = */ NULL, // defaults to get_alloc_size
-    /* .set_tensor_is_copy = */ NULL, // defaults to true
     /* .is_host          = */ NULL,  // defaults to false
 };
 

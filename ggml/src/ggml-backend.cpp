@@ -4428,8 +4428,6 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
             /* .get_max_size        = */ NULL, // defaults to SIZE_MAX
             /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
             /* .get_alloc_size_n    = */ NULL,
-            /* .get_max_alloc_size  = */ NULL, // defaults to get_alloc_size
-            /* .set_tensor_is_copy  = */ NULL, // defaults to true
             /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
         },
         /* .device  = */ NULL, // FIXME ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
@@ -4455,8 +4453,6 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
             /* .get_max_size        = */ NULL, // defaults to SIZE_MAX
             /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
             /* .get_alloc_size_n    = */ NULL,
-            /* .get_max_alloc_size  = */ NULL, // defaults to get_alloc_size
-            /* .set_tensor_is_copy  = */ NULL, // defaults to true
             /* .is_host             = */ ggml_backend_cpu_buffer_type_is_host,
         },
         /* .device  = */ NULL, // FIXME ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
