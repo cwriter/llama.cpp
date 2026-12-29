@@ -88,6 +88,23 @@ def scan_text(code):
     return n
 
 
+def family(name):
+    """the function that launches a kernel, without template arguments and without the wrappers around it"""
+    if name.startswith("_ZTS"):  # c++filt cannot read it: the first two identifiers in it
+        ids, end = [], 0
+        for num in re.finditer(r"\d+", name):
+            ident = name[num.end():num.end() + int(num[0])]
+            if num.start() >= end and len(ident) == int(num[0]) and re.fullmatch(r"[A-Za-z_]\w{3,}", ident):
+                ids.append(ident)
+                end = num.end() + len(ident)
+        return "/".join(ids[:2]) or name
+    name = name.replace("(anonymous namespace)::", "")
+    name = re.sub(r"^[\w:]*(RoundedRangeKernel\w*<[\w:]+<\d+(, \w+)?>, \d+|__pf_kernel_wrapper<[\w:]+<\d+>), ", "", name)
+    name = re.sub(r"^[\w:]*__pf_kernel_wrapper<|^props_kernel<(lauch_kernel<&\()?", "", name)
+    name = re.sub(r"^((void|auto|bool|int) )+", "", name)
+    return re.split(r"::\{|[<(]", name)[0] or name
+
+
 def scan(path, offsets):
     out = []
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
@@ -149,12 +166,12 @@ def main():
     for rule, rx, where in allow:
         if not any(k[rule] and rx.search(k["name"]) for k in kernels):
             print(f"{where}: unused kernel-lint annotation ({rule})")
-    # one line per kernel family (the launching function without its template arguments)
+    # one line per kernel family
     found = collections.defaultdict(list)
     for k in kernels:
         for r in RULES:
             if k[r] and (args.all or not any(r == ar and rx.search(k["name"]) for ar, rx, _ in allow)):
-                found[r, re.split(r"[<(]", k["name"].removeprefix("auto ").removeprefix("void "))[0]].append(k)
+                found[r, family(k["name"])].append(k)
     for (r, fam), ks in sorted(found.items(), key=lambda e: (RULES.index(e[0][0]), -max(k[e[0][0]] for k in e[1]))):
         print(f"{r}: {fam}: {len(ks)} kernels, up to {max(k[r] for k in ks)}")
     print(f"{len(kernels)} kernels, {len(found)} findings")
