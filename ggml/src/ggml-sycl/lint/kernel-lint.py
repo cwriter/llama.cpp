@@ -47,7 +47,7 @@ def sections(m, o):
 
 def memory_kind(w):
     """"narrow", "single" or None for a 128-bit send instruction"""
-    if w >> 92 & 15 != SFID_UGM:
+    if w >> 92 & 15 != SFID_UGM or w >> 122 & 1:  # with a surface: scratch memory (rule private) or kernel arguments
         return None
     desc = (w >> 81 & 0x7ff) | (w >> 113 & 0x1ff) << 11  # the low 20 bits of the message descriptor
     op, dtype, vec = desc & 63, desc >> 9 & 7, desc >> 12 & 7
