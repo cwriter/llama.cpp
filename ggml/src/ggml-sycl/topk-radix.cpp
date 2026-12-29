@@ -116,15 +116,16 @@ static void top_k_radix_split_pass(
     const bool      first,
     const int       part,
     const int       nparts,
+    const int       chunk,
     uint32_t *      slm,
-    const sycl::nd_item<1> & item_ct1
+    const sycl::nd_item<2> & item_ct1
 ) {
     using local_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
                                           sycl::memory_scope::work_group,
                                           sycl::access::address_space::local_space>;
 
-    const int tid        = item_ct1.get_local_id(0);
-    const int block_size = item_ct1.get_local_range(0);
+    const int tid        = item_ct1.get_local_id(1);
+    const int block_size = item_ct1.get_local_range(1);
 
     uint32_t * hist   = slm;
     uint32_t * s_last = slm + SYCL_TOP_K_RADIX_HIST_SIZE;
@@ -150,8 +151,6 @@ static void top_k_radix_split_pass(
     const uint32_t need   = s_row[2];
 
     const int copy  = tid & (SYCL_TOP_K_RADIX_HIST_COPIES - 1);
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per work-group
-    const int chunk = (ncols + nparts - 1) / nparts;
     const int col0  = part * chunk;
     const int col1  = std::min(ncols, col0 + chunk);
 
@@ -227,16 +226,16 @@ static void top_k_radix_split_emit(
     const int       ncols,
     const int       k,
     const int       part,
-    const int       nparts,
+    const int       chunk,
     uint32_t *      slm,
-    const sycl::nd_item<1> & item_ct1
+    const sycl::nd_item<2> & item_ct1
 ) {
     using local_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
                                           sycl::memory_scope::work_group,
                                           sycl::access::address_space::local_space>;
 
-    const int tid        = item_ct1.get_local_id(0);
-    const int block_size = item_ct1.get_local_range(0);
+    const int tid        = item_ct1.get_local_id(1);
+    const int block_size = item_ct1.get_local_range(1);
 
     uint32_t * s_gt      = slm;
     uint32_t * s_eq      = slm + 1;
@@ -261,8 +260,6 @@ static void top_k_radix_split_emit(
     // Exactly k - need columns beat the pivot; the first need pivot-equal ones fill the tail.
     const uint32_t base_eq = (uint32_t) k - need;
 
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per work-group
-    const int chunk = (ncols + nparts - 1) / nparts;
     const int col0  = part * chunk;
     const int col1  = std::min(ncols, col0 + chunk);
 
@@ -331,8 +328,9 @@ static void top_k_radix_split_sycl(
     // The queue is in-order, so the passes below are already ordered after this fill.
     SYCL_CHECK(CHECK_TRY_ERROR(main_stream->memset(state, 0, state_words * sizeof(uint32_t))));
 
-    const sycl::range<1> block_dims(block_size);
-    const sycl::range<1> grid_dims(nrows * nparts);
+    const sycl::range<2> block_dims(1, block_size);
+    const sycl::range<2> grid_dims(nrows, nparts);
+    const int            chunk = (ncols + nparts - 1) / nparts;  // columns of a part
 
     bool first = true;
     for (int shift = top_k_radix_key_bits<T> - SYCL_TOP_K_RADIX_BITS; shift >= 0; shift -= SYCL_TOP_K_RADIX_BITS) {
@@ -342,16 +340,15 @@ static void top_k_radix_split_sycl(
             sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(SYCL_TOP_K_RADIX_HIST_SIZE + 4), cgh);
 
             cgh.parallel_for(
-                sycl::nd_range<1>(grid_dims * block_dims, block_dims),
-                [=](sycl::nd_item<1> item_ct1) {
-                    const int g    = item_ct1.get_group(0);
-                    const int row  = g / nparts;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-                    const int part = g - row * nparts;
+                sycl::nd_range<2>(grid_dims * block_dims, block_dims),
+                [=](sycl::nd_item<2> item_ct1) {
+                    const int row  = item_ct1.get_group(0);
+                    const int part = item_ct1.get_group(1);
 
                     top_k_radix_split_pass(
                         src + (int64_t) row * ncols,
                         state + (int64_t) row * SYCL_TOP_K_RADIX_ROW_WORDS,
-                        (int) ncols, k, shift, is_first, part, nparts,
+                        (int) ncols, k, shift, is_first, part, nparts, chunk,
                         slm.get_multi_ptr<sycl::access::decorated::no>().get(),
                         item_ct1);
                 });
@@ -362,17 +359,16 @@ static void top_k_radix_split_sycl(
         sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(8), cgh);
 
         cgh.parallel_for(
-            sycl::nd_range<1>(grid_dims * block_dims, block_dims),
-            [=](sycl::nd_item<1> item_ct1) {
-                const int g    = item_ct1.get_group(0);
-                const int row  = g / nparts;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-                const int part = g - row * nparts;
+            sycl::nd_range<2>(grid_dims * block_dims, block_dims),
+            [=](sycl::nd_item<2> item_ct1) {
+                const int row  = item_ct1.get_group(0);
+                const int part = item_ct1.get_group(1);
 
                 top_k_radix_split_emit(
                     src + (int64_t) row * ncols,
                     dst_indices + (int64_t) row * k,
                     state + (int64_t) row * SYCL_TOP_K_RADIX_ROW_WORDS,
-                    (int) ncols, k, part, nparts,
+                    (int) ncols, k, part, chunk,
                     slm.get_multi_ptr<sycl::access::decorated::no>().get(),
                     item_ct1);
             });

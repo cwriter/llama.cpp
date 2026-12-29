@@ -213,12 +213,10 @@ template <int D> void fa_xmx_pack_q(sycl::queue & q, const fa_xmx_params p) {
     constexpr int R = FA_XMX_R;
     // ESIMD kernels go out as nd_range: a plain range may be rounded up by the runtime, and the extra
     // work-items, which an ESIMD kernel cannot see, would read and write past the buffers
-    q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh * p.nwg, R }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-        const int      g = it.get_global_id(0), r = it.get_global_id(1);
-        const int      w = g % p.nwg;  // NOLINT(custom-sycl-int-div): once per thread
-        // kernel-lint: call x2  # emulated divisions, once per thread
-        const int      h = g / p.nwg * p.G + w / p.nwq;  // NOLINT(custom-sycl-int-div): once per thread
-        const int      t = w % p.nwq * R + r;  // NOLINT(custom-sycl-int-div): once per thread
+    q.parallel_for(sycl::nd_range<3>({ (size_t) p.nkvh * p.G, (size_t) p.nwq, R }, { 1, 1, 1 }), [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        const int      h = it.get_global_id(0), w = it.get_global_id(1), r = it.get_global_id(2);
+        const int      g = h * p.nwq + w;
+        const int      t = w * R + r;
         simd<float, D> x = 0.0f;
         if (t < p.nq) {
             x.copy_from((const float *) (p.Q + h * p.nbq2 + t * p.nbq1), element_aligned);
@@ -275,7 +273,6 @@ template <typename block_t, int SPAN, int D, bool IS_V> void fa_xmx_unpack_kv(sy
 
 // One work-group = R rows of one head. Per step each thread scores 16 keys, the group agrees on the row maxima, and
 // each thread then accumulates its own 16 dims of P V over the keys of all threads. O stays in registers.
-// kernel-lint-scope: call  # emulated divisions, once per thread
 template <int D, bool MASK> void fa_xmx_attend(sycl::queue & q, const fa_xmx_params p, const int c0, const int c1) {
     constexpr int R   = FA_XMX_R;
     constexpr int T   = D / 16;
@@ -287,12 +284,12 @@ template <int D, bool MASK> void fa_xmx_attend(sycl::queue & q, const fa_xmx_par
     const sycl::ext::oneapi::experimental::properties props{ sycl::ext::intel::experimental::grf_size<256> };
     q.submit([&](sycl::handler & cgh) {
         cgh.parallel_for(
-            sycl::nd_range<2>({ (size_t) p.nkvh * p.nwg, T }, { 1, T }), props, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+            sycl::nd_range<3>({ (size_t) p.nkvh, (size_t) p.G, (size_t) p.nwq * T }, { 1, 1, T }), props, [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
             slm_init<S_S + T * R * 4>();
-            const int    gi = it.get_group(0);
-            const int    w  = it.get_local_id(1);
-            const int    h  = gi / p.nwg;  // NOLINT(custom-sycl-int-div): once per thread
-            const int    t0 = gi % p.nwg % p.nwq * R;  // NOLINT(custom-sycl-int-div): once per thread
+            const int    gi = it.get_group_linear_id();
+            const int    w  = it.get_local_id(2);
+            const int    h  = it.get_group(0);
+            const int    t0 = (int) it.get_group(2) * R;
             const half * qp = p.q + (size_t) gi * D * R;
             const half * kp = p.k + (size_t) h * p.kg_stride * 16 * D;
             const half * vp = p.v + (size_t) h * p.kg_stride * 16 * D;
@@ -439,12 +436,9 @@ template <int D, bool MASK> void fa_xmx_attend(sycl::queue & q, const fa_xmx_par
 
 template <int D> void fa_xmx_finish(sycl::queue & q, const fa_xmx_params p) {
     constexpr int R = FA_XMX_R;
-    q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh * p.nwg * R, D / 16 }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-        const int g = it.get_global_id(0) / R, r = it.get_global_id(0) % R, d = it.get_global_id(1);
-        const int w = g % p.nwg;  // NOLINT(custom-sycl-int-div): once per thread
-        // kernel-lint: call x2  # emulated divisions, once per thread
-        const int h = g / p.nwg * p.G + w / p.nwq;  // NOLINT(custom-sycl-int-div): once per thread
-        const int t = w % p.nwq * R + r;  // NOLINT(custom-sycl-int-div): once per thread
+    q.parallel_for(sycl::nd_range<3>({ (size_t) p.nkvh * p.G, (size_t) p.nwq * R, D / 16 }, { 1, 1, 1 }), [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        const int h = it.get_global_id(0), t = it.get_global_id(1), d = it.get_global_id(2);
+        const int g = h * p.nwq + t / R, r = t % R;
         if (t < p.nq) {
             simd<float, 16> x;
             x.copy_from(p.o + (((size_t) g * (D / 16) + d) * R + r) * 16);

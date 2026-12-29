@@ -36,11 +36,9 @@ struct get_rows_pos {
 
 // The work-groups are {1, 1, SYCL_GET_ROWS_BLOCK_SIZE}: the row comes from the group id alone, so it is uniform and
 // its index is loaded once per sub-group. Local ids of the unit dimensions would hide that from the compiler.
-static __dpct_inline__ get_rows_pos get_rows_index(const sycl::nd_item<3> & item_ct1, int64_t i10_0, int64_t ne12) {
-    const uint32_t g = (uint32_t) item_ct1.get_group(0);
-    const uint32_t n = (uint32_t) ne12;
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
-    return { i10_0 + (int64_t) item_ct1.get_group(1), (int64_t) (g / n), (int64_t) (g % n) };
+static __dpct_inline__ get_rows_pos get_rows_index(const sycl::nd_item<3> & item_ct1, int64_t i10_0, const sycl::uint3 ne12_fd) {
+    const sycl::uint2 g = fast_div_modulo((uint32_t) item_ct1.get_group(0), ne12_fd);
+    return { i10_0 + (int64_t) item_ct1.get_group(1), (int64_t) g.x(), (int64_t) g.y() };
 }
 
 static __dpct_inline__ int get_rows_item(const sycl::nd_item<3> & item_ct1) {
@@ -69,14 +67,14 @@ template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void k_get_rows(
             const void * src0, const int32_t * src1, dst_t * dst,
             int64_t ne00, /*int64_t ne01, int64_t ne02, int64_t ne03,*/
-            /*int64_t ne10, int64_t ne11,*/ int64_t ne12, /*int64_t ne13,*/
+            /*int64_t ne10, int64_t ne11,*/ const sycl::uint3 ne12_fd, /*int64_t ne13,*/
             /*size_t s0,*/ size_t s1, size_t s2, size_t s3,
             /*size_t nb00,*/ size_t nb01, size_t nb02, size_t nb03,
             size_t s10, size_t s11, size_t s12,
             int64_t i10_0, const sycl::nd_item<3> &item_ct1/*, size_t s13*/) {
 
     const int i00 = get_rows_item(item_ct1) * 2;
-    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12);
+    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12_fd);
 
     if (i00 >= ne00) {
         return;
@@ -104,14 +102,14 @@ template<int qk, int qr, dequantize_kernel_f32_t dequantize_kernel, typename dst
 static void k_get_rows_f32(
             const void * src0, const int32_t * src1, dst_t * dst,
             int64_t ne00,
-            int64_t ne12,
+            const sycl::uint3 ne12_fd,
             size_t s1, size_t s2, size_t s3,
             size_t nb01, size_t nb02, size_t nb03,
             size_t s10, size_t s11, size_t s12,
             int64_t i10_0, const sycl::nd_item<3> &item_ct1) {
 
     const int i00 = get_rows_item(item_ct1) * 2;
-    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12);
+    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12_fd);
 
     if (i00 >= ne00) {
         return;
@@ -139,14 +137,14 @@ template<typename src0_t, typename dst_t, int vec_width>
 static void k_get_rows_float(
             const src0_t * src0, const int32_t * src1, dst_t * dst,
             int64_t ne00, /*int64_t ne01, int64_t ne02, int64_t ne03,*/
-            /*int64_t ne10, int64_t ne11,*/ int64_t ne12, /*int64_t ne13,*/
+            /*int64_t ne10, int64_t ne11,*/ const sycl::uint3 ne12_fd, /*int64_t ne13,*/
             /*size_t s0,*/ size_t s1, size_t s2, size_t s3,
             /*size_t nb00,*/ size_t nb01, size_t nb02, size_t nb03,
             size_t s10, size_t s11, size_t s12,
             int64_t i10_0, const sycl::nd_item<3> &item_ct1/*, size_t s13*/) {
 
     const int i00 = get_rows_item(item_ct1);
-    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12);
+    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12_fd);
 
     if (i00 >= ne00) {
         return;
@@ -178,13 +176,13 @@ static void k_get_rows_float(
 template<int qk, int qr, dequantize_kernel_t_reorder dequantize_kernel, typename dst_t>
 static void k_get_rows_reorder(
             const void * src0_qs, const void * src0_d, const int32_t * src1, dst_t * dst,
-            int64_t ne00, int64_t ne12,
+            int64_t ne00, const sycl::uint3 ne12_fd,
             size_t s1, size_t s2, size_t s3,
             size_t s10, size_t s11, size_t s12,
             int64_t i10_0, const sycl::nd_item<3> &item_ct1) {
 
     const int i00 = get_rows_item(item_ct1) * 2;
-    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12);
+    const auto [i10, i11, i12] = get_rows_index(item_ct1, i10_0, ne12_fd);
 
     if (i00 >= ne00) {
         return;
@@ -241,11 +239,12 @@ static void get_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor *sr
 
     GGML_ASSERT(ne00 % 2 == 0);
 
+    const sycl::uint3 ne12_fd = init_fastdiv_values(ne12);
     get_rows_launch_chunked(ne11 * ne12, ne10, block_num_x, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
         stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
                              [=](sycl::nd_item<3> item_ct1) {
                                  k_get_rows<qk, qr, dq>(
-                                     src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2,
+                                     src0_dd, src1_dd, dst_dd, ne00, ne12_fd, s1, s2,
                                      s3, nb01, nb02, nb03, s10, s11, s12, i10_0, item_ct1);
                              });
     });
@@ -279,11 +278,12 @@ static void get_rows_sycl_reorder(const ggml_tensor *src0, const ggml_tensor *sr
 
     const void * src0_d = (const char *) src0_dd + ne00*ne01/qr;
 
+    const sycl::uint3 ne12_fd = init_fastdiv_values(ne12);
     get_rows_launch_chunked(ne11 * ne12, ne10, block_num_x, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
         stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
                              [=](sycl::nd_item<3> item_ct1) {
                                  k_get_rows_reorder<qk, qr, dq>(
-                                     src0_dd, src0_d, src1_dd, dst_dd, ne00, ne12, s1, s2,
+                                     src0_dd, src0_d, src1_dd, dst_dd, ne00, ne12_fd, s1, s2,
                                      s3, s10, s11, s12, i10_0, item_ct1);
                              });
     });
@@ -317,14 +317,18 @@ static void get_rows_sycl_reorder_k(const ggml_tensor *src0, const ggml_tensor *
 
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<uint8_t, 1> scales_local(sycl::range<1>(nlocal), cgh);
+        const sycl::uint3 nblk_fd = init_fastdiv_values(nblk);
+        const sycl::uint3 ne10_fd = init_fastdiv_values(ne10);
+        const sycl::uint3 ne11_fd = init_fastdiv_values(ne11);
 
         auto kernel = [=](sycl::nd_item<dims> item_ct1) {
-            const int64_t g   = item_ct1.get_group(dims - 1);
-            const int64_t b   = g % nblk;
-            const int64_t r   = g / nblk;
-            const int64_t i10 = r % ne10;
-            const int64_t i11 = (r / ne10) % ne11;
-            const int64_t i12 = r / (ne10 * ne11);
+            const sycl::uint2 db = fast_div_modulo((uint32_t) item_ct1.get_group(dims - 1), nblk_fd);
+            const sycl::uint2 d0 = fast_div_modulo(db.x(), ne10_fd);
+            const sycl::uint2 d1 = fast_div_modulo(d0.x(), ne11_fd);
+            const int64_t b   = db.y();
+            const int64_t i10 = d0.y();
+            const int64_t i11 = d1.y();
+            const int64_t i12 = d1.x();
 
             const int64_t i01 = src1_dd[i10*s10 + i11*s11 + i12*s12];
 
@@ -368,13 +372,14 @@ static void get_rows_sycl_reorder_iq3(ggml_backend_sycl_context & ctx, const ggm
     const size_t s12 = nb12 / ggml_element_size(src1);
 
     queue_ptr stream = ctx.stream();
+    const sycl::uint3 ne11_fd = init_fastdiv_values(ne11);
     stream->parallel_for(
         sycl::nd_range<3>(sycl::range<3>(ne11 * ne12, ne10, nblk * 32), sycl::range<3>(1, 1, 32)),
         [=](sycl::nd_item<3> item_ct1) {
             const int64_t b   = item_ct1.get_group(2);
             const int64_t i10 = item_ct1.get_group(1);
             const int64_t r   = item_ct1.get_group(0);
-            const int64_t i12 = (uint32_t) r / (uint32_t) ne11;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+            const int64_t i12 = fastdiv((uint32_t) r, ne11_fd);
             const int64_t i11 = r - i12 * ne11;
 
             const int64_t i01 = src1_dd[i10*s10 + i11*s11 + i12*s12];
@@ -407,11 +412,12 @@ static void get_rows_sycl_f32(ggml_backend_sycl_context & ctx, const ggml_tensor
 
     GGML_ASSERT(ne00 % 2 == 0);
 
+    const sycl::uint3 ne12_fd = init_fastdiv_values(ne12);
     get_rows_launch_chunked(ne11 * ne12, ne10, block_num_x, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
         stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
                              [=](sycl::nd_item<3> item_ct1) {
                                  k_get_rows_f32<qk, qr, dq>(
-                                     src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2,
+                                     src0_dd, src1_dd, dst_dd, ne00, ne12_fd, s1, s2,
                                      s3, nb01, nb02, nb03, s10, s11, s12, i10_0, item_ct1);
                              });
     });
@@ -468,12 +474,13 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx, const ggml_tens
                                      {sycl::aspect::fp16});
 
         auto launch = [&](auto width) {
+            const sycl::uint3 ne12_fd = init_fastdiv_values(ne12);
             get_rows_launch_chunked(ne11 * ne12, ne10, block_num_x, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
                 stream->parallel_for(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims),
                     [=](sycl::nd_item<3> item_ct1) {
                         k_get_rows_float<src0_t, dst_t, decltype(width)::value>(
-                            src0_dd, src1_dd, dst_dd, ne00_dispatch, ne12, s1, s2,
+                            src0_dd, src1_dd, dst_dd, ne00_dispatch, ne12_fd, s1, s2,
                             s3, nb01, nb02, nb03, s10, s11, s12, i10_0, item_ct1);
                     });
             });
@@ -509,16 +516,14 @@ static void k_get_rows_back_float(const src0_t * src0, const int32_t * src1, flo
     for (int64_t dst_row = item_ct1.get_group(1); dst_row < nrows_dst; dst_row += block_num_y) {
         float sum = 0.0f;
 
-        const int64_t nrows_grad_total = nrows_grad_10 * nrows_grad_11;
-        for (int64_t i = 0; i < nrows_grad_total; ++i) {
-            // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
-            const int64_t i11 = (uint32_t) i / (uint32_t) nrows_grad_10;
-            const int64_t i10 = i - i11 * nrows_grad_10;
-            if (src1[i10*s10 + i11*s11] != dst_row) {
-                continue;
+        for (int64_t i11 = 0; i11 < nrows_grad_11; ++i11) {
+            for (int64_t i10 = 0; i10 < nrows_grad_10; ++i10) {
+                if (src1[i10*s10 + i11*s11] != dst_row) {
+                    continue;
+                }
+                // kernel-lint: load16  # an f16/bf16 element, the tensor type itself
+                sum += (float) src0[col + i10*s01 + i11*s02];
             }
-            // kernel-lint: load16  # an f16/bf16 element, the tensor type itself
-            sum += (float) src0[col + i10*s01 + i11*s02];
         }
 
         dst[col + dst_row*s1] = sum;

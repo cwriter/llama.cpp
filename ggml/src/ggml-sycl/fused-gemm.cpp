@@ -73,7 +73,8 @@ bool ggml_sycl_grouped_gemm_pack_lines(const ggml_sycl_grouped_gemm_rows & rows,
     if (K % LINE != 0 || Npad % GGML_SYCL_FG_BN != 0 || ((uintptr_t) rows.base | rows.nb1 | rows.nb2) % sizeof(vec8) != 0) {
         return false;
     }
-    const int local = K / LINE % 4 == 0 ? 4 : 1;
+    const int         local  = K / LINE % 4 == 0 ? 4 : 1;
+    const sycl::uint3 ne1_fd = init_fastdiv_values(std::max<int64_t>(rows.ne1, 1));
     stream->parallel_for(
         sycl::nd_range<2>(sycl::range<2>(K / LINE, Npad), sycl::range<2>(local, GGML_SYCL_FG_BN)),
         [=](sycl::nd_item<2> it) {
@@ -89,7 +90,7 @@ bool ggml_sycl_grouped_gemm_pack_lines(const ggml_sycl_grouped_gemm_rows & rows,
                 size_t offset = (size_t) row * rows.nb1;
                 if (rows.map) {
                     const mmid_row_mapping route = rows.map[row];
-                    const int32_t          slot  = rows.ne1 == 1 ? 0 : route.i1 % (int32_t) rows.ne1;  // NOLINT(custom-sycl-int-div): once per line
+                    const int32_t          slot  = rows.ne1 == 1 ? 0 : fastmodulo((uint32_t) route.i1, ne1_fd);
                     offset                       = slot * rows.nb1 + route.i2 * rows.nb2;
                 }
                 const vec8 * src = (const vec8 *) (rows.base + offset) + 2 * kl;
@@ -780,7 +781,7 @@ static void fused_dequant_gemm_tile(
     const int b0, const int n0, const int n1,
     sycl::local_accessor<typename S::tsa, 1> tile_a,
     sycl::local_accessor<float, 1> tile_c,
-    const sycl::nd_item<2> & item, ggml_sycl_grouped_gemm_rows dst_rows = {}) {
+    const sycl::nd_item<2> & item, ggml_sycl_grouped_gemm_rows dst_rows = {}, sycl::uint3 dst_ne1_fd = {}) {
     if constexpr (xmx_built<S::SG>()) {
         using EA = typename S::EA;
         using TA = typename S::ta;
@@ -896,8 +897,7 @@ static void fused_dequant_gemm_tile(
                 }
                 if (dst_rows.map) {
                     const mmid_row_mapping row = dst_rows.map[n];
-                    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per output row
-                    float * out = (float *) (dst_rows.base + (row.i1 % (int32_t) dst_rows.ne1) * dst_rows.nb1 + row.i2 * dst_rows.nb2);
+                    float * out = (float *) (dst_rows.base + fastmodulo((uint32_t) row.i1, dst_ne1_fd) * dst_rows.nb1 + row.i2 * dst_rows.nb2);
                     out[m] = sum;
                 } else {
                     dst[(size_t) n * ldd + m] = sum;
@@ -942,6 +942,7 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
             return;
         }
     }
+    const sycl::uint3 dst_ne1_fd = init_fastdiv_values(std::max<int64_t>(dst_rows.ne1, 1));
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<typename S::tsa, 1> tile_a(FG_KSPLIT * S::SG_ROWS * FG_BK, cgh);
         sycl::local_accessor<float, 1>          tile_c(FG_KSPLIT * S::SG_ROWS * S::BN, cgh);
@@ -957,7 +958,7 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
                 }
                 const block_q_t *       x    = (const block_q_t *) (src0_dd + (size_t) tile.expert * expert_stride);
                 fused_dequant_gemm_tile<S, block_q_t, reordered>(x, packed, dst, M, Npad, K, M, t * S::BN, tile.n0,
-                                                                 tile.n1, tile_a, tile_c, item, dst_rows);
+                                                                 tile.n1, tile_a, tile_c, item, dst_rows, dst_ne1_fd);
             });
     });
 }
@@ -1297,6 +1298,7 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
         return false;
     }
     const int64_t n_routes = n_tokens * n_ids;
+    const sycl::uint3 n_ids_fd = init_fastdiv_values(n_ids);
     if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, GGML_SYCL_FG_BN)) {
         return false;
     }
@@ -1325,7 +1327,7 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                 sycl::group_barrier(grp);
 
                 for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    const int64_t   token  = (uint32_t) r / (uint32_t) n_ids;  // NOLINT(custom-sycl-int-div): 32-bit, once per route
+                    const int64_t   token  = fastdiv((uint32_t) r, n_ids_fd);
                     const int64_t   slot   = r - token * n_ids;
                     const int32_t * id_row = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
                     const int32_t   e      = id_row[slot];
@@ -1349,7 +1351,7 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
 
                 // Atomic arrival order can differ from the host sort; each expert gets the same rows.
                 for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    const int64_t   token  = (uint32_t) r / (uint32_t) n_ids;  // NOLINT(custom-sycl-int-div): 32-bit, once per route
+                    const int64_t   token  = fastdiv((uint32_t) r, n_ids_fd);
                     const int64_t   slot   = r - token * n_ids;
                     const int32_t * id_row = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
                     const int32_t   e      = id_row[slot];
@@ -1428,6 +1430,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
             lines = ggml_sycl_grouped_gemm_pack_lines(src1, tile_ptr, packed, Npad, (int) K, stream);
         }
         if (!lines) {
+            const sycl::uint3 src1_ne1_fd = init_fastdiv_values(src1.ne1);
             stream->parallel_for(sycl::range<2>(K / V, Npad), [=](sycl::id<2> id) {
                 const int kq = id[0];
                 const int n = id[1];
@@ -1436,8 +1439,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
                 typename S::tsb vals[V] = {};
                 if (row < tile.n1) {
                     const mmid_row_mapping mapping = src1.map[row];
-                    // NOLINTNEXTLINE(custom-sycl-int-div): fallback of the line copy
-                    const float * in = (const float *) (src1.base + (mapping.i1 % (int32_t) src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
+                    const float * in = (const float *) (src1.base + fastmodulo((uint32_t) mapping.i1, src1_ne1_fd) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
     #pragma unroll
                     for (int v = 0; v < V; ++v) {
                         vals[v] = E::cvt(in[v]);

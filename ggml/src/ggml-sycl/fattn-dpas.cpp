@@ -325,14 +325,17 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
         sycl::local_accessor<uint32_t, 1>       sKV(sycl::range<1>(ST ? TK * SW : 1), cgh);
         const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * p.nqc, nkvh, (size_t) p.nsplit * FA_DPAS_WG),
                                     sycl::range<3>(1, 1, FA_DPAS_WG));
+        const int G_inv = 65536 / p.G + 1;
+        const sycl::uint3 G_fd    = init_fastdiv_values(p.G);
+        const sycl::uint3 nqc_fd  = init_fastdiv_values(p.nqc);
+        const sycl::uint3 ne33_fd = init_fastdiv_values(p.ne33);
         auto kern_raw = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
                 const int tid   = it.get_local_id(2);
                 const int split = it.get_group(2);
                 const int kvh   = it.get_group(1);
-                const int seq   = it.get_group(0) / p.nqc;
-                const int c0    = (it.get_group(0) % p.nqc) * p.nq;
+                const int seq   = fastdiv((uint32_t) it.get_group(0), nqc_fd);
+                const int c0    = ((int) it.get_group(0) - seq * p.nqc) * p.nq;
                 const int G     = p.G;
-                const int G_inv = 65536 / G + 1;  // NOLINT(custom-sycl-int-div): once per work-item
                 const int mask_stride = p.nb31 / sizeof(sycl::half);
                 const int R     = p.nq * G;
                 const int RT    = (R + 7) / 8;
@@ -347,10 +350,10 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     for (int e = tid; e < RT * 8 * NC; e += FA_DPAS_WG) {
                         const int  r    = e / NC;
                         const int  ct   = e % NC;
-                        const int  c    = c0 + r / G;
+                        const int  c    = c0 + (int) fastdiv((uint32_t) r, G_fd);
                         const bool real = r < R && c < p.ne01;
                         const float * qr = (const float *) (p.Q + seq * p.nb03 + (int64_t) (real ? c : 0) * p.nb01 +
-                                                            (int64_t) (kvh * G + (real ? r % G : 0)) * p.nb02) + ct * 16;
+                                                            (int64_t) (kvh * G + (real ? (int) fastmodulo((uint32_t) r, G_fd) : 0)) * p.nb02) + ct * 16;
                         const int t = r / 8;
                         const int m = r % 8;
 #pragma unroll
@@ -365,10 +368,10 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     for (int e = tid; e < RT * 8 * NB; e += FA_DPAS_WG) {
                     const int  r    = e / NB;
                     const int  b    = e % NB;
-                    const int  c    = c0 + r / G;
+                    const int  c    = c0 + (int) fastdiv((uint32_t) r, G_fd);
                     const bool real = r < R && c < p.ne01;
                     const float * qr = (const float *) (p.Q + seq * p.nb03 + (int64_t) (real ? c : 0) * p.nb01 +
-                                                        (int64_t) (kvh * G + (real ? r % G : 0)) * p.nb02) + b * QK4_0;
+                                                        (int64_t) (kvh * G + (real ? (int) fastmodulo((uint32_t) r, G_fd) : 0)) * p.nb02) + b * QK4_0;
                     float x[QK4_0];
                     float amax = 0.0f;
                     [[maybe_unused]] float xsum = 0.0f;
@@ -403,7 +406,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 if (tid < RMAX) {
                     // the sink is one more key with logit sinks[head] and no value; the first key slice owns it
                     const bool sink = p.sinks && split == 0 && tid < R;
-                    sM[tid] = sink ? p.sinks[kvh * G + tid % G] : FA_DPAS_MINF;
+                    sM[tid] = sink ? p.sinks[kvh * G + (int) fastmodulo((uint32_t) tid, G_fd)] : FA_DPAS_MINF;
                     sL[tid] = sink ? 1.0f : 0.0f;
                     sA[tid] = 1.0f;
                 }
@@ -413,7 +416,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 const int    k_end   = sycl::min(k_begin + p.chunk, p.ne11);
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
-                const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
+                const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + fastmodulo((uint32_t) seq, ne33_fd) * p.nb33) : nullptr;
                 [[maybe_unused]] const int32_t * rows = KR ? p.kv_rows + (int64_t) seq * p.ne11 : nullptr;
 
                 // O^T: lane = query row, element m = head dim
@@ -832,9 +835,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
 #pragma unroll
                 for (int t = 0; t < NR16; ++t) {
                     const int r = t * 16 + lane;
-                    const int c = c0 + r / G;
+                    const int c = c0 + (int) fastdiv((uint32_t) r, G_fd);
                     if ((PIPE ? w < NB : (ALLPV || w < NPV)) && r < R && c < p.ne01) {
-                        const int64_t jdu = ((int64_t) seq * p.ne01 + c) * p.ne02 + kvh * G + r % G;
+                        const int64_t jdu = ((int64_t) seq * p.ne01 + c) * p.ne02 + kvh * G + (int) fastmodulo((uint32_t) r, G_fd);
                         const float   l   = sL[r];
 #pragma unroll
                         for (int x = 0; x < XV; ++x) {
@@ -850,8 +853,8 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         }
                     }
                 }
-                if (p.nsplit > 1 && tid < R && c0 + tid / G < p.ne01) {
-                    const int64_t jdu = ((int64_t) seq * p.ne01 + c0 + tid / G) * p.ne02 + kvh * G + tid % G;
+                if (p.nsplit > 1 && tid < R && c0 + (int) fastdiv((uint32_t) tid, G_fd) < p.ne01) {
+                    const int64_t jdu = ((int64_t) seq * p.ne01 + c0 + (int) fastdiv((uint32_t) tid, G_fd)) * p.ne02 + kvh * G + (int) fastmodulo((uint32_t) tid, G_fd);
                     p.meta[jdu * p.nsplit + split] = sycl::float2(sM[tid], sL[tid]);
                 }
             };
@@ -891,11 +894,13 @@ static void fattn_dpas_f16_decode(const fa_dpas_params p, const int nkvh, const 
     stream->submit([&](sycl::handler & cgh) {
         const sycl::nd_range<3> ndr({ (size_t) ne03, (size_t) nkvh * ngrp, (size_t) p.nsplit * 16 }, { 1, 1, 16 });
 
+        const sycl::uint3 ngrp_fd = init_fastdiv_values(ngrp);
+        const sycl::uint3 ne33_fd = init_fastdiv_values(p.ne33);
         auto kern_raw = [=](sycl::nd_item<3> it) {
             const int  lane  = it.get_local_id(2);
             const int  seq   = it.get_group(0);
-            const int  kvh   = it.get_group(1) / ngrp;
-            const int  hq    = (it.get_group(1) % ngrp) * 16 + lane;
+            const int  kvh   = fastdiv((uint32_t) it.get_group(1), ngrp_fd);
+            const int  hq    = ((int) it.get_group(1) - kvh * ngrp) * 16 + lane;
             const bool live  = hq < p.G;
             const int  head  = kvh * p.G + (live ? hq : 0);
             const int  split = it.get_group(2);
@@ -907,7 +912,7 @@ static void fattn_dpas_f16_decode(const fa_dpas_params p, const int nkvh, const 
             const float *      q    = (const float *) (p.Q + seq * p.nb03 + head * p.nb02);
             const short *      kb   = (const short *) (p.K + seq * p.nb13 + kvh * p.nb12) + (int64_t) begin * kr;
             const short *      vb   = (const short *) (p.V + seq * p.nb23 + kvh * p.nb22) + (int64_t) begin * vr;
-            const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
+            const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + fastmodulo((uint32_t) seq, ne33_fd) * p.nb33) : nullptr;
 
             // K is read as pairs of adjacent elements, so Q is packed in the same even / odd order
             fa_dpas_int8 query[8];
@@ -1164,13 +1169,16 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
         sycl::local_accessor<int, 1>          sFlag(sycl::range<1>(2), cgh);          // tile liveness
         const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * p.nqc, nkvh, (size_t) p.nsplit * WG),
                                     sycl::range<3>(1, 1, WG));
+        const sycl::uint3 G_fd    = init_fastdiv_values(p.G);
+        const sycl::uint3 nqc_fd  = init_fastdiv_values(p.nqc);
+        const sycl::uint3 ne33_fd = init_fastdiv_values(p.ne33);
         // kernel-lint: private  # the row maxima and sums are indexed by row
         auto kern = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
             const int tid   = it.get_local_id(2);
             const int split = it.get_group(2);
             const int kvh   = it.get_group(1);
-            const int seq   = it.get_group(0) / p.nqc;
-            const int r0    = (it.get_group(0) % p.nqc) * RWG; // first row of the work-group
+            const int seq   = fastdiv((uint32_t) it.get_group(0), nqc_fd);
+            const int r0    = ((int) it.get_group(0) - seq * p.nqc) * RWG; // first row of the work-group
             const int G     = p.G;
             const int R     = p.ne01 * G;                       // rows of this (sequence, KV head)
             auto      sg    = it.get_sub_group();
@@ -1181,7 +1189,7 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
             const int    k_end   = sycl::min(k_begin + p.chunk, p.ne11);
             const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
             const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
-            const char * mbase   = p.mask ? p.mask + (seq % p.ne33) * p.nb33 : nullptr;
+            const char * mbase   = p.mask ? p.mask + fastmodulo((uint32_t) seq, ne33_fd) * p.nb33 : nullptr;
             [[maybe_unused]] const int32_t * rows = KR ? p.kv_rows + (int64_t) seq * p.ne11 : nullptr;
 
             // the K/V row of key j, or -1 for padding and listed rows outside the cache
@@ -1211,8 +1219,8 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
 #pragma unroll
                 for (int m = 0; m < 8; ++m) {
                     const int r = sycl::min(rs + m, R - 1);
-                    const int h = kvh * G + r % G;
-                    const float * row = (const float *) (p.Q + seq * p.nb03 + (r / G) * p.nb01 + h * p.nb02);
+                    const int h = kvh * G + (int) fastmodulo((uint32_t) r, G_fd);
+                    const float * row = (const float *) (p.Q + seq * p.nb03 + (int) fastdiv((uint32_t) r, G_fd) * p.nb01 + h * p.nb02);
                     qa[m] = sycl::bit_cast<short>(sycl::half(row[x * 16 + lane] * p.scale));
                 }
                 q[x] = qa;
@@ -1226,7 +1234,7 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
                 const int rg = rs + m;
                 // the sink is one more key with logit sinks[head] and no value; the first key slice owns it
                 const bool sink = p.sinks && split == 0 && rg < R;
-                m_run[m] = sink ? p.sinks[kvh * G + rg % G] * FA_PF_LOG2E : FA_DPAS_MINF;
+                m_run[m] = sink ? p.sinks[kvh * G + (int) fastmodulo((uint32_t) rg, G_fd)] * FA_PF_LOG2E : FA_DPAS_MINF;
                 l_run[m] = (sink && lane == 0) ? 1.0f : 0.0f;
             }
 #pragma unroll
@@ -1259,11 +1267,11 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
             };
 
             // A full group of eight heads of the same token needs only one mask load per key.
-            const bool same_token = rs + 7 < R && rs / G == (rs + 7) / G;
+            const bool same_token = rs + 7 < R && fastdiv((uint32_t) rs, G_fd) == fastdiv((uint32_t) (rs + 7), G_fd);
             const sycl::half * masks[8];
 #pragma unroll
             for (int m = 0; m < 8; ++m) {
-                masks[m] = mbase ? (const sycl::half *) (mbase + (sycl::min(rs + m, R - 1) / G) * p.nb31) : nullptr;
+                masks[m] = mbase ? (const sycl::half *) (mbase + fastdiv((uint32_t) sycl::min(rs + m, R - 1), G_fd) * p.nb31) : nullptr;
             }
             fa_dpas_float8 s[KG];
             auto load_mask = [&](int t0) -> bool {
@@ -1390,7 +1398,7 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
                 if (rg >= R) {
                     continue;
                 }
-                const int64_t jdu = ((int64_t) seq * p.ne01 + rg / G) * p.ne02 + kvh * G + rg % G;
+                const int64_t jdu = ((int64_t) seq * p.ne01 + (int) fastdiv((uint32_t) rg, G_fd)) * p.ne02 + kvh * G + (int) fastmodulo((uint32_t) rg, G_fd);
                 const float   l   = l_run[m];
 #pragma unroll
                 for (int x = 0; x < NC; ++x) {
@@ -1425,9 +1433,10 @@ static void fattn_dpas_gather_f16(const ggml_tensor * src, sycl::half * dst, con
     const size_t  nb2     = src->nb[2];
     const char *  data    = (const char *) src->data;
 
+    const sycl::uint3 n_head_fd = init_fastdiv_values(n_head);
     stream->parallel_for(sycl::range<3>((size_t) (n_slices * n_head), (size_t) n_kv, (size_t) nblk), [=](sycl::id<3> id) {
         const uint32_t sh   = id[0];
-        const uint32_t s    = sh / (uint32_t) n_head;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
+        const uint32_t s    = fastdiv(sh, n_head_fd);
         const int64_t  slot = id[1];
         const int      b    = id[2];
         const int32_t  r    = rows[s * n_kv + slot];

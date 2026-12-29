@@ -20,11 +20,11 @@ static inline void ggml_sycl_conv3d_write_output(
     const int64_t dst_nb3 = dst->nb[3];
     const int64_t n_batch = patch_total / (dst_w * dst_h * dst_d);
 
+    const sycl::uint3 oc_fd    = init_fastdiv_values(oc);
+    const sycl::uint3 dst_h_fd = init_fastdiv_values(dst_h);
     stream->parallel_for(sycl::range<3>(n_batch * oc, dst_d * dst_h, dst_w), [=](sycl::id<3> id) {
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, a range has three dimensions
-        const int64_t batch_idx = (uint32_t) id[0] / (uint32_t) oc;
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, a range has three dimensions
-        const int64_t dst_z = (uint32_t) id[1] / (uint32_t) dst_h;
+        const int64_t batch_idx = fastdiv((uint32_t) id[0], oc_fd);
+        const int64_t dst_z = fastdiv((uint32_t) id[1], dst_h_fd);
         const int64_t out_ch = id[0] - batch_idx * oc;
         const int64_t dst_y = id[1] - dst_z * dst_h;
         const int64_t dst_x = id[2];
@@ -132,6 +132,9 @@ void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int64_t PH = dst->ne[1];
     const int64_t PD = dst->ne[2];
 
+    const sycl::uint3 KW_fd = init_fastdiv_values(KW), KH_fd = init_fastdiv_values(KH), KD_fd = init_fastdiv_values(KD);
+    const sycl::uint3 PW_fd = init_fastdiv_values(PW), PH_fd = init_fastdiv_values(PH), PD_fd = init_fastdiv_values(PD);
+
     // Pack A (with inline im2col): for each (row, col) in k x m matrix
     stream->parallel_for(sycl::range<2>(m, k), [=](sycl::id<2> id) {
         const int64_t row = id[1];
@@ -141,12 +144,12 @@ void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         const uint32_t k_index = row;
         const uint32_t patch_idx = col;
 
-        const uint32_t k_plane = k_index / (uint32_t) KW;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
-        const uint32_t k_slice = k_plane / (uint32_t) KH;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
-        const uint32_t p_plane = patch_idx / (uint32_t) PW;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
-        const uint32_t p_slice = p_plane / (uint32_t) PH;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
-        const int64_t ic = k_slice / (uint32_t) KD;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
-        const int64_t batch_idx = p_slice / (uint32_t) PD;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
+        const uint32_t k_plane = fastdiv(k_index, KW_fd);
+        const uint32_t k_slice = fastdiv(k_plane, KH_fd);
+        const uint32_t p_plane = fastdiv(patch_idx, PW_fd);
+        const uint32_t p_slice = fastdiv(p_plane, PH_fd);
+        const int64_t ic = fastdiv(k_slice, KD_fd);
+        const int64_t batch_idx = fastdiv(p_slice, PD_fd);
         const int64_t kz = k_slice - ic * KD;
         const int64_t ky = k_plane - k_slice * KH;
         const int64_t kx = k_index - k_plane * KW;

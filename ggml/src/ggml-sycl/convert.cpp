@@ -643,7 +643,7 @@ static void dequantize_row_nvfp4_sycl(const void * vx, dst_t * y, const int64_t 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void dequantize_block_nc(const void * __restrict__ vx, dst_t * __restrict__ y,
         const int64_t ne00, const int64_t ne01, const int64_t ne02,
-        const int64_t s01, const int64_t s02, const int64_t s03) {
+        const int64_t s01, const int64_t s02, const int64_t s03, const sycl::uint3 ne02_fd) {
     auto          item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t i00 = 2 * (int64_t(item_ct1.get_local_range(2)) * item_ct1.get_group(2) + item_ct1.get_local_id(2));
 
@@ -652,8 +652,8 @@ static void dequantize_block_nc(const void * __restrict__ vx, dst_t * __restrict
     }
 
     const int64_t i01 = item_ct1.get_group(1);
-    const int64_t i02 = item_ct1.get_group(0) % ne02;
-    const int64_t i03 = item_ct1.get_group(0) / ne02;
+    const int64_t i03 = fastdiv((uint32_t) item_ct1.get_group(0), ne02_fd);
+    const int64_t i02 = item_ct1.get_group(0) - i03 * ne02;
 
     const int64_t ibx0 = i03*s03 + i02*s02 + i01*s01;
 
@@ -690,11 +690,12 @@ static void dequantize_block_nc_sycl(const void *    vx,
                                   dpct::queue_ptr stream) {
     const dpct::dim3 num_blocks((ne00 + 2 * SYCL_DEQUANTIZE_BLOCK_SIZE - 1) / (2 * SYCL_DEQUANTIZE_BLOCK_SIZE), ne01,
                                 ne02 * ne03);
+    const sycl::uint3 ne02_fd = init_fastdiv_values(ne02);
     stream->parallel_for(sycl::nd_range<3>(num_blocks * sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE),
                                            sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE)),
                          [=](sycl::nd_item<3> item_ct1) {
                              GGML_UNUSED(item_ct1);
-                             dequantize_block_nc<qk, qr, dequantize_kernel>(vx, y, ne00, ne01, ne02, s01, s02, s03);
+                             dequantize_block_nc<qk, qr, dequantize_kernel>(vx, y, ne00, ne01, ne02, s01, s02, s03, ne02_fd);
                          });
 }
 template <typename src_t, typename dst_t>

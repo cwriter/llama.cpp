@@ -3538,7 +3538,7 @@ typedef void (*ggml_sycl_op_mul_mat_t)(
 
 static void mul_mat_p021_f16_f32(
     const void * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst,
-    const int ncols_x, const int nrows_x, const int nchannels_x, const int nchannels_y,
+    const int ncols_x, const int nrows_x, const int nchannels_x, const sycl::uint3 channel_ratio_fd,
     const sycl::nd_item<3> &item_ct1) {
 
     const sycl::half *x = (const sycl::half *)vx;
@@ -3547,8 +3547,7 @@ static void mul_mat_p021_f16_f32(
                       item_ct1.get_local_id(1);
     const int channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) +
                         item_ct1.get_local_id(0);
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int channel_x = channel / (nchannels_y / nchannels_x);
+    const int channel_x = fastdiv((uint32_t) channel, channel_ratio_fd);
 
     const int nrows_y = ncols_x;
     const int nrows_dst = nrows_x;
@@ -3599,14 +3598,13 @@ static void mul_mat_p021_f16_f32(
 static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
     const void * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst, const int ncols_x,
     const int nrows_x, const int stride0_x, const int stride1_x, const int stride2_x, const int stride3_x,
-    const int channel_stride_y, const int channel_x_divisor, const sycl::nd_item<3> &item_ct1) {
+    const int channel_stride_y, const sycl::uint3 channel_ratio_fd, const sycl::nd_item<3> &item_ct1) {
 
     const sycl::ext::oneapi::bfloat16 *x = (const sycl::ext::oneapi::bfloat16 *)vx;
 
     const int row_x = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
     const int channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) + item_ct1.get_local_id(0);
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int channel_x = channel / channel_x_divisor;
+    const int channel_x = fastdiv((uint32_t) channel, channel_ratio_fd);
 
     const int nrows_dst = nrows_x;
     const int row_dst = row_x;
@@ -3640,7 +3638,7 @@ static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
 static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
     const void * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst, const int ncols_x, const int nrows_x,
     const int stride0_x, const int stride1_x, const int stride2_x, const int stride3_x,
-    const int channel_stride_y, const int channel_x_divisor,
+    const int channel_stride_y, const sycl::uint3 channel_ratio_fd,
     const sycl::nd_item<3> &item_ct1) {
 
     const sycl::half *x = (const sycl::half *)vx;
@@ -3649,8 +3647,7 @@ static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
                       item_ct1.get_local_id(1);
     const int channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) +
                         item_ct1.get_local_id(0);
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int channel_x = channel / channel_x_divisor;
+    const int channel_x = fastdiv((uint32_t) channel, channel_ratio_fd);
 
     const int nrows_dst = nrows_x;
     const int row_dst   = row_x;
@@ -3808,6 +3805,7 @@ static void ggml_mul_mat_p021_f16_f32_sycl(const void *vx, const float *y,
 
     const sycl::range<3> block_nums(nchannels_y, nrows_x, 1);
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+    const sycl::uint3 channel_ratio_fd = init_fastdiv_values(nchannels_y / nchannels_x);
     {
         dpct::has_capability_or_fail(stream->get_device(),
                                      {sycl::aspect::fp16});
@@ -3816,7 +3814,7 @@ static void ggml_mul_mat_p021_f16_f32_sycl(const void *vx, const float *y,
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 mul_mat_p021_f16_f32(vx, y, dst, ncols_x, nrows_x, nchannels_x,
-                                     nchannels_y, item_ct1);
+                                     channel_ratio_fd, item_ct1);
             });
     }
 }
@@ -3829,13 +3827,13 @@ static void ggml_mul_mat_vec_nc_bf16_f32_sycl(
 
     const sycl::range<3> block_nums(nchannels_y, nrows_x, 1);
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-    const int channel_ratio = nchannels_y / nchannels_x;
+    const sycl::uint3 channel_ratio_fd = init_fastdiv_values(nchannels_y / nchannels_x);
     stream->parallel_for(
         sycl::nd_range<3>(block_nums * block_dims, block_dims),
         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             mul_mat_vec_nc_bf16_f32(vx, y, dst, ncols_x, nrows_x,
                                     stride0_x, stride1_x, stride2_x, stride3_x,
-                                    channel_stride_y, channel_ratio, item_ct1);
+                                    channel_stride_y, channel_ratio_fd, item_ct1);
         });
 }
 #endif
@@ -3847,7 +3845,7 @@ static void ggml_mul_mat_vec_nc_f16_f32_sycl(
 
     const sycl::range<3> block_nums(nchannels_y, nrows_x, 1);
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-    const int channel_ratio = nchannels_y / nchannels_x;
+    const sycl::uint3 channel_ratio_fd = init_fastdiv_values(nchannels_y / nchannels_x);
     {
         dpct::has_capability_or_fail(stream->get_device(),
                                      {sycl::aspect::fp16});
@@ -3857,7 +3855,7 @@ static void ggml_mul_mat_vec_nc_f16_f32_sycl(
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 mul_mat_vec_nc_f16_f32(vx, y, dst, ncols_x, nrows_x,
                                        stride0_x, stride1_x, stride2_x, stride3_x,
-                                       channel_stride_y, channel_ratio, item_ct1);
+                                       channel_stride_y, channel_ratio_fd, item_ct1);
             });
     }
 }
@@ -3898,18 +3896,8 @@ static int next_power_of_2(int x) {
 
 static void init_argsort_indices_padded(
         int * idx,
-        const int nrows,
-        const int ncols_pad,
-        const sycl::nd_item<1> & item_ct1) {
-    const size_t gid = item_ct1.get_local_range(0) * item_ct1.get_group(0) + item_ct1.get_local_id(0);
-    const size_t total = (size_t) nrows * (size_t) ncols_pad;
-
-    if (gid >= total) {
-        return;
-    }
-
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    idx[gid] = (uint32_t) gid % (uint32_t) ncols_pad;  // work-item ids are below 2^31
+        const sycl::nd_item<2> & item_ct1) {
+    idx[item_ct1.get_global_linear_id()] = item_ct1.get_global_id(1);
 }
 
 // kernel-lint-scope: load16  # compares two f16 values picked by a data dependent index
@@ -3917,21 +3905,12 @@ template <ggml_sort_order order, typename T>
 static void argsort_i32_global_pass(const T *                x,
                                         int *                    idx,
                                         const int                ncols,
-                                        const int                nrows,
                                         const int                ncols_pad,
                                         const int                j,
                                         const int                k,
-                                        const sycl::nd_item<1> & item_ct1) {
-    const size_t gid   = item_ct1.get_local_range(0) * item_ct1.get_group(0) + item_ct1.get_local_id(0);
-    const size_t total = (size_t) nrows * (size_t) ncols_pad;
-
-    if (gid >= total) {
-        return;
-    }
-
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int row = (uint32_t) gid / (uint32_t) ncols_pad;  // work-item ids are below 2^31
-    const int col = (int) (gid - (size_t) row * ncols_pad);
+                                        const sycl::nd_item<2> & item_ct1) {
+    const int row = item_ct1.get_global_id(0);
+    const int col = item_ct1.get_global_id(1);
     const int ixj = col ^ j;
 
     if (ixj <= col || ixj >= ncols_pad) {
@@ -3974,20 +3953,14 @@ static void argsort_i32_global_pass(const T *                x,
 
 static void copy_argsort_indices_unpadded(const int *              idx_padded,
                                           int *                    dst,
-                                          const int                nrows,
                                           const int                ncols,
                                           const int                ncols_pad,
-                                          const sycl::nd_item<1> & item_ct1) {
-    const size_t gid   = item_ct1.get_local_range(0) * item_ct1.get_group(0) + item_ct1.get_local_id(0);
-    const size_t total = (size_t) nrows * (size_t) ncols;
-
-    if (gid >= total) {
+                                          const sycl::nd_item<2> & item_ct1) {
+    const int row = item_ct1.get_global_id(0);
+    const int col = item_ct1.get_global_id(1);
+    if (col >= ncols) {
         return;
     }
-
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int row = (uint32_t) gid / (uint32_t) ncols;  // work-item ids are below 2^31
-    const int col = (int) (gid - (size_t) row * ncols);
 
     dst[(size_t) row * (size_t) ncols + (size_t) col] = idx_padded[(size_t) row * (size_t) ncols_pad + (size_t) col];
 }
@@ -4005,28 +3978,26 @@ static void argsort_i32_sycl(const T *x, int *dst, const int ncols,
         ggml_sycl_pool_alloc<int> idx_padded_alloc(pool, (size_t) nrows * (size_t) ncols_pad);
         int *                     idx_padded = idx_padded_alloc.get();
 
-        constexpr size_t block_size     = 256;
-        const size_t     total_padded   = (size_t) nrows * (size_t) ncols_pad;
-        const size_t     nblocks_padded = (total_padded + block_size - 1) / block_size;
+        // both powers of two, so a row is whole work-groups
+        const size_t            block_size = std::min(256, ncols_pad);
+        const sycl::nd_range<2> range(sycl::range<2>(nrows, ncols_pad), sycl::range<2>(1, block_size));
 
-        stream->parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(nblocks_padded * block_size), sycl::range<1>(block_size)),
-            [=](sycl::nd_item<1> item_ct1) { init_argsort_indices_padded(idx_padded, nrows, ncols_pad, item_ct1); });
+        stream->parallel_for(range, [=](sycl::nd_item<2> item_ct1) { init_argsort_indices_padded(idx_padded, item_ct1); });
 
         for (uint32_t k = 2; k <= (uint32_t) ncols_pad; k *= 2) {
             for (int j = k / 2; j > 0; j /= 2) {
                 if (order == GGML_SORT_ORDER_ASC) {
                     stream->parallel_for(
-                        sycl::nd_range<1>(sycl::range<1>(nblocks_padded * block_size), sycl::range<1>(block_size)),
-                        [=](sycl::nd_item<1> item_ct1) {
-                            argsort_i32_global_pass<GGML_SORT_ORDER_ASC>(x, idx_padded, ncols, nrows, ncols_pad, j,
+                        range,
+                        [=](sycl::nd_item<2> item_ct1) {
+                            argsort_i32_global_pass<GGML_SORT_ORDER_ASC>(x, idx_padded, ncols, ncols_pad, j,
                                                                              k, item_ct1);
                         });
                 } else if (order == GGML_SORT_ORDER_DESC) {
                     stream->parallel_for(
-                        sycl::nd_range<1>(sycl::range<1>(nblocks_padded * block_size), sycl::range<1>(block_size)),
-                        [=](sycl::nd_item<1> item_ct1) {
-                            argsort_i32_global_pass<GGML_SORT_ORDER_DESC>(x, idx_padded, ncols, nrows, ncols_pad, j,
+                        range,
+                        [=](sycl::nd_item<2> item_ct1) {
+                            argsort_i32_global_pass<GGML_SORT_ORDER_DESC>(x, idx_padded, ncols, ncols_pad, j,
                                                                               k, item_ct1);
                         });
                 } else {
@@ -4035,11 +4006,10 @@ static void argsort_i32_sycl(const T *x, int *dst, const int ncols,
             }
         }
 
-        const size_t total   = (size_t) nrows * (size_t) ncols;
-        const size_t nblocks = (total + block_size - 1) / block_size;
-        stream->parallel_for(sycl::nd_range<1>(sycl::range<1>(nblocks * block_size), sycl::range<1>(block_size)),
-                             [=](sycl::nd_item<1> item_ct1) {
-                                 copy_argsort_indices_unpadded(idx_padded, dst, nrows, ncols, ncols_pad, item_ct1);
+        const size_t ncols_wg = GGML_PAD((size_t) ncols, block_size);
+        stream->parallel_for(sycl::nd_range<2>(sycl::range<2>(nrows, ncols_wg), sycl::range<2>(1, block_size)),
+                             [=](sycl::nd_item<2> item_ct1) {
+                                 copy_argsort_indices_unpadded(idx_padded, dst, ncols, ncols_pad, item_ct1);
                              });
 
         return;
@@ -4099,7 +4069,7 @@ static void argsort_i32_sycl(const T *x, int *dst, const int ncols,
 //                      original column index through.
 // out_vals != nullptr: also emit the k winning values, for a later merge pass.
 // swap01:              emit in the output order the single-pass path uses.
-template<typename T>
+template<typename T, int NDIM>
 static void top_k_scan_merge(
     const T *       src_vals,
     const int32_t * src_map,
@@ -4112,9 +4082,9 @@ static void top_k_scan_merge(
     float *         out_vals,
     int32_t *       out_idx,
     const bool      swap01,
-    const sycl::nd_item<1> & item_ct1
+    const sycl::nd_item<NDIM> & item_ct1
 ) {
-    const int tid = item_ct1.get_local_id(0);
+    const int tid = item_ct1.get_local_id(NDIM - 1);
 
     // The running top-k lives in SLM (shared local memory) rather than a private array:
     // an array indexed by a runtime position cannot be register-allocated, so a private
@@ -4287,11 +4257,11 @@ static void top_k_sycl(
             sycl::local_accessor<int, 1> shared_idx(sycl::range<1>((split_block + 1) * k), cgh);
 
             cgh.parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(nrows * nsplit) * block_dims, block_dims),
-                [=](sycl::nd_item<1> item_ct1) {
-                    const int grp = item_ct1.get_group(0);
-                    const int row = grp / nsplit;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-                    const int part = grp - row * nsplit;
+                sycl::nd_range<2>(sycl::range<2>(nrows, (size_t) nsplit * split_block), sycl::range<2>(1, split_block)),
+                [=](sycl::nd_item<2> item_ct1) {
+                    const int grp = item_ct1.get_group_linear_id();
+                    const int row = item_ct1.get_group(0);
+                    const int part = item_ct1.get_group(1);
 
                     const int begin = part * nchunk;
                     int end = begin + nchunk;
@@ -5609,7 +5579,7 @@ catch (sycl::exception const &exc) {
 static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::half * src1_as_f16, void * dst,
                                    const void ** ptrs_src, void ** ptrs_dst, int64_t ne12, int64_t ne13, int64_t ne23,
                                    size_t nb02, size_t nb03, size_t nb12, size_t nb13, size_t nbd2, size_t nbd3,
-                                   int64_t r2, int64_t r3, const sycl::nd_item<3> & item_ct1) {
+                                   const sycl::uint3 r2_fd, const sycl::uint3 r3_fd, const sycl::nd_item<3> & item_ct1) {
     const int64_t i13 = item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2);
     const int64_t i12 = item_ct1.get_group(1) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
 
@@ -5617,8 +5587,8 @@ static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::h
         return;
     }
 
-    const int64_t i03 = (uint32_t) i13 / (uint32_t) r3;  // NOLINT(custom-sycl-int-div): 32-bit, once per item
-    const int64_t i02 = (uint32_t) i12 / (uint32_t) r2;  // NOLINT(custom-sycl-int-div): 32-bit, once per item
+    const int64_t i03 = fastdiv((uint32_t) i13, r3_fd);
+    const int64_t i02 = fastdiv((uint32_t) i12, r2_fd);
 
     const uint8_t * src0_bytes = reinterpret_cast<const uint8_t *>(src0_as_f16);
     const uint8_t * src1_bytes = reinterpret_cast<const uint8_t *>(src1_as_f16);
@@ -5816,6 +5786,8 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
             ggml_sycl_pool_alloc<matrix_info_t<float>> matrix_info(ctx.host_pool(), 1);
 
             sycl::range<3> block_dims(1, ne12, ne13);
+            const sycl::uint3 r2_fd = init_fastdiv_values(r2);
+            const sycl::uint3 r3_fd = init_fastdiv_values(r3);
             queue->submit([&](sycl::handler & cgh) {
                 const void ** ptrs_src_get = ptrs_src.get();
                 void **       ptrs_dst_get = ptrs_dst.get();
@@ -5823,7 +5795,7 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
                 size_t        nb13_scaled  = src1->type == GGML_TYPE_F16 ? nb13 : s13 * sizeof(sycl::half);
                 cgh.parallel_for(sycl::nd_range<3>(block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
                     k_compute_batched_ptrs(src0_f16, src1_f16, dst_ddf, ptrs_src_get, ptrs_dst_get, ne12, ne13, ne23, nb02,
-                                           nb03, nb12_scaled, nb13_scaled, nbd2, nbd3, r2, r3, item_ct1);
+                                           nb03, nb12_scaled, nb13_scaled, nbd2, nbd3, r2_fd, r3_fd, item_ct1);
                 });
             });
 
@@ -6676,15 +6648,14 @@ static int ggml_sycl_l2_norm_batch_fused(ggml_backend_sycl_context & ctx, ggml_c
 __dpct_inline__ static void k_copy_src1_to_contiguous(
     const char *__restrict__ src1_original, char *__restrict__ src1_contiguous,
     const mmid_row_mapping *__restrict__ row_mapping,
-    int64_t ne11, int64_t ne10, size_t nb11, size_t nb12,
+    const sycl::uint3 ne11_fd, int64_t ne10, size_t nb11, size_t nb12,
     const sycl::nd_item<3> &item_ct1) {
     const int32_t src1_row = item_ct1.get_group(2);
 
     const int32_t iid1 = row_mapping[src1_row].i2;
     const int32_t id   = row_mapping[src1_row].i1;
 
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int64_t i11 = id % (int32_t) ne11;
+    const int64_t i11 = fastmodulo((uint32_t) id, ne11_fd);
     const int64_t i12 = iid1;
 
     const float * src1_row_original = (const float *)(src1_original + i11*nb11 + i12*nb12);
@@ -7257,13 +7228,14 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                 mmid_row_mapping *__restrict dev_row_mapping_get =
                     dev_row_mapping.get();
 
+                const sycl::uint3 ne11_fd = init_fastdiv_values(ne11);
                 cgh.parallel_for(
                     sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                     [=](sycl::nd_item<3> item_ct1) {
                         k_copy_src1_to_contiguous(
                             src1_original, src1_contiguous_get,
                             dev_row_mapping_get,
-                            ne11, ne10, nb11, nb12,
+                            ne11_fd, ne10, nb11, nb12,
                             item_ct1);
                     });
             });
@@ -7960,12 +7932,13 @@ static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, ui
         uint32_t pend[8];
         uint32_t segoff[8];  // start in the plane's bytes of one block
         uint32_t step[8];    // the plane's bytes per block
+        sycl::uint3 step_fd[8];
         int      n;
     } sg = {};
     ggml_sycl_moe_plane p[4];
     const int    n_planes    = ggml_sycl_reorder_planes(type, p);
     const size_t block_bytes = ggml_type_size(type);
-    GGML_ASSERT(n_planes > 0 && slice_bytes % block_bytes == 0 && block_bytes % 2 == 0 && slice_bytes <= UINT32_MAX);
+    GGML_ASSERT(n_planes > 0 && slice_bytes % block_bytes == 0 && block_bytes % 2 == 0 && ggml_sycl_fits_fastdiv(slice_bytes));
     const size_t nblocks = slice_bytes / block_bytes;
     size_t off = 0;
     for (int i = 0; i < n_planes; ++i) {
@@ -7979,6 +7952,7 @@ static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, ui
             sg.pend[sg.n]   = (uint32_t) (off + nblocks * step);
             sg.segoff[sg.n] = (uint32_t) segoff;
             sg.step[sg.n]   = (uint32_t) step;
+            sg.step_fd[sg.n] = init_fastdiv_values(step);
             segoff += p[i].size[k];
             sg.n++;
         }
@@ -7986,6 +7960,7 @@ static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, ui
     }
     GGML_ASSERT(off == slice_bytes);
     const uint32_t block = (uint32_t) block_bytes;
+    const sycl::uint3 block_fd = init_fastdiv_values(block_bytes);
     const size_t   words = slice_bytes / 2;
     SYCL_CHECK(CHECK_TRY_ERROR(stream->parallel_for(sycl::range<2>((size_t) n, words), [=](sycl::id<2> id) {
         const size_t   e    = id[0];
@@ -8000,17 +7975,17 @@ static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, ui
             if (to_planes) {
                 if (o >= sg.pstart[k] && o < sg.pend[k]) {
                     const uint32_t r = o - sg.pstart[k];
-                    const uint32_t w = r % sg.step[k];  // NOLINT(custom-sycl-int-div): 32-bit, once per uploaded word
+                    const sycl::uint2 bw = fast_div_modulo(r, sg.step_fd[k]);
+                    const uint32_t w = bw.y();
                     if (w >= sg.segoff[k] && w < sg.segoff[k] + sg.size[k]) {
-                        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per uploaded word
-                        from = r / sg.step[k] * block + sg.aos[k] + (w - sg.segoff[k]);
+                        from = bw.x() * block + sg.aos[k] + (w - sg.segoff[k]);
                     }
                 }
             } else {
-                const uint32_t ob = o % block;  // NOLINT(custom-sycl-int-div): 32-bit, once per uploaded word
+                const uint32_t ib = fastdiv(o, block_fd);
+                const uint32_t ob = o - ib * block;
                 if (ob >= sg.aos[k] && ob < sg.aos[k] + sg.size[k]) {
-                    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per uploaded word
-                    from = sg.pstart[k] + o / block * sg.step[k] + sg.segoff[k] + (ob - sg.aos[k]);
+                    from = sg.pstart[k] + ib * sg.step[k] + sg.segoff[k] + (ob - sg.aos[k]);
                 }
             }
         }

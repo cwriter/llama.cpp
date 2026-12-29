@@ -10,8 +10,9 @@ static void ssm_scan_f32_group(
         const int src0_nb2, const int src0_nb3, const int src1_nb2, const int src1_nb3,
         const int src2_nb1, const int src2_nb2, const int src3_nb1,
         const int src4_nb2, const int src4_nb3, const int src5_nb2, const int src5_nb3,
-        const int64_t s_off, const int64_t n_head, const int64_t d_head, const int64_t n_group, const int64_t n_tok,
+        const int64_t s_off, const int64_t n_head, const int64_t d_head, const int64_t n_tok,
         const int64_t K,
+        const sycl::uint3 d_head_fd, const sycl::uint3 group_heads_fd,  // heads of a group
         const sycl::nd_item<2> & item) {
 
     const auto sg      = item.get_sub_group();
@@ -20,10 +21,10 @@ static void ssm_scan_f32_group(
     const int warp_idx = item.get_group(1) * c_factor + warp;
     const int seq_idx  = item.get_group(0);
 
-    const int head_idx = warp_idx / d_head;  // NOLINT(custom-sycl-int-div): 32-bit, once per sub-group
-    const int head_off = (warp_idx % d_head) * sizeof(float);  // NOLINT(custom-sycl-int-div): 32-bit, once per sub-group
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
-    const int group_off = (head_idx / (n_head / n_group)) * d_state * sizeof(float);
+    const sycl::uint2 hd = fast_div_modulo((uint32_t) warp_idx, d_head_fd);
+    const int head_idx = hd.x();
+    const int head_off = hd.y() * sizeof(float);
+    const int group_off = fastdiv(head_idx, group_heads_fd) * d_state * sizeof(float);
 
     const float * s0_warp = (const float *) ((const char *) src0 + src6[seq_idx] * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
     const float * x_warp  = (const float *) ((const char *) src1 + (seq_idx * src1_nb3) + (warp_idx * sizeof(float)));
@@ -96,6 +97,8 @@ static void ssm_scan_f32_sycl(
 
     // NOTE: if you change conditions here, be sure to update the corresponding supports_op condition!
     GGML_ASSERT(src3_nb1 == sizeof(float));
+    const sycl::uint3 d_head_fd      = init_fastdiv_values(head_dim);
+    const sycl::uint3 group_heads_fd = init_fastdiv_values(n_head / n_group);
     if (d_state == 128) {
         constexpr int threads   = 128;
         constexpr int num_warps = threads / WARP_SIZE;
@@ -107,7 +110,7 @@ static void ssm_scan_f32_sycl(
                 ssm_scan_f32_group<128 / WARP_SIZE, 128>(
                     src0, src1, src2, src3, src4, src5, src6, dst,
                     src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_off, n_head, head_dim, n_group, n_tok, K, item);
+                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_off, n_head, head_dim, n_tok, K, d_head_fd, group_heads_fd, item);
             });
     } else if (d_state == 256) {
         constexpr int threads   = 256;
@@ -120,7 +123,7 @@ static void ssm_scan_f32_sycl(
                 ssm_scan_f32_group<256 / WARP_SIZE, 256>(
                     src0, src1, src2, src3, src4, src5, src6, dst,
                     src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_off, n_head, head_dim, n_group, n_tok, K, item);
+                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_off, n_head, head_dim, n_tok, K, d_head_fd, group_heads_fd, item);
             });
     } else {
         GGML_ABORT("ssm_scan: unsupported d_state (must be 128 or 256)");

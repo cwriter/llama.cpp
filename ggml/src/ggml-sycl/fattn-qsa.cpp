@@ -64,7 +64,8 @@ static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                  const ggml_tensor * idx) {
     const int64_t n_kv   = fa->src[3]->ne[0];
     const int64_t n_tps  = fa->src[3]->ne[1];
-    const int64_t n_rows = n_tps * fa->src[3]->ne[3];
+    const int64_t n_strm = fa->src[3]->ne[3];
+    const int64_t n_rows = n_tps * n_strm;
     const int64_t width  = idx->ne[0];
     const int64_t n_all  = n_rows * n_kv;
 
@@ -87,15 +88,15 @@ static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * 
         }
     });
     // rows are contiguous in the mask (the chain matcher requires it), so row r is r * n_kv
-    stream->parallel_for(sycl::nd_range<2>(sycl::range<2>(n_rows, ((width + QSA_WG - 1) / QSA_WG) * QSA_WG),
-                                           sycl::range<2>(1, QSA_WG)), [=](sycl::nd_item<2> it) {
-        const int64_t w = (int64_t) it.get_global_id(1);
+    stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(n_strm, n_tps, ((width + QSA_WG - 1) / QSA_WG) * QSA_WG),
+                                           sycl::range<3>(1, 1, QSA_WG)), [=](sycl::nd_item<3> it) {
+        const int64_t w = (int64_t) it.get_global_id(2);
         if (w >= width) {
             return;
         }
-        const int64_t r = (int64_t) it.get_global_id(0);
-        const int64_t s = (uint32_t) r / (uint32_t) n_tps;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-        const int64_t t = r - s * n_tps;
+        const int64_t s = (int64_t) it.get_group(0);
+        const int64_t t = (int64_t) it.get_group(1);
+        const int64_t r = s * n_tps + t;
         const int64_t c = *(const int32_t *) (idx_d + w * sizeof(int32_t) + t * i_nb1 + s * i_nb2);
         if (c < 0 || c >= n_kv) {
             return;
@@ -133,13 +134,11 @@ static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * 
 template <bool MBITS>
 static void k_qsa_bits(const char * idx, const char * mask, uint32_t * bits, int32_t * odd, int64_t n_kv,
                        int64_t n_tps, int64_t width, int64_t words, size_t i_nb1, size_t i_nb2, size_t m_nb1,
-                       size_t m_nb3, const sycl::nd_item<2> & it) {
-    const int64_t w = (int64_t) it.get_global_id(1);
-    // the row is the group id: uniform, split once in 32 bits
-    const int64_t r = (int64_t) it.get_group(0);
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int64_t s = (uint32_t) r / (uint32_t) n_tps;
-    const int64_t t = r - s * n_tps;
+                       size_t m_nb3, const sycl::nd_item<3> & it) {
+    const int64_t w = (int64_t) it.get_global_id(2);
+    const int64_t s = (int64_t) it.get_group(0);
+    const int64_t t = (int64_t) it.get_group(1);
+    const int64_t r = s * n_tps + t;
 
     // the word of the row's bits this pick sets, -1 for none
     auto pick = [&](uint32_t & bit) -> int32_t {
@@ -196,13 +195,12 @@ static void k_qsa_bits(const char * idx, const char * mask, uint32_t * bits, int
 
 // One work-group per tile: OR the rows of the tile, then write the set cells in ascending order
 static void k_qsa_union(const uint32_t * bits, int32_t * ulist, int32_t * ucount, int64_t cap, int64_t n_tps,
-                        int64_t words, int n_tiles, const sycl::nd_item<1> & it) {
+                        int64_t words, const sycl::nd_item<2> & it) {
     const auto wg   = it.get_group();
     const int  lid  = (int) it.get_local_linear_id();
-    const int  tile = (int) it.get_group(0);
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int  s    = tile / n_tiles;
-    const int  t0   = (tile - s * n_tiles) * QSA_UNION_T;
+    const int  tile = (int) it.get_group_linear_id();
+    const int  s    = (int) it.get_group(0);
+    const int  t0   = (int) it.get_group(1) * QSA_UNION_T;
     const int  t1   = (int) sycl::min((int64_t) t0 + QSA_UNION_T, n_tps);
 
     const uint32_t * rows = bits + ((int64_t) s * n_tps + t0) * words;
@@ -236,18 +234,12 @@ static void k_qsa_union(const uint32_t * bits, int32_t * ulist, int32_t * ucount
 }
 
 // Q rows of one tile as scaled f16: row = head-in-group * tile length + token
-static void k_qsa_pack_q(const char * Q, sycl::half * out, int D, int n_rows, int Tt, int t0, int h0, int s,
-                         float scale, size_t q_nb1, size_t q_nb2, size_t q_nb3, const sycl::nd_item<1> & it) {
-    const int64_t e   = (int64_t) it.get_global_id(0) * 4;
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int     row = (uint32_t) it.get_global_id(0) / (uint32_t) (D / 4);
-    if (row >= n_rows) {
-        return;
-    }
-    const int     d   = (int) (e - (int64_t) row * D);
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int     hg  = row / Tt;
-    const int     t   = t0 + row - hg * Tt;
+static void k_qsa_pack_q(const char * Q, sycl::half * out, int t0, int h0, int s,
+                         float scale, size_t q_nb1, size_t q_nb2, size_t q_nb3, const sycl::nd_item<3> & it) {
+    const int64_t e   = (int64_t) it.get_global_linear_id() * 4;
+    const int     d   = (int) it.get_global_id(2) * 4;
+    const int     hg  = (int) it.get_global_id(0);
+    const int     t   = t0 + (int) it.get_global_id(1);
     const float * q   = (const float *) (Q + (size_t) t * q_nb1 + (size_t) (h0 + hg) * q_nb2 + (size_t) s * q_nb3);
     const sycl::float4 v = *(const sycl::float4 *) (q + d) * scale;
     *(sycl::half4 *) (out + e) = v.convert<sycl::half>();
@@ -302,18 +294,10 @@ static __dpct_inline__ void qsa_deq16(const char * row, int f0, sycl::half * out
 // the K rows (then the V rows) of one union chunk as dense f16 [n x D]
 template <int KIND>
 static void k_qsa_gather(const char * K, const char * V, size_t k_nb1, size_t v_nb1, const int32_t * cells,
-                         sycl::half * Kf, sycl::half * Vf, int n_used, int n, int D, const sycl::nd_item<1> & it) {
-    const int64_t e   = (int64_t) it.get_global_id(0);
-    const int     fgs = D / 16;
-    const int64_t per = (int64_t) n * fgs;
-    if (e >= 2 * per) {
-        return;
-    }
-    const bool    isv = e >= per;
-    const int64_t x   = isv ? e - per : e;
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int     i   = (int) ((uint32_t) x / (uint32_t) fgs);
-    const int     f0  = (int) (x - (int64_t) i * fgs) * 16;
+                         sycl::half * Kf, sycl::half * Vf, int n_used, int D, const sycl::nd_item<3> & it) {
+    const bool    isv = it.get_global_id(0) != 0;
+    const int     i   = (int) it.get_global_id(1);
+    const int     f0  = (int) it.get_global_id(2) * 16;
     sycl::half *  out = (isv ? Vf : Kf) + (size_t) i * D + f0;
     if (i >= n_used) {
         ((sycl::half8 *) out)[0] = sycl::half8(0.0f);
@@ -330,13 +314,12 @@ static void k_qsa_gather(const char * K, const char * V, size_t k_nb1, size_t v_
 // ONE_PASS keeps the scores in registers, so KQ and the cell list are read once, not twice.
 template <bool ODD, bool ONE_PASS>
 static void k_qsa_softmax(const float * KQ, sycl::half * S, float * kmax, float * ksum, float * acc,
-                          const int32_t * cells, const uint32_t * bits, const char * mask, int n, int D, int Tt,
+                          const int32_t * cells, const uint32_t * bits, const char * mask, int n, int D,
                           int t0, int s, int64_t n_tps, int64_t words, size_t m_nb1, size_t m_nb3,
-                          const sycl::nd_item<1> & it) {
-    const int lid = (int) it.get_local_id(0);
-    const int row = (int) it.get_group(0);
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int t   = t0 + row % Tt;
+                          const sycl::nd_item<2> & it) {
+    const int lid = (int) it.get_local_id(1);
+    const int row = (int) it.get_group_linear_id();
+    const int t   = t0 + (int) it.get_group(1);
 
     const float *      kq   = KQ + (int64_t) row * n;
     sycl::half *       srow = S + (int64_t) row * n;
@@ -408,18 +391,13 @@ static void k_qsa_softmax(const float * KQ, sycl::half * S, float * kmax, float 
 }
 
 // a row that saw no cell gives 0, as the CPU reference does
-static void k_qsa_normalize(const float * acc, const float * ksum, float * dst, int D, int n_rows, int Tt, int t0,
-                            int h0, int s, int64_t n_tps, int n_head, const sycl::nd_item<1> & it) {
-    const int64_t e   = (int64_t) it.get_global_id(0) * 4;
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int     row = (uint32_t) it.get_global_id(0) / (uint32_t) (D / 4);
-    if (row >= n_rows) {
-        return;
-    }
-    const int     d   = (int) (e - (int64_t) row * D);
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-    const int     hg  = row / Tt;
-    const int     t   = t0 + row - hg * Tt;
+static void k_qsa_normalize(const float * acc, const float * ksum, float * dst, int D, int t0,
+                            int h0, int s, int64_t n_tps, int n_head, const sycl::nd_item<3> & it) {
+    const int64_t e   = (int64_t) it.get_global_linear_id() * 4;
+    const int     d   = (int) it.get_global_id(2) * 4;
+    const int     row = (int) it.get_group_linear_id();
+    const int     hg  = (int) it.get_global_id(0);
+    const int     t   = t0 + (int) it.get_global_id(1);
     const float   sum = ksum[row];
     const float   inv = sum > 0.0f ? 1.0f / sum : 0.0f;
     float *       o   = dst + (((int64_t) s * n_tps + t) * n_head + h0 + hg) * D + d;
@@ -453,14 +431,14 @@ static void qsa_build_bits(dpct::queue_ptr stream, const qsa_union_args & a, uin
     const char *  mask  = a.mask;
     const int64_t n_kv = a.n_kv, n_tps = a.n_tps, width = a.width;
     const size_t  i_nb1 = a.i_nb1, i_nb2 = a.i_nb2, m_nb1 = a.m_nb1, m_nb3 = a.m_nb3;
-    const sycl::nd_range<2> range(sycl::range<2>(n_rows, ((width + QSA_WG - 1) / QSA_WG) * QSA_WG),
-                                  sycl::range<2>(1, QSA_WG));
+    const sycl::nd_range<3> range(sycl::range<3>(a.n_stream, n_tps, ((width + QSA_WG - 1) / QSA_WG) * QSA_WG),
+                                  sycl::range<3>(1, 1, QSA_WG));
     if (a.m_bits) {
-        stream->parallel_for(range, [=](sycl::nd_item<2> it) {
+        stream->parallel_for(range, [=](sycl::nd_item<3> it) {
             k_qsa_bits<true>(idx, mask, bits, odd, n_kv, n_tps, width, words, i_nb1, i_nb2, m_nb1, m_nb3, it);
         });
     } else {
-        stream->parallel_for(range, [=](sycl::nd_item<2> it) {
+        stream->parallel_for(range, [=](sycl::nd_item<3> it) {
             k_qsa_bits<false>(idx, mask, bits, odd, n_kv, n_tps, width, words, i_nb1, i_nb2, m_nb1, m_nb3, it);
         });
     }
@@ -528,8 +506,8 @@ static void qsa_union_fa(ggml_backend_sycl_context & ctx, const qsa_union_args &
     qsa_build_bits(stream, a, bits_p, ucount_p + tiles);
     {
         const int64_t n_tps = a.n_tps;
-        stream->parallel_for(sycl::nd_range<1>((size_t) tiles * QSA_WG, QSA_WG), [=](sycl::nd_item<1> it) {
-            k_qsa_union(bits_p, ulist_p, ucount_p, cap, n_tps, words, n_tiles, it);
+        stream->parallel_for(sycl::nd_range<2>({ (size_t) a.n_stream, (size_t) n_tiles * QSA_WG }, { 1, QSA_WG }), [=](sycl::nd_item<2> it) {
+            k_qsa_union(bits_p, ulist_p, ucount_p, cap, n_tps, words, it);
         });
     }
     std::vector<int32_t> counts((size_t) tiles + 1);
@@ -548,15 +526,16 @@ static void qsa_union_fa(ggml_backend_sycl_context & ctx, const qsa_union_args &
                 const int       rows  = gqa * Tt;
                 const int       u     = counts[s * n_tiles + tile];
                 const int32_t * cells = ulist_p + (int64_t) (s * n_tiles + tile) * cap;
+                // [head of the group][token][four features], a work-group per row
+                const sycl::nd_range<3> by_row({ (size_t) gqa, (size_t) Tt, (size_t) D / 4 }, { 1, 1, (size_t) D / 4 });
 
                 {
                     const char * Q = a.Q;
                     const float  scale = a.scale;
                     const size_t q_nb1 = a.q_nb1, q_nb2 = a.q_nb2, q_nb3 = a.q_nb3;
                     const int64_t n_el = (int64_t) rows * D;
-                    const size_t  gl4  = ((n_el / 4 + QSA_WG - 1) / QSA_WG) * QSA_WG;
-                    stream->parallel_for(sycl::nd_range<1>(gl4, QSA_WG), [=](sycl::nd_item<1> it) {
-                        k_qsa_pack_q(Q, Qf_p, D, rows, Tt, t0, h0, s, scale, q_nb1, q_nb2, q_nb3, it);
+                    stream->parallel_for(by_row, [=](sycl::nd_item<3> it) {
+                        k_qsa_pack_q(Q, Qf_p, t0, h0, s, scale, q_nb1, q_nb2, q_nb3, it);
                     });
                     const size_t gl = ((n_el + QSA_WG - 1) / QSA_WG) * QSA_WG;
                     stream->parallel_for(sycl::nd_range<1>(gl, QSA_WG), [=](sycl::nd_item<1> it) {
@@ -577,10 +556,11 @@ static void qsa_union_fa(ggml_backend_sycl_context & ctx, const qsa_union_args &
                     const int32_t * cj     = cells + j0;
                     {
                         const size_t  k_nb1 = a.k_nb1, v_nb1 = a.v_nb1;
-                        const int64_t items = 2 * (int64_t) n * (D / 16);
-                        stream->parallel_for(sycl::nd_range<1>(((items + QSA_WG - 1) / QSA_WG) * QSA_WG, QSA_WG),
-                                             [=](sycl::nd_item<1> it) {
-                            k_qsa_gather<KIND>(Kh, Vh, k_nb1, v_nb1, cj, Kf_p, Vf_p, n_used, n, D, it);
+                        const size_t  fgs = D / 16;
+                        // n is a multiple of QSA_PAD
+                        stream->parallel_for(sycl::nd_range<3>({ 2, (size_t) n, fgs }, { 1, QSA_PAD, fgs }),
+                                             [=](sycl::nd_item<3> it) {
+                            k_qsa_gather<KIND>(Kh, Vh, k_nb1, v_nb1, cj, Kf_p, Vf_p, n_used, D, it);
                         });
                     }
                     // KQ[i, row] = sum_d Kf[i, d] * Qf[row, d]
@@ -590,12 +570,12 @@ static void qsa_union_fa(ggml_backend_sycl_context & ctx, const qsa_union_args &
                         const char *  mask  = a.mask;
                         const int64_t n_tps = a.n_tps;
                         const size_t  m_nb1 = a.m_nb1, m_nb3 = a.m_nb3;
-                        const sycl::nd_range<1> range((size_t) rows * QSA_WG, QSA_WG);
+                        const sycl::nd_range<2> range({ (size_t) gqa, (size_t) Tt * QSA_WG }, { 1, QSA_WG });
                         // GGML_SYCL_ENABLE_MKL_FA bit 4 keeps the two-pass softmax, as in the dense kernel
                         auto sm = [&](auto odd_c, auto one_pass_c) {
-                            stream->parallel_for(range, [=](sycl::nd_item<1> it) {
+                            stream->parallel_for(range, [=](sycl::nd_item<2> it) {
                                 k_qsa_softmax<decltype(odd_c)::value, decltype(one_pass_c)::value>(
-                                    KQ_p, S_p, kmax_p, ksum_p, acc_p, cj, bits_p, mask, n, D, Tt, t0, s, n_tps, words,
+                                    KQ_p, S_p, kmax_p, ksum_p, acc_p, cj, bits_p, mask, n, D, t0, s, n_tps, words,
                                     m_nb1, m_nb3, it);
                             });
                         };
@@ -614,10 +594,8 @@ static void qsa_union_fa(ggml_backend_sycl_context & ctx, const qsa_union_args &
                     float *       dst    = a.dst;
                     const int64_t n_tps  = a.n_tps;
                     const int     n_head = a.n_head;
-                    const int64_t n_el = (int64_t) rows * D;
-                    stream->parallel_for(sycl::nd_range<1>(((n_el / 4 + QSA_WG - 1) / QSA_WG) * QSA_WG, QSA_WG),
-                                         [=](sycl::nd_item<1> it) {
-                        k_qsa_normalize(acc_p, ksum_p, dst, D, rows, Tt, t0, h0, s, n_tps, n_head, it);
+                    stream->parallel_for(by_row, [=](sycl::nd_item<3> it) {
+                        k_qsa_normalize(acc_p, ksum_p, dst, D, t0, h0, s, n_tps, n_head, it);
                     });
                 }
             }

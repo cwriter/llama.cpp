@@ -6,19 +6,17 @@ constexpr int WKV_BLOCK_SIZE = 64;
 // Helper function for the main kernel
 template <int block_size>
 static void rwkv_wkv6_f32_kernel(
-    const int B, const int T, const int C, const int H,
+    const int n_seq_tokens, const int T, const int C,
     const float* k, const float* v, const float* r,
     const float* tf, const float* td, const float* s,
     float* dst, const sycl::nd_item<3>& item_ct1, float* shared_mem) {
 
     const int tid = item_ct1.get_local_id(2);
-    const int bid = item_ct1.get_group(2);
 
     const int head_size = block_size;
-    const int batch_i = bid / H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-    const int head_i = bid % H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+    const int batch_i = item_ct1.get_group(0);
+    const int head_i = item_ct1.get_group(1);
     const int state_size = C * head_size;
-    const int n_seq_tokens = T / B;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
 
     // Set up shared memory pointers
     float* _k = shared_mem;
@@ -98,19 +96,17 @@ static void rwkv_wkv6_f32_kernel(
 
 template <int block_size>
 static void rwkv_wkv7_f32_kernel(
-    const int B, const int T, const int C, const int H,
+    const int n_seq_tokens, const int T, const int C,
     const float* r, const float* w, const float* k, const float* v,
     const float* a, const float* b, const float* s,
     float* dst, const sycl::nd_item<3>& item_ct1, float* shared_mem) {
 
     const int tid = item_ct1.get_local_id(2);
-    const int bid = item_ct1.get_group(2);
 
     const int head_size = block_size;
-    const int batch_i = bid / H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-    const int head_i = bid % H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+    const int batch_i = item_ct1.get_group(0);
+    const int head_i = item_ct1.get_group(1);
     const int state_size = C * head_size;
-    const int n_seq_tokens = T / B;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
 
     float* _r = shared_mem;
     float* _w = _r + head_size;
@@ -203,7 +199,8 @@ void ggml_sycl_op_rwkv_wkv6(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
     // Calculate execution configuration
     const size_t shared_mem_size = C / H * 4 * sizeof(float); // For k, r, tf, td
     sycl::range<3> block_dims(1, 1, C / H);
-    sycl::range<3> grid_dims(1, 1, B * H);
+    sycl::range<3> grid_dims(B, H, 1);
+    const int n_seq_tokens = T / B;
 
     // Submit kernel
     if (C / H == WKV_BLOCK_SIZE) {
@@ -214,7 +211,7 @@ void ggml_sycl_op_rwkv_wkv6(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
                 sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) {
                     rwkv_wkv6_f32_kernel<WKV_BLOCK_SIZE>(
-                        B, T, C, H, k_d, v_d, r_d, tf_d, td_d, s_d, dst_d,
+                        n_seq_tokens, T, C, k_d, v_d, r_d, tf_d, td_d, s_d, dst_d,
                         item_ct1, (float*)shared_mem_acc.get_multi_ptr<sycl::access::decorated::no>().get()
                     );
                 });
@@ -227,7 +224,7 @@ void ggml_sycl_op_rwkv_wkv6(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
                 sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) {
                     rwkv_wkv6_f32_kernel<WKV_BLOCK_SIZE * 2>(
-                        B, T, C, H, k_d, v_d, r_d, tf_d, td_d, s_d, dst_d,
+                        n_seq_tokens, T, C, k_d, v_d, r_d, tf_d, td_d, s_d, dst_d,
                         item_ct1, (float*)shared_mem_acc.get_multi_ptr<sycl::access::decorated::no>().get()
                     );
                 });
@@ -260,7 +257,8 @@ void ggml_sycl_op_rwkv_wkv7(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
     // Calculate execution configuration
     const size_t shared_mem_size = C / H * 5 * sizeof(float); // For r, w, k, a, b
     sycl::range<3> block_dims(1, 1, C / H);
-    sycl::range<3> grid_dims(1, 1, B * H);
+    sycl::range<3> grid_dims(B, H, 1);
+    const int n_seq_tokens = T / B;
 
     // Submit kernel
     if (C / H == WKV_BLOCK_SIZE) {
@@ -271,7 +269,7 @@ void ggml_sycl_op_rwkv_wkv7(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
                 sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) {
                     rwkv_wkv7_f32_kernel<WKV_BLOCK_SIZE>(
-                        B, T, C, H, r_d, w_d, k_d, v_d, a_d, b_d, s_d, dst_d,
+                        n_seq_tokens, T, C, r_d, w_d, k_d, v_d, a_d, b_d, s_d, dst_d,
                         item_ct1, (float*)shared_mem_acc.get_multi_ptr<sycl::access::decorated::no>().get()
                     );
                 });
@@ -284,7 +282,7 @@ void ggml_sycl_op_rwkv_wkv7(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
                 sycl::nd_range<3>(grid_dims * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) {
                     rwkv_wkv7_f32_kernel<WKV_BLOCK_SIZE * 2>(
-                        B, T, C, H, r_d, w_d, k_d, v_d, a_d, b_d, s_d, dst_d,
+                        n_seq_tokens, T, C, r_d, w_d, k_d, v_d, a_d, b_d, s_d, dst_d,
                         item_ct1, (float*)shared_mem_acc.get_multi_ptr<sycl::access::decorated::no>().get()
                     );
                 });

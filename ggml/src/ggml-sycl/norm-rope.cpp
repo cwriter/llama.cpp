@@ -195,7 +195,6 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
     const void * cidx  = mode == 2 ? tl.sr->src[1]->data : nullptr;
     const bool   i64   = mode == 2 && tl.sr->src[1]->type == GGML_TYPE_I64;
     const float  hs    = 1.0f / sycl::sqrt((float) D);  // fwht.cpp scales by 1/sqrt(n) before the butterflies
-    const int    n_rows = ne1 * ne2;
 
     // the whole row in the registers of one sub-group: no local memory and no barriers
     const auto launch_regs = [&](auto d_c, auto m_c, auto rot_c) {
@@ -302,11 +301,10 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
     ctx.stream()->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> ys(sycl::range<1>(D), cgh);
         sycl::local_accessor<float, 1> zs(sycl::range<1>(D), cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) n_rows * D, D), [=](sycl::nd_item<1> it) {
-            const int t  = (int) it.get_local_id(0);
-            const int r  = (int) it.get_group(0);
-            const int i2 = r / ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-            const int i1 = r - i2 * ne1;
+        cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(ne2, ne1, D), sycl::range<3>(1, 1, D)), [=](sycl::nd_item<3> it) {
+            const int t  = (int) it.get_local_id(2);
+            const int i2 = (int) it.get_group(0);
+            const int i1 = (int) it.get_group(1);
 
             const float v     = xd[i1 * sx1 + i2 * sx2 + t];
             const float sum   = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());

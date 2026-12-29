@@ -74,6 +74,8 @@ static void lightning_indexer_f32_sycl(
     // rows [row0, row0 + LI_F32_MAX_ROWS): a launch of more than INT32_MAX work-items throws
     const int64_t n_launch = std::min(n_rows - row0, LI_F32_MAX_ROWS);
     const int64_t n_blocks = (n_launch + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK;
+    const sycl::uint3 n_stream_fd = init_fastdiv_values(n_stream);
+    const sycl::uint3 nem3_fd     = init_fastdiv_values(nem3);
 
     stream->parallel_for(
         sycl::nd_range<1>(
@@ -89,12 +91,9 @@ static void lightning_indexer_f32_sycl(
 
             // NOLINTNEXTLINE(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
             const int64_t i_bs     = row / n_kv;
-            // NOLINTNEXTLINE(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
-            const int64_t i_kv     = row % n_kv;
-            // NOLINTNEXTLINE(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
-            const int64_t i_batch  = i_bs / n_stream;
-            // NOLINTNEXTLINE(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
-            const int64_t i_stream = i_bs % n_stream;
+            const int64_t i_kv     = row - i_bs * n_kv;
+            const int64_t i_batch  = fastdiv((uint32_t) i_bs, n_stream_fd);
+            const int64_t i_stream = i_bs - i_batch * n_stream;
 
             // load K row slice into registers (row is contiguous, nbk0 == type size)
             const char * k_base = k + i_kv*nbk2 + i_stream*nbk3;
@@ -194,8 +193,7 @@ static void lightning_indexer_f32_sycl(
             }
 
             if (lane == 0) {
-                // NOLINTNEXTLINE(custom-sycl-int-div): once per key
-                const char * m_base = m + i_batch*nbm1 + (i_stream % nem3)*nbm3;
+                const char * m_base = m + i_batch*nbm1 + fastmodulo((uint32_t) i_stream, nem3_fd)*nbm3;
                 // flat-index store: storing through a strided base pointer
                 // hangs/misroutes writes on this stack when n_batch*n_stream > 1
                 const int64_t dst_idx = i_kv + i_batch*(nb1/sizeof(float)) + i_stream*(nb3/sizeof(float));
@@ -272,6 +270,7 @@ static void lightning_indexer_vec_sycl(
 
     constexpr int KEYS_PER_WG = LI_VEC_KEYS * LI_VEC_SG;
     const int n_kv_groups = (n_kv + KEYS_PER_WG - 1) / KEYS_PER_WG;
+    const sycl::uint3 nem3_fd = init_fastdiv_values(nem3);
 
     stream->parallel_for(
         sycl::nd_range<3>(
@@ -334,8 +333,7 @@ static void lightning_indexer_vec_sycl(
 
             const int i_kv = kv0 + lane/2;
             if (lane % 2 == 0 && i_kv < n_kv) {
-                // NOLINTNEXTLINE(custom-sycl-int-div): once per key
-                const char * m_row = m + (size_t) i_batch*nbm1 + (size_t) (i_stream % nem3)*nbm3;
+                const char * m_row = m + (size_t) i_batch*nbm1 + (size_t) fastmodulo((uint32_t) i_stream, nem3_fd)*nbm3;
                 float * dst_row = (float *) (dst + (size_t) i_batch*nb1 + (size_t) i_stream*nb3);
                 dst_row[i_kv] = score + li_mask_val(m_row, i_kv, mbits);
             }
@@ -389,6 +387,7 @@ static void lightning_indexer_xmx_sycl(
 
     // q as f16 [stream][head][token][embd], tokens padded with zeros to whole tiles
     const int n_batch_pad = (n_batch + LI_XMX_TOK - 1) / LI_XMX_TOK * LI_XMX_TOK;
+    const sycl::uint3 nem3_fd = init_fastdiv_values(nem3);
     ggml_sycl_pool_alloc<sycl::half> q_f16(ctx.pool(), (size_t) n_stream * n_head * n_batch_pad * LI_EMBD);
     sycl::half * q16 = q_f16.get();
 
@@ -525,8 +524,7 @@ static void lightning_indexer_xmx_sycl(
                         for (int t = 0; t < LI_XMX_TOK; ++t) {
                             if (t < n_t) {
                                 const size_t i_batch = t0 + t;
-                                // NOLINTNEXTLINE(custom-sycl-int-div): once per key
-                                const char * m_row = m + i_batch*nbm1 + (size_t) (i_stream % nem3)*nbm3;
+                                const char * m_row = m + i_batch*nbm1 + (size_t) fastmodulo((uint32_t) i_stream, nem3_fd)*nbm3;
                                 float * dst_row = (float *) (dst + i_batch*nb1 + (size_t) i_stream*nb3);
                                 dst_row[i_kv] = score[t] + li_mask_val(m_row, i_kv, mbits);
                             }

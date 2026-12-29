@@ -730,6 +730,7 @@ static void dsv4_hc_pre_up_q8_0_sycl(
     const int64_t      nrows = HC * n_embd;
     const int          nblk  = ncols / QK8_0;
     const int          nw    = ncols / 4;
+    const sycl::uint3  nw_fd = init_fastdiv_values(nw);
     const int8_t *     qs    = (const int8_t *) vw;
     const sycl::half * d     = (const sycl::half *) (qs + nrows * ncols);
 
@@ -741,10 +742,11 @@ static void dsv4_hc_pre_up_q8_0_sycl(
         cgh.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(n_wg * wg), sycl::range<1>(wg)),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                // over the words of all tokens, so that the whole work-group takes part
                 for (int iw = item.get_local_id(0); iw < NT * nw; iw += wg) {
-                    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per activation word
-                    const float * lo_w = lo + (iw / nw) * slo1 + 4 * (iw % nw);
-                    sycl::float4 a;
+                    const sycl::uint2  tw   = fast_div_modulo((uint32_t) iw, nw_fd);
+                    const sycl::float4 lo_w = *(const sycl::float4 *) (lo + tw.x() * slo1 + 4 * tw.y());
+                    sycl::float4       a;
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         a[j] = op_silu(act_scale * lo_w[j] + act_bias);

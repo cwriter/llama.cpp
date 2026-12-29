@@ -40,6 +40,7 @@ void ggml_sycl_kv_soa_mark(ggml_tensor * t) {
 // owning cache and any head/row/stream slice of it alike
 static void kv_soa_dequant_f16(const char * __restrict__ vx, sycl::half * __restrict__ y,
                                const int64_t nblk_row, const int64_t ne1, const int64_t total,
+                               const sycl::uint3 nblk_row_fd, const sycl::uint3 ne1_fd,
                                const size_t nb1, const size_t nb2, const int64_t ne0,
                                const sycl::nd_item<1> & item) {
     using A = ggml_sycl_q8_0_access<GGML_SYCL_LAYOUT_SOA_SPAN>;
@@ -48,9 +49,8 @@ static void kv_soa_dequant_f16(const char * __restrict__ vx, sycl::half * __rest
     if (ib >= total) {
         return;
     }
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per block
-    const int64_t slice = (uint32_t) ib / (uint32_t) nblk_row;  // which (i1, i2) row of the view
-    const int64_t i2    = (uint32_t) slice / (uint32_t) ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per block
+    const int64_t slice = fastdiv((uint32_t) ib, nblk_row_fd);  // which (i1, i2) row of the view
+    const int64_t i2    = fastdiv((uint32_t) slice, ne1_fd);
     const int64_t iblk  = ib - slice * nblk_row;     // block index inside that row
     const int64_t i1    = slice - i2 * ne1;
 
@@ -77,8 +77,10 @@ void ggml_sycl_kv_soa_to_fp16(const void * vx, sycl::half * y, int64_t ne0, int6
     constexpr int block = 256;
     const size_t  grid  = (size_t) ((total + block - 1) / block);
 
+    const sycl::uint3 nblk_row_fd = init_fastdiv_values(nblk_row);
+    const sycl::uint3 ne1_fd      = init_fastdiv_values(ne1);
     stream->parallel_for(sycl::nd_range<1>(grid * block, block), [=](sycl::nd_item<1> item) {
-        kv_soa_dequant_f16((const char *) vx, y, nblk_row, ne1, total, nb1, nb2, ne0, item);
+        kv_soa_dequant_f16((const char *) vx, y, nblk_row, ne1, total, nblk_row_fd, ne1_fd, nb1, nb2, ne0, item);
     });
 }
 

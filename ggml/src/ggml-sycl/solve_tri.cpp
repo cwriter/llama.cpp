@@ -6,32 +6,30 @@ template <int n_template, int k_template>
 static void solve_tri_f32_fast(const float * __restrict__ A,
                                const float * __restrict__ B,
                                float * __restrict__ X,
-                               const int64_t ne02, [[maybe_unused]] const int64_t ne03,
                                const int64_t nb02, const int64_t nb03,
                                const int64_t nb12, const int64_t nb13,
                                const int64_t nb2,  const int64_t nb3,
                                const int n_arg, const int k_arg,
-                               const sycl::nd_item<2> & item, float * sA) {
+                               const sycl::nd_item<3> & item, float * sA) {
 
     const int n = n_template == 0 ? n_arg : n_template;
     const int k = k_template == 0 ? k_arg : k_template;
 
-    const int batch_idx = item.get_group(1);
-    const int lane      = item.get_local_id(1) % WARP_SIZE;
-    const int col_idx   = item.get_local_id(0);
+    const int lane    = item.get_local_id(2);
+    const int col_idx = item.get_local_id(1);
 
     if (col_idx >= k) {
         return;
     }
 
-    const int64_t i03 = batch_idx / ne02;  // NOLINT(custom-sycl-int-div): once per work-group
-    const int64_t i02 = batch_idx % ne02;  // NOLINT(custom-sycl-int-div): once per work-group
+    const int64_t i03 = item.get_group(0);
+    const int64_t i02 = item.get_group(1);
 
     const float * A_batch = (const float *) ((const char *) A + i02 * nb02 + i03 * nb03);
     const float * B_batch = (const float *) ((const char *) B + i02 * nb12 + i03 * nb13);
     float *       X_batch = (float *)       ((char *)       X + i02 * nb2  + i03 * nb3);
 
-    const int offset = item.get_local_id(1) + item.get_local_id(0) * item.get_local_range(1);
+    const int offset = lane + col_idx * WARP_SIZE;
 
 #pragma unroll
     for (int i = 0; i < n * n; i += k * WARP_SIZE) {
@@ -145,18 +143,16 @@ inline void ggml_sycl_op_solve_tri(ggml_backend_sycl_context & ctx, ggml_tensor 
     const int64_t nb2  = dst->nb[2];
     const int64_t nb3  = dst->nb[3];
 
-    const int64_t total_batches = ne02 * ne03;
-
     if (n <= 2 * WARP_SIZE && k <= 32) {
         const int smem_size = 2 * WARP_SIZE * 2 * WARP_SIZE;
-        const sycl::range<2> grid(1, total_batches);
-        const sycl::range<2> block(k, WARP_SIZE);
+        const sycl::range<3> grid(ne03, ne02, 1);
+        const sycl::range<3> block(1, k, WARP_SIZE);
         stream->submit([&](sycl::handler & cgh) {
             sycl::local_accessor<float, 1> smem_acc(sycl::range<1>(smem_size), cgh);
             cgh.parallel_for(
-                sycl::nd_range<2>(grid * block, block),
-                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    solve_tri_f32_fast<0, 0>(A_d, B_d, X_d, ne02, ne03,
+                sycl::nd_range<3>(grid * block, block),
+                [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    solve_tri_f32_fast<0, 0>(A_d, B_d, X_d,
                                               nb02, nb03, nb12, nb13, nb2, nb3,
                                               n, k, item, get_pointer(smem_acc));
                 });

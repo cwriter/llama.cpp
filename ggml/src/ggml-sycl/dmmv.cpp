@@ -2714,23 +2714,21 @@ static void dequantize_mul_mat_vec_glu_reorder_esimd(const void * vx, const void
     });
 }
 
-// A dense policy applied to one route of a MUL_MAT_ID: the work-groups of all routes form one 1-D grid, `per`
-// groups a route, and the dense policy sees the group index within its route.
+// A dense policy applied to one route of a MUL_MAT_ID: the work-groups of all routes form one 1-D grid, this
+// route's start at group `first`, and the dense policy sees the group index within its route.
 template <typename P> struct esimd_moe_route_policy {
     P   inner;
-    int per;
+    int first;
 
     ESIMD_INLINE const void * w_a() const { return inner.w_a(); }
     ESIMD_INLINE const void * w_b() const { return inner.w_b(); }
 
-    ESIMD_INLINE int  row_a(int g) const { return inner.row_a(g % per); }  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-    ESIMD_INLINE int  row_b(int g) const { return inner.row_b(g % per); }  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per thread
-    ESIMD_INLINE bool has_b(int g, int nrows) const { return inner.has_b(g % per, nrows); }
+    ESIMD_INLINE int  row_a(int g) const { return inner.row_a(g - first); }
+    ESIMD_INLINE int  row_b(int g) const { return inner.row_b(g - first); }
+    ESIMD_INLINE bool has_b(int g, int nrows) const { return inner.has_b(g - first, nrows); }
 
     ESIMD_INLINE void epilogue(int g, int nrows, float sum_a, float sum_b) const {
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per thread
-        inner.epilogue(g % per, nrows, sum_a, sum_b);
+        inner.epilogue(g - first, nrows, sum_a, sum_b);
     }
 };
 
@@ -2738,7 +2736,6 @@ template <typename P> struct esimd_moe_route_policy {
 // expert slice has the layout of a reordered dense weight of nrows rows, so the dense kernel runs on it
 // unchanged. GLU: gate and up of one row per work-group, fused SwiGLU/GEGLU; otherwise a row pair per work-group.
 // The activation is read as f32, so the q8_1 quantize of the sub-group path is skipped.
-// kernel-lint-scope: call  # an emulated division, once per thread
 template <ggml_type T, bool GLU>
 static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, const float * y_base, const int32_t * ids_dev,
                                      float * dst_base, const int ncols, const int nrows, const int n_experts_used,
@@ -2749,6 +2746,7 @@ static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, cons
     GGML_ASSERT(ncols % QK_K == 0);
     const int    per    = GLU ? nrows : (nrows + 1) / 2;
     const size_t groups = (size_t) n_tokens * n_experts_used * per;
+    const ggml_sycl_esimd::esimd_fastdiv per_fd(per), used_fd(n_experts_used);
     stream->submit([&](sycl::handler & h) {
         sycl::local_accessor<float, 1> lmem(sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE * 2), h);
         h.parallel_for(
@@ -2756,8 +2754,8 @@ static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, cons
                               sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE)),
             [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
                 const int g     = it.get_group(0);
-                const int route = g / per;               // NOLINT(custom-sycl-int-div): once per thread
-                const int token = route / n_experts_used;  // NOLINT(custom-sycl-int-div): once per thread
+                const int route = per_fd.div(g);
+                const int token = used_fd.div(route);
                 const int slot  = route - token * n_experts_used;
                 const int i02   = *(const int32_t *) ((const char *) ids_dev + (size_t) token * ids_token_stride +
                                                      (size_t) slot * sizeof(int32_t));
@@ -2780,11 +2778,11 @@ static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, cons
                 if constexpr (GLU) {
                     const char * wu = (const char *) vx_up + (size_t) i02 * expert_weight_stride;
                     dequantize_mul_mat_vec_reorder_esimd<T>(
-                        esimd_moe_route_policy<esimd_dmmv_glu_policy>{ { wa, wu, dst, glu_op }, per },
+                        esimd_moe_route_policy<esimd_dmmv_glu_policy>{ { wa, wu, dst, glu_op }, route * per },
                         y, ncols, nrows, lmem, it);
                 } else {
                     dequantize_mul_mat_vec_reorder_esimd<T>(
-                        esimd_moe_route_policy<esimd_dmmv_row_pair_policy>{ { wa, dst }, per },
+                        esimd_moe_route_policy<esimd_dmmv_row_pair_policy>{ { wa, dst }, route * per },
                         y, ncols, nrows, lmem, it);
                 }
             });
@@ -4529,14 +4527,13 @@ static void f32_mat_vec_esimd_launch(const TA * a, const float * b, float * dst,
     constexpr int WG = KS * RG;
     const int     n_wg = ceil_div(M, RG);
     stream->parallel_for(
-        sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG), sycl::range<1>(WG)),
-        [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        sycl::nd_range<2>({ (size_t) n_wg * RG, KS }, { RG, KS }),
+        [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
             using namespace sycl::ext::intel::esimd;
             slm_init<WG * sizeof(float)>();
-            const int tid = it.get_local_id(0);
-            // kernel-lint: call  # an emulated division, once per thread
-            const int rg  = tid / KS;
-            const int ks  = tid % KS;
+            const int tid = it.get_local_linear_id();
+            const int rg  = it.get_local_id(0);
+            const int ks  = it.get_local_id(1);
             const int m   = it.get_group(0) * RG + rg;
             const int nch = K / 128;
 
@@ -4615,14 +4612,13 @@ static void f32_mat_vec2_esimd_launch(f32_mv_seg s0, f32_mv_seg s1, const float 
     constexpr int WG = KS * RG;
     const int     n_wg = ceil_div(s0.M + s1.M, RG);
     stream->parallel_for(
-        sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG), sycl::range<1>(WG)),
-        [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        sycl::nd_range<2>({ (size_t) n_wg * RG, KS }, { RG, KS }),
+        [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
             using namespace sycl::ext::intel::esimd;
             slm_init<WG * sizeof(float)>();
-            const int  tid = it.get_local_id(0);
-            // kernel-lint: call  # an emulated division, once per thread
-            const int  rg  = tid / KS;
-            const int  ks  = tid % KS;
+            const int  tid = it.get_local_linear_id();
+            const int  rg  = it.get_local_id(0);
+            const int  ks  = it.get_local_id(1);
             const int  r   = it.get_group(0) * RG + rg;
             const bool in1 = r >= s0.M;
             const int  m   = in1 ? r - s0.M : r;

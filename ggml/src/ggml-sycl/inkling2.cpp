@@ -20,15 +20,19 @@ static void situ_f32_sycl(const float * gate, const float * up, float * dst, con
     const int wg    = 256;
     const int n_col = (ne0 + wg - 1) / wg * wg;
 
+    const sycl::uint3 ne1_fd = init_fastdiv_values(ne1);
+    const sycl::uint3 ne2_fd = init_fastdiv_values(ne2);
     stream->parallel_for(sycl::nd_range<2>(sycl::range<2>(nrows, n_col), sycl::range<2>(1, wg)), [=](sycl::nd_item<2> it) {
         const int i0 = it.get_global_id(1);
         if (i0 >= ne0) {
             return;
         }
         const int row = it.get_global_id(0);
-        const int i1  = row % ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-        const int i2  = (row / ne1) % ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-        const int i3  = row / (ne1 * ne2);  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+        const sycl::uint2 d1 = fast_div_modulo((uint32_t) row, ne1_fd);
+        const sycl::uint2 d2 = fast_div_modulo(d1.x(), ne2_fd);
+        const int i1  = d1.y();
+        const int i2  = d2.y();
+        const int i3  = d2.x();
 
         const float g = gate[i3 * g_s3 + i2 * g_s2 + i1 * g_s1 + i0];
         const float u = up[i3 * u_s3 + i2 * u_s2 + i1 * u_s1 + i0];
@@ -163,9 +167,10 @@ static void short_conv_f32_sycl(const ggml_sycl_short_conv_args a, queue_ptr str
     const int n_runs = (a.Ts + a.run - 1) / a.run;
     const int c_pad  = (a.C + wg - 1) / wg * wg;
 
-    stream->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) a.S * n_runs, c_pad), sycl::range<2>(1, wg)),
-                         [=](sycl::nd_item<2> it) {
-        const int c = it.get_global_id(1);
+    const sycl::uint3 head_fd = init_fastdiv_values(has_dyn ? a.C / a.n_heads : 1);  // channels of a head
+    stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(a.S, n_runs, c_pad), sycl::range<3>(1, 1, wg)),
+                         [=](sycl::nd_item<3> it) {
+        const int c = it.get_global_id(2);
         if (c >= a.C) {
             return;
         }
@@ -178,9 +183,8 @@ static void short_conv_f32_sycl(const ggml_sycl_short_conv_args a, queue_ptr str
             wv[m] = m >= M - K ? a.w[c * K + m - (M - K)] : 0.0f;
         }
 
-        const int r  = it.get_global_id(0);
-        const int s  = r / n_runs;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-        const int t0 = (r - s * n_runs) * a.run;
+        const int s  = it.get_group(0);
+        const int t0 = (int) it.get_group(1) * a.run;
         const int t1 = sycl::min(t0 + a.run, a.Ts);
 
         const float * pc = a.past + c * a.past_s1 + s * a.past_s2;
@@ -194,8 +198,7 @@ static void short_conv_f32_sycl(const ggml_sycl_short_conv_args a, queue_ptr str
             x[m]        = j < 0 ? 0.0f : j < K1 ? pc[j] : xc[(int64_t) (j - K1) * a.C];
         }
 
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
-        const int head = has_dyn ? c / (a.C / a.n_heads) : 0;
+        const int head = has_dyn ? fastdiv((uint32_t) c, head_fd) : 0;
         for (int ts = t0; ts < t1; ++ts) {
             const int64_t t = (int64_t) s * a.Ts + ts;
 

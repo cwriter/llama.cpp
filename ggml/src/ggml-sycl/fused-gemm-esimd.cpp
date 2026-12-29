@@ -1,6 +1,6 @@
 // Slow GPU operations that stay in this file (lint/kernel-lint.py):
 // Rows of a tile are a stride apart, so every field is one gather over the rows, and grids are looked up at data dependent
-// indices; see grouped-gemm-core.hpp. The calls are emulated divisions of the thread index.
+// indices; see grouped-gemm-core.hpp.
 
 #include "fused-gemm-esimd.hpp"
 
@@ -17,6 +17,8 @@ static_assert(GGML_SYCL_GROUPED_GEMM_ESIMD_NW == 8 || GGML_SYCL_GROUPED_GEMM_ESI
               "the dpas widths of Xe-HPG and of Xe2 / Xe-HPC");
 
 #include <sycl/ext/intel/esimd.hpp>
+
+#include "esimd.hpp"
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -1252,7 +1254,6 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq1_m, MR> : grouped_gemm_es
 // T is the dpas operand type, sycl::half or bfloat16: the type B is packed in. A is decoded in half
 // either way and converted for bf16 (see the double rounding note at the conversion). AOS: the weight
 // is in the canonical block layout rather than the reorder (SoA) one. A: the grouped_gemm_arch built for.
-// kernel-lint-scope: call  # emulated divisions of the thread index, once per thread
 template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct grouped_gemm_esimd_kernel {
     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
 
@@ -1265,14 +1266,15 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
     int                       Npad;
     int                       K;
     ggml_sycl_grouped_gemm_rows         dst_rows;
+    ggml_sycl_esimd::esimd_fastdiv      ne1_fd;  // dst_rows.ne1
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         if constexpr (grouped_gemm_built<A>()) {
             run(it);
         }
     }
 
-    ESIMD_INLINE void run(sycl::nd_item<1> it) const {
+    ESIMD_INLINE void run(sycl::nd_item<2> it) const {
         using namespace sycl::ext::intel::esimd;
         constexpr int MR = A::MR;
         constexpr int NW = A::NW;
@@ -1283,10 +1285,8 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
             slm_init<F::slm_bytes>();
         }
 
-        const int mblocks = M / MR;
-        const int gid     = it.get_global_id(0);
-        const int t       = gid / mblocks;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        const int m0      = (gid % mblocks) * MR;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        const int t       = it.get_global_id(0);
+        const int m0      = (int) it.get_global_id(1) * MR;
 
         const ggml_sycl_grouped_gemm_tile tile = tiles[t];
         if (tile.n1 <= tile.n0) {
@@ -1326,9 +1326,10 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
             simd<uint32_t, BN> mo(0, sizeof(mmid_row_mapping));
             simd<int32_t, BN>  i1 = gather<int32_t, BN>(mp, mo, cm);
             i2                    = gather<int32_t, BN>(mp + 1, mo, cm);
-            // once per thread in 32 bits: a 64-bit modulo per column is emulated, and at 20 columns a
+            // i1 % ne1 of all columns at once: a 64-bit modulo per column is emulated, and at 20 columns a
             // tile it cost more than the whole GEMM (7.2 vs 3.1 ms)
-            r1 = i1 % simd<int32_t, BN>((int32_t) dst_rows.ne1);
+            const simd<uint32_t, BN> u1 = i1;
+            r1 = u1 - ne1_fd.template div<BN>(u1) * (uint32_t) dst_rows.ne1;
             if (dst_rows.w) {
                 simd<uint32_t, BN> wo = simd<uint32_t, BN>(i1) * (uint32_t) dst_rows.w_nb1 +
                                         simd<uint32_t, BN>(i2) * (uint32_t) dst_rows.w_nb2;
@@ -1380,7 +1381,6 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
 // range), so one decode feeds NT dpas column tiles. Threads go in groups of GM row blocks with all column tiles
 // of the group together, so concurrent threads share weight rows in L2 instead of streaming the whole weight
 // per column tile.
-// kernel-lint-scope: call  # emulated divisions of the thread index, once per thread
 template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct dense_gemm_esimd_kernel {
     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
 
@@ -1391,16 +1391,18 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
     int          N;
     int          Npad;
     int          K;
+    int          ntiles;  // column tiles of N
     int          GM;
     int          KR;  // K ranges over separate threads; > 1 adds them atomically into a zeroed dst
+    ggml_sycl_esimd::esimd_fastdiv grp_fd, gm_fd, last_fd, kr_fd;  // GM * column tiles, GM, row blocks of the last group, KR
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         if constexpr (grouped_gemm_built<A>()) {
             run(it);
         }
     }
 
-    ESIMD_INLINE void run(sycl::nd_item<1> it) const {
+    ESIMD_INLINE void run(sycl::nd_item<2> it) const {
         using namespace sycl::ext::intel::esimd;
         constexpr int MR  = A::MR;
         constexpr int BNT = NT * A::NW;
@@ -1413,15 +1415,14 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
         }
 
         const int mblocks = M / MR;
-        const int ntiles  = (N + BNT - 1) / BNT;
-        const int gall    = it.get_global_id(0);
-        const int kr      = gall / (mblocks * ntiles);  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        const int gid     = gall - kr * mblocks * ntiles;
-        const int grp     = gid / (GM * ntiles);  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        const int kr      = it.get_global_id(0);
+        const int gid     = it.get_global_id(1);
+        const int grp     = grp_fd.div(gid);
         const int in      = gid - grp * GM * ntiles;
-        const int gm      = GM < mblocks - grp * GM ? GM : mblocks - grp * GM;
-        const int mb      = grp * GM + in % gm;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        const int t       = in / gm;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        const int left    = mblocks - grp * GM;
+        const int gm      = GM < left ? GM : left;
+        const int t       = (GM <= left ? gm_fd : last_fd).div(in);
+        const int mb      = grp * GM + in - t * gm;
         const int m0      = mb * MR;
         const int n0      = t * BNT;
         const int ncols   = BNT < N - n0 ? BNT : N - n0;
@@ -1430,8 +1431,8 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
         const grouped_gemm_esimd::slice<MR, typename A::HW> sl  = { (const uint8_t *) weights, M, bpr, M * bpr, m0,
                                                                     AOS, F::bytes };
         // K range of this thread, in whole stored blocks
-        const int kb_begin = (kr * bpr / KR) * KPB;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        const int kb_end   = ((kr + 1) * bpr / KR) * KPB;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        const int kb_begin = kr_fd.div(kr * bpr) * KPB;
+        const int kb_end   = kr_fd.div((kr + 1) * bpr) * KPB;
 
         grouped_gemm_core<F, T, A, NT, 1, true> core;
         core.init(kb_end - kb_begin);
@@ -1495,13 +1496,14 @@ static void grouped_gemm_esimd_launch(const char *                        src0_d
                                       const ggml_sycl_grouped_gemm_rows & dst_rows,
                                       int64_t                             n_tiles,
                                       dpct::queue_ptr                     stream) {
-    const sycl::nd_range<1> range((size_t) n_tiles * (M / A::MR), 1);
+    const sycl::nd_range<2> range({ (size_t) n_tiles, (size_t) (M / A::MR) }, { 1, 1 });
+    const ggml_sycl_esimd::esimd_fastdiv ne1_fd(std::max<int64_t>(dst_rows.ne1, 1));
     if (ggml_sycl_grouped_gemm_esimd_mode() == 2) {
         stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, GGML_SYCL_GROUPED_GEMM_KSPLIT, T, AOS, A>{
-                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows });
+                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, ne1_fd });
     } else {
         stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, 1, T, AOS, A>{
-                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows });
+                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, ne1_fd });
     }
 }
 
@@ -1608,12 +1610,15 @@ static void dense_gemm_esimd_launch(const char * weights, const T * packed, floa
                                     int gm, int kr, dpct::queue_ptr stream) {
     using A                    = grouped_gemm_arch<ggml_sycl_xmx::xe2, MR>;
     const int               nt = (N + NT * A::NW - 1) / (NT * A::NW);
-    const sycl::nd_range<1> range((size_t) kr * nt * (M / MR), 1);
+    const int               mb = M / MR;
+    const sycl::nd_range<2> range({ (size_t) kr, (size_t) nt * mb }, { 1, 1 });
     if (kr > 1) {
         stream->memset(dst, 0, (size_t) M * N * sizeof(float));
     }
     stream->parallel_for(
-        range, dense_gemm_esimd_kernel<block_q_t, T, AOS, A, NT>{ weights, packed, dst, M, N, Npad, K, gm, kr });
+        range, dense_gemm_esimd_kernel<block_q_t, T, AOS, A, NT>{ weights, packed, dst, M, N, Npad, K, nt, gm, kr,
+                                                                    ggml_sycl_esimd::esimd_fastdiv((uint64_t) gm * nt), ggml_sycl_esimd::esimd_fastdiv(gm),
+                                                                    ggml_sycl_esimd::esimd_fastdiv(mb % gm ? mb % gm : gm), ggml_sycl_esimd::esimd_fastdiv(kr) });
 }
 
 // 32 x 64 tiles (16 x 64 where M is a multiple of 16 but not of 32). A 256-GRF thread takes 4 of the 8 slots of

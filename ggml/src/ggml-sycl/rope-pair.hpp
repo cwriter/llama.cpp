@@ -10,6 +10,7 @@ struct ggml_sycl_rope_pair_params {
     int   n_dims, n_offs, sections[4];
     bool  multi, is_imrope;
     float freq_scale, ext_factor, attn_factor, theta_scale, corr_dims[2];
+    sycl::uint3 sect_fd;  // multi: pairs until the sections repeat
 };
 
 // true if rope is one these kernels take: forward NEOX or multi-section, not vision
@@ -40,6 +41,7 @@ static inline ggml_sycl_rope_pair_params ggml_sycl_rope_pair_init(const ggml_ten
     memcpy(p.sections, (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
     p.multi       = (mode & GGML_ROPE_TYPE_MROPE) != 0;
     p.is_imrope   = mode == GGML_ROPE_TYPE_IMROPE;
+    p.sect_fd     = init_fastdiv_values(p.multi ? std::max(p.sections[0] + p.sections[1] + p.sections[2] + p.sections[3], 1) : 1);
     p.theta_scale = powf(freq_base, -2.0f / p.n_dims);
     ggml_rope_yarn_corr_dims(p.n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), p.corr_dims);
     return p;
@@ -98,9 +100,8 @@ static inline void ggml_sycl_rope_pair_cs(const ggml_sycl_rope_pair_params & p, 
     if (!p.multi) {
         theta_base = pos[i2] * pw;
     } else {
-        const int sect_dims = p.sections[0] + p.sections[1] + p.sections[2] + p.sections[3];
         const int sec_w     = p.sections[1] + p.sections[0];
-        const int sector    = j % sect_dims;
+        const int sector    = fastmodulo((uint32_t) j, p.sect_fd);
         if (p.is_imrope) {
             if (sector % 3 == 1 && sector < 3 * p.sections[1]) {
                 theta_base = pos[i2 + n_pos * 1] * pw;

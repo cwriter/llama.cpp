@@ -17,27 +17,25 @@ template <typename TO, typename I, typename Addend>
 static void set_rows_filled(ggml_backend_sycl_context & ctx, const ggml_tensor * sr, TO * out, float initial,
                             float value, Addend addend) {
     const ggml_tensor * indices = sr->src[1];
-    const int64_t cols = sr->ne[0], rows = sr->ne[1], batches = sr->ne[2] * sr->ne[3];
-    const int64_t ne2 = sr->ne[2], ni = indices->ne[0], ni1 = indices->ne[1], ni2 = indices->ne[2];
+    const int64_t cols = sr->ne[0], rows = sr->ne[1];
+    const int64_t ne2 = sr->ne[2], ne3 = sr->ne[3], ni = indices->ne[0], ni1 = indices->ne[1], ni2 = indices->ne[2];
     const size_t nb0 = indices->nb[0], nb1 = indices->nb[1], nb2 = indices->nb[2];
     const char * ids = static_cast<const char *>(indices->data);
     const size_t words = (rows + 31) / 32;
     constexpr size_t block = 256;
     GGML_ASSERT(rows <= GGML_SYCL_FILL_SET_ROWS_MAX_ROWS);
+    const sycl::uint3 ni1_fd = init_fastdiv_values(ni1);
+    const sycl::uint3 ni2_fd = init_fastdiv_values(ni2);
     ctx.stream()->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<uint32_t, 1> selected(words, cgh);
-        cgh.parallel_for(sycl::nd_range<1>(batches * block, block), [=](sycl::nd_item<1> item) {
+        cgh.parallel_for(sycl::nd_range<2>({ (size_t) ne3, (size_t) ne2 * block }, { 1, block }), [=](sycl::nd_item<2> item) {
             const size_t lane = item.get_local_linear_id();
             const int64_t batch = item.get_group_linear_id();
             for (size_t w = lane; w < words; w += block) {
                 selected[w] = 0;
             }
             sycl::group_barrier(item.get_group());
-            // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per work-group
-            const uint32_t b3     = (uint32_t) batch / (uint32_t) ne2;
-            const uint32_t b2     = (uint32_t) batch - b3 * (uint32_t) ne2;
-            // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per work-group
-            const size_t   offset = (b2 % (uint32_t) ni1) * nb1 + (b3 % (uint32_t) ni2) * nb2;
+            const size_t offset = fastmodulo(item.get_group(1), ni1_fd) * nb1 + fastmodulo(item.get_group(0), ni2_fd) * nb2;
             for (int64_t i = lane; i < ni; i += block) {
                 const int64_t row = *reinterpret_cast<const I *>(ids + offset + i * nb0);
                 if (row >= 0 && row < rows) {

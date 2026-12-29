@@ -41,13 +41,15 @@ static void kernel_roll_fused_i0_i1(
 
     const range<3> global{ g0, g1, g2 };
 
+    const sycl::uint3 ne0_fd = init_fastdiv_values(ne0);
+
     q.submit([&](handler &h) {
         h.parallel_for(global, [=](id<3> idx) {
             const int i3 = (int) idx[0];
             const int i2 = (int) idx[1];
 
             const int fused = (int) idx[2];
-            const int i1 = fused / ne0;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
+            const int i1 = fastdiv((uint32_t) fused, ne0_fd);
             const int i0 = fused - i1 * ne0;  // fused % ne0
 
 

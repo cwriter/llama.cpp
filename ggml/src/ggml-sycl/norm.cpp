@@ -575,7 +575,7 @@ struct l2_batch_ptrs {
 // One stride set shared by the whole batch: the caller only groups tensors whose nb[]
 // all match, so per-tensor state stays two pointers.
 struct l2_batch_strides {
-    int     ne1, ne2;
+    sycl::uint3 ne1_fd, ne2_fd;
     int64_t ss0, ss1, ss2, ss3;
     int64_t ds0, ds1, ds2, ds3;
 };
@@ -587,9 +587,11 @@ static void l2_norm_f32_batch(l2_batch_ptrs p, l2_batch_strides st, const int nc
     const int r   = item_ct1.get_group(2);  // flattened row over ne1*ne2*ne3
     const int tid = item_ct1.get_local_id(2);
 
-    const int i1 = r % st.ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-    const int i2 = (r / st.ne1) % st.ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-    const int i3 = r / (st.ne1 * st.ne2);  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+    const sycl::uint2 d1 = fast_div_modulo((uint32_t) r, st.ne1_fd);
+    const sycl::uint2 d2 = fast_div_modulo(d1.x(), st.ne2_fd);
+    const int i1 = d1.y();
+    const int i2 = d2.y();
+    const int i3 = d2.x();
 
     const float * x   = p.src[t] + i3 * st.ss3 + i2 * st.ss2 + i1 * st.ss1;
     float *       dst = p.dst[t] + i3 * st.ds3 + i2 * st.ds2 + i1 * st.ds1;
@@ -1135,7 +1137,7 @@ void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * d
           float * dx_base = static_cast<      float *>(dst->data);
 
     const int64_t D  = dst->ne[0];
-    const int64_t n1 = dst->ne[1], n2 = dst->ne[2], n3 = dst->ne[3]; (void) n3;
+    const int64_t n1 = dst->ne[1], n2 = dst->ne[2], n3 = dst->ne[3];
     const int64_t N  = ggml_nrows(dst);
     if (D == 0 || N == 0) return;
 
@@ -1167,16 +1169,13 @@ void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * d
         auto l_xg   = sycl::local_accessor<sycl::float2, 1>(sycl::range<1>(nwarps_loc), cgh);
 
         cgh.parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, N) * sycl::range<3>(1, 1, WG),
+            sycl::nd_range<3>(sycl::range<3>(n3, n2, n1 * WG),
                               sycl::range<3>(1, 1, WG)),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                const int row = item_ct1.get_group(2);
-                const int tid = item_ct1.get_local_id(2);
-
-                const int     r1 = row / (int) n1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-                const int64_t i3 = r1 / (int) n2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-                const int64_t i1 = row - r1 * n1;
-                const int64_t i2 = r1 - i3 * n2;
+                const int     tid = item_ct1.get_local_id(2);
+                const int64_t i3  = item_ct1.get_group(0);
+                const int64_t i2  = item_ct1.get_group(1);
+                const int64_t i1  = item_ct1.get_group(2);
 
                 const float *__restrict x_row = x_base + i3 * xs3 + i2 * xs2 + i1 * xs1;
                 const float *__restrict g_row = g_base + i3 * gs3 + i2 * gs2 + i1 * gs1;
@@ -1331,8 +1330,8 @@ void ggml_sycl_l2_norm_batch(ggml_backend_sycl_context & ctx, ggml_tensor ** nod
     const ggml_tensor * d0 = nodes[0];
     const size_t        ts = ggml_type_size(GGML_TYPE_F32);
     l2_batch_strides    st{};
-    st.ne1 = (int) s0->ne[1];
-    st.ne2 = (int) s0->ne[2];
+    st.ne1_fd = init_fastdiv_values(s0->ne[1]);
+    st.ne2_fd = init_fastdiv_values(s0->ne[2]);
     st.ss0 = s0->nb[0] / ts; st.ss1 = s0->nb[1] / ts; st.ss2 = s0->nb[2] / ts; st.ss3 = s0->nb[3] / ts;
     st.ds0 = d0->nb[0] / ts; st.ds1 = d0->nb[1] / ts; st.ds2 = d0->nb[2] / ts; st.ds3 = d0->nb[3] / ts;
 

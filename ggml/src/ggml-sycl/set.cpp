@@ -9,7 +9,7 @@ using namespace sycl;
 // Internal function: perform element-wise set operation for each thread
 inline void set_f32(const float* src, float* dst,
                     const int64_t ne0, const int64_t ne1,
-                    const int64_t ne2, const int64_t ne3,
+                    const int64_t ne2, const int64_t ne3, const sycl::uint3 ne_fd[3],
                     const int64_t nb[3], const int64_t src_nb[3],
                     const int64_t offset_elem,
                     const nd_item<1>& item)
@@ -20,9 +20,9 @@ inline void set_f32(const float* src, float* dst,
 
     // Convert linear index to 4D indices
     // work-item ids are below 2^31
-    const uint32_t row = (uint32_t) idx / (uint32_t) ne0;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
-    const uint32_t plane = row / (uint32_t) ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
-    const size_t i3 = plane / (uint32_t) ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const uint32_t row = fastdiv((uint32_t) idx, ne_fd[0]);
+    const uint32_t plane = fastdiv(row, ne_fd[1]);
+    const size_t i3 = fastdiv(plane, ne_fd[2]);
     const size_t i2 = plane - i3 * ne2;
     const size_t i1 = row - plane * ne1;
     const size_t i0 = idx - row * ne0;
@@ -58,6 +58,7 @@ void ggml_sycl_op_set(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
         stream->memcpy(dst_ptr, src0_ptr, ggml_nbytes(dst));
 
     const int64_t ne[4] = {src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3]};
+    const sycl::uint3 ne_fd[3] = {init_fastdiv_values(ne[0]), init_fastdiv_values(ne[1]), init_fastdiv_values(ne[2])};
     const int64_t src_nb[3] = {src1->nb[1]/sizeof(float), src1->nb[2]/sizeof(float), src1->nb[3]/sizeof(float)};
 
     const size_t total_threads = ne[0]*ne[1]*ne[2]*ne[3];
@@ -68,7 +69,7 @@ void ggml_sycl_op_set(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
         nd_range<1>(range<1>(grid_size), range<1>(SYCL_SET_BLOCK_SIZE)),
         [=](nd_item<1> item) {
             set_f32(src1_ptr, dst_ptr,
-                ne[0], ne[1], ne[2], ne[3],
+                ne[0], ne[1], ne[2], ne[3], ne_fd,
                 nb, src_nb, offset_elem, item); }
     );
 }

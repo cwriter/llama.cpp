@@ -30,9 +30,9 @@
 template <int ElementsPerWI>
 __dpct_inline__ static void quantize_q8_1_impl(const float * __restrict__ x,
                                                sycl::vec<int8_t, ElementsPerWI> & quantized_values, float & d,
-                                               float & sum, const sycl::nd_item<1> & it) {
-    auto subgroup_id = it.get_group(0);
-    auto wi_id       = it.get_local_id(0);
+                                               float & sum, const sycl::nd_item<2> & it) {
+    auto subgroup_id = it.get_group_linear_id();
+    auto wi_id       = it.get_local_id(1);
 
     sycl::vec<float, ElementsPerWI> wi_f32_vals;
 
@@ -61,31 +61,27 @@ __dpct_inline__ static void quantize_q8_1_impl(const float * __restrict__ x,
 
 // No op to control codepath in ggml_sycl_op_mul_mat
 template <int ElementsPerWI> struct no_quantize_q8_1 {
-    void operator()(const float *, void *, int, int, const sycl::nd_item<1> &) const {}
+    void operator()(const float *, void *, int, int, const sycl::nd_item<2> &) const {}
 };
 
 template <int ElementsPerWI> struct quantize_and_reorder_q8_1_soa {
     __dpct_inline__ void operator()(const float * __restrict__ x, void * reordered_q8_tensor, const int kx,
-                                    const int kx_padded, const sycl::nd_item<1> & it) const {
+                                    const int kx_padded, const sycl::nd_item<2> & it) const {
         /*
         Quantizes and reorders the resultant q8 tensor in a per row fashion
         Each sub-group calculates one quant block. i.e. QK8_1 quant values and the d and sum values
     */
-        auto subgroup_id = it.get_group(0);
-        auto wi_id       = it.get_local_id(0);
+        auto row         = it.get_group(0);
+        auto col         = it.get_group(1);
+        auto wi_id       = it.get_local_id(1);
 
         sycl::vec<int8_t, ElementsPerWI> quantized_values;
         float                            d   = 0.0f;
         float                            sum = 0.0f;
         quantize_q8_1_impl<ElementsPerWI>(x, quantized_values, d, sum, it);
 
-        const int num_blocks_per_row = kx / QK8_1;
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
-        auto      row                = subgroup_id / num_blocks_per_row;
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
-        auto      col                = subgroup_id % num_blocks_per_row;
-        auto      row_offset         = row * (kx_padded / QK8_1) * sizeof(block_q8_1);
-        auto      col_offset         = QK8_1 * col + wi_id * ElementsPerWI;
+        auto row_offset = row * (kx_padded / QK8_1) * sizeof(block_q8_1);
+        auto col_offset = QK8_1 * col + wi_id * ElementsPerWI;
 
         auto quant_ptr = (int8_t *) ((char *) reordered_q8_tensor + row_offset + col_offset);
         *reinterpret_cast<sycl::vec<int8_t, ElementsPerWI> *>(quant_ptr) = quantized_values;
@@ -98,15 +94,13 @@ template <int ElementsPerWI> struct quantize_and_reorder_q8_1_soa {
 };
 
 template <int ElementsPerWI> struct quantize_q8_1 {
-    __dpct_inline__ void operator()(const float * __restrict__ x, void * q8_tensor, const int kx, const int kx_padded,
-                                    const sycl::nd_item<1> & it) const {
-        auto subgroup_id = it.get_group(0);
-        auto wi_id       = it.get_local_id(0);
+    __dpct_inline__ void operator()(const float * __restrict__ x, void * q8_tensor, const int /*kx*/, const int kx_padded,
+                                    const sycl::nd_item<2> & it) const {
+        auto row         = it.get_group(0);
+        auto col         = it.get_group(1);
+        auto wi_id       = it.get_local_id(1);
 
-        const int num_blocks_per_row = kx / QK8_1;
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
-        auto      row                = subgroup_id / num_blocks_per_row;
-        const int pitch              = kx_padded / QK8_1;
+        const int pitch = kx_padded / QK8_1;
 
         sycl::vec<int8_t, ElementsPerWI> quantized_values;
         float                            d   = 0.0f;
@@ -114,8 +108,7 @@ template <int ElementsPerWI> struct quantize_q8_1 {
         quantize_q8_1_impl<ElementsPerWI>(x, quantized_values, d, sum, it);
 
         block_q8_1 * quant_ptr = (block_q8_1 *) q8_tensor;
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
-        auto         block_id  = subgroup_id % num_blocks_per_row + row * pitch;
+        auto         block_id  = col + row * pitch;
 
         int8_t * qs                                               = &(quant_ptr[block_id].qs[wi_id * ElementsPerWI]);
         *reinterpret_cast<sycl::vec<int8_t, ElementsPerWI> *>(qs) = quantized_values;
@@ -129,13 +122,12 @@ template <template <int> typename quantize_f>
 void quantize_row_q8_1_sycl(const float * x, void * vy, const int kx, const int ky, const int kx_padded,
                             dpct::queue_ptr stream) {
     static_assert(QK8_1 % WARP_SIZE == 0);
-    auto local_range      = std::size_t(WARP_SIZE);
-    auto num_quant_blocks = ky * (kx / QK8_1);
-    auto global_range     = num_quant_blocks * local_range;
+    const sycl::range<2> local_range(1, WARP_SIZE);
+    const sycl::range<2> global_range(ky, (size_t) (kx / QK8_1) * WARP_SIZE);
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
 
-    stream->parallel_for(sycl::nd_range<1>({ global_range }, { local_range }),
-                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+    stream->parallel_for(sycl::nd_range<2>(global_range, local_range),
+                         [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                              quantize_f<QK8_1 / WARP_SIZE>()(x, vy, kx, kx_padded, it);
                          });
 }

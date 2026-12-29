@@ -175,8 +175,8 @@ static __dpct_inline__ sycl::int4 cpy_unravel(int i, const cpy_dim & ne0, const 
 }
 
 // byte offset of those indices, nb0 is the size of a block of qk values
-static __dpct_inline__ int64_t cpy_offset(const sycl::int4 & i, int qk, int nb0, int nb1, int nb2, int nb3) {
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per block
+template <int qk>
+static __dpct_inline__ int64_t cpy_offset(const sycl::int4 & i, int nb0, int nb1, int nb2, int nb3) {
     return (int64_t) (i.x() / qk) * nb0 + (int64_t) i.y() * nb1 + (int64_t) i.z() * nb2 + (int64_t) i.w() * nb3;
 }
 
@@ -212,10 +212,10 @@ static void cpy_f32_f16(const char * cx, char * cdst, const int ne, const cpy_di
     // determine indices i02/i12, i01/i11, i00/i10 as a function of index i of flattened tensor
     // then combine those indices with the corresponding byte offsets to get the total offsets
     const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
-    const int64_t x_offset = cpy_offset(i0, 1, nb00, nb01, nb02, nb03);
+    const int64_t x_offset = cpy_offset<1>(i0, nb00, nb01, nb02, nb03);
 
     const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
-    const int64_t dst_offset = cpy_offset(i1, 1, nb10, nb11, nb12, nb13);
+    const int64_t dst_offset = cpy_offset<1>(i1, nb10, nb11, nb12, nb13);
 
     cpy_1(cx + x_offset, cdst + dst_offset);
 }
@@ -281,11 +281,11 @@ static void cpy_q_q(const char * cx, char * cdst, const int ne, const cpy_dim ne
     }
 
     const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
-    const int64_t x_offset = cpy_offset(i0, qk, nb00, nb01, nb02, nb03);
+    const int64_t x_offset = cpy_offset<qk>(i0, nb00, nb01, nb02, nb03);
 
 
     const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
-    const int64_t dst_offset = cpy_offset(i1, qk, nb10, nb11, nb12, nb13);
+    const int64_t dst_offset = cpy_offset<qk>(i1, nb10, nb11, nb12, nb13);
 
     cpy_blck_q_q<T>(cx + x_offset, cdst + dst_offset);
 }
@@ -303,10 +303,10 @@ static void cpy_f32_q(const char * cx, char * cdst, const int ne, const cpy_dim 
 
 
     const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
-    const int64_t x_offset = cpy_offset(i0, 1, nb00, nb01, nb02, nb03);
+    const int64_t x_offset = cpy_offset<1>(i0, nb00, nb01, nb02, nb03);
 
     const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
-    const int64_t dst_offset = cpy_offset(i1, qk, nb10, nb11, nb12, nb13);
+    const int64_t dst_offset = cpy_offset<qk>(i1, nb10, nb11, nb12, nb13);
 
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
@@ -323,10 +323,10 @@ static void cpy_q_f32(const char * cx, char * cdst, const int ne, const cpy_dim 
     }
 
     const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
-    const int64_t x_offset = cpy_offset(i0, qk, nb00, nb01, nb02, nb03);
+    const int64_t x_offset = cpy_offset<qk>(i0, nb00, nb01, nb02, nb03);
 
     const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
-    const int64_t dst_offset = cpy_offset(i1, 1, nb10, nb11, nb12, nb13);
+    const int64_t dst_offset = cpy_offset<1>(i1, nb10, nb11, nb12, nb13);
 
     cpy_blck(cx + x_offset, cdst + dst_offset);
 }
@@ -582,12 +582,12 @@ static void cpy_f32_q8_0_soa(const char * cx, char * cdst, const int ne, const c
     }
 
     const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
-    const int64_t x_offset = cpy_offset(i0, 1, nb00, nb01, nb02, nb03);
+    const int64_t x_offset = cpy_offset<1>(i0, nb00, nb01, nb02, nb03);
 
     const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
 
     // nb10 is deliberately unused: the offset within the row is the layout's to decide
-    char * row_base = cdst + cpy_offset(i1, 1, 0, nb11, nb12, nb13);
+    char * row_base = cdst + cpy_offset<1>(i1, 0, nb11, nb12, nb13);
     size_t span_off;
     int    iblk;
     ggml_sycl_q8_0_locate<GGML_SYCL_LAYOUT_SOA_SPAN>(i1.x(), span_off, iblk);
@@ -630,14 +630,14 @@ static void cpy_q8_0_soa_f32(const char * cx, char * cdst, const int ne, const c
     const sycl::int4 i0 = cpy_unravel(i, ne00, ne01, ne02);
 
     // nb00 is deliberately unused, as above
-    const char * row_base = cx + cpy_offset(i0, 1, 0, nb01, nb02, nb03);
+    const char * row_base = cx + cpy_offset<1>(i0, 0, nb01, nb02, nb03);
     size_t       span_off;
     int          iblk;
     ggml_sycl_q8_0_locate<GGML_SYCL_LAYOUT_SOA_SPAN>(i0.x(), span_off, iblk);
     const char * span = row_base + span_off;
 
     const sycl::int4 i1 = cpy_unravel(i, ne10, ne11, ne12);
-    const int64_t dst_offset = cpy_offset(i1, 1, nb10, nb11, nb12, nb13);
+    const int64_t dst_offset = cpy_offset<1>(i1, nb10, nb11, nb12, nb13);
 
     using A = ggml_sycl_q8_0_access<GGML_SYCL_LAYOUT_SOA_SPAN>;
     const sycl::vec<uint32_t, 8> qs    = ggml_sycl_q8_0_soa_load_qs(span, iblk);
@@ -1013,6 +1013,10 @@ static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_
     constexpr int block_size = 256;
     const int64_t grid_size = ceil_div(total_blocks, (int64_t) block_size);
 
+    // both shapes hold whole blocks per row; they can differ
+    const cpy_dim s0(ne00 / qk), s1(ne01), s2(ne02);
+    const cpy_dim d0(ne10 / qk), d1(ne11), d2(ne12);
+
     stream->parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size),
                         // kernel-lint: private  # the quantizers index the values of a block at run time
                         // kernel-lint: spill  # the quantizers index the values of a block at run time
@@ -1022,16 +1026,10 @@ static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_
             return;
         }
 
-        // both shapes hold whole blocks per row
-        const uint32_t sblk = ne00 / qk, dblk = ne10 / qk;
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit block positions, the two shapes can differ
-        const uint32_t s1 = (uint32_t) block_idx / sblk, s2 = s1 / (uint32_t) ne01, s3 = s2 / (uint32_t) ne02;
-        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit block positions, the two shapes can differ
-        const uint32_t d1 = (uint32_t) block_idx / dblk, d2 = d1 / (uint32_t) ne11, d3 = d2 / (uint32_t) ne12;
-        const size_t x_offset = (size_t) ((uint32_t) block_idx - s1 * sblk) * qk * nb00 + (s1 - s2 * (uint32_t) ne01) * nb01 +
-                                (s2 - s3 * (uint32_t) ne02) * nb02 + s3 * nb03;
-        const size_t dst_offset = ((uint32_t) block_idx - d1 * dblk) * nb10 + (d1 - d2 * (uint32_t) ne11) * nb11 +
-                                  (d2 - d3 * (uint32_t) ne12) * nb12 + d3 * nb13;
+        const sycl::int4 i0 = cpy_unravel((int) block_idx, s0, s1, s2);
+        const sycl::int4 i1 = cpy_unravel((int) block_idx, d0, d1, d2);
+        const size_t x_offset   = (size_t) i0.x() * qk * nb00 + i0.y() * nb01 + i0.z() * nb02 + i0.w() * nb03;
+        const size_t dst_offset = i1.x() * nb10 + i1.y() * nb11 + i1.z() * nb12 + i1.w() * nb13;
 
         float xf[qk];
         if (nb00 == sizeof(SrcScalar)) {

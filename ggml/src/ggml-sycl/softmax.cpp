@@ -28,8 +28,8 @@ struct soft_max_params {
     int64_t nb12;
     int64_t nb13;
 
-    int64_t ne12;
-    int64_t ne13;
+    sycl::uint3 ne12_fd;
+    sycl::uint3 ne13_fd;
     float scale;
     float max_bias;
     float m0;
@@ -71,8 +71,8 @@ static void soft_max_f32(const float *         x,
                          item_ct1.get_group_range(1);
 
     const int64_t i11 = i01;
-    const int64_t i12 = (uint32_t) i02 % (uint32_t) p.ne12;
-    const int64_t i13 = (uint32_t) i03 % (uint32_t) p.ne13;
+    const int64_t i12 = fastmodulo((uint32_t) i02, p.ne12_fd);
+    const int64_t i13 = fastmodulo((uint32_t) i03, p.ne13_fd);
 
     x    += int64_t(rowx)*ncols;
     mask += (i11*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
@@ -382,8 +382,8 @@ void ggml_sycl_op_soft_max(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     params.nb11 = nb11;
     params.nb12 = nb12;
     params.nb13 = nb13;
-    params.ne12 = ne12;
-    params.ne13 = ne13;
+    params.ne12_fd = init_fastdiv_values(ne12);
+    params.ne13_fd = init_fastdiv_values(ne13);
     params.scale = scale;
     params.max_bias = max_bias;
     params.m0 = m0;

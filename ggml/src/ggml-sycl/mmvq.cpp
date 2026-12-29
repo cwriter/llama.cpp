@@ -2451,6 +2451,7 @@ void ggml_sycl_build_moe_route_order(
     uint32_t *      active_experts,
     dpct::queue_ptr stream) {
     const uint32_t n_routes = (uint32_t) n_tokens * n_experts_used;
+    const sycl::uint3 used_fd = init_fastdiv_values(n_experts_used);
     constexpr uint32_t block_size = 256;
     const uint32_t global_size = ((n_routes + block_size - 1) / block_size) * block_size;
 
@@ -2464,7 +2465,7 @@ void ggml_sycl_build_moe_route_order(
             if (route >= n_routes) {
                 return;
             }
-            const uint32_t token = route / n_experts_used;  // NOLINT(custom-sycl-int-div): 32-bit, once per route
+            const uint32_t token = fastdiv(route, used_fd);
             const uint32_t slot  = route - token * n_experts_used;
             const int32_t * ids_token = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
             const int32_t expert = ids_token[slot];
@@ -2513,7 +2514,7 @@ void ggml_sycl_build_moe_route_order(
             if (route >= n_routes) {
                 return;
             }
-            const uint32_t token = route / n_experts_used;  // NOLINT(custom-sycl-int-div): 32-bit, once per route
+            const uint32_t token = fastdiv(route, used_fd);
             const uint32_t slot  = route - token * n_experts_used;
             const int32_t * ids_token = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
             const int32_t expert = ids_token[slot];
@@ -2586,6 +2587,7 @@ static void mul_mat_vec_moe_ordered_xmx(
     const int ncols,
     const int nrows,
     const int n_experts_used,
+    const sycl::uint3 used_fd,
     const size_t expert_weight_stride,
     const size_t dst_row_stride,
     const size_t src1_row_stride,
@@ -2623,6 +2625,13 @@ static void mul_mat_vec_moe_ordered_xmx(
         (const typename traits::block_t *) ((const char *) vx_base + (size_t) expert * expert_weight_stride);
     const int blocks_per_row = ncols / traits::qk;
     float sums[tile_m] = {};
+    const auto token_of = [&](uint32_t route) -> uint32_t {
+        if constexpr (experts_used > 0) {
+            return route / experts_used;
+        } else {
+            return fastdiv(route, used_fd);
+        }
+    };
 
     for (uint32_t route_base = begin; route_base < end; route_base += tile_n) {
         const int route_count = sycl::min((uint32_t) tile_n, end - route_base);
@@ -2651,8 +2660,7 @@ static void mul_mat_vec_moe_ordered_xmx(
                 int8_t value = 0;
                 if (route_local < route_count) {
                     const uint32_t route = sorted_routes[route_base + route_local];
-                    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
-                    const uint32_t token = route / (experts_used > 0 ? experts_used : n_experts_used);
+                    const uint32_t token = token_of(route);
                     const uint32_t slot  = route - token * (experts_used > 0 ? experts_used : n_experts_used);
                     const block_q8_1 * y = (const block_q8_1 *) ((const char *) vy_base +
                         (size_t) token * src1_token_stride + (size_t) slot * src1_row_stride);
@@ -2665,8 +2673,7 @@ static void mul_mat_vec_moe_ordered_xmx(
                 float scale = 0.0f;
                 if (route_local < route_count) {
                     const uint32_t route = sorted_routes[route_base + route_local];
-                    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
-                    const uint32_t token = route / (experts_used > 0 ? experts_used : n_experts_used);
+                    const uint32_t token = token_of(route);
                     const uint32_t slot  = route - token * (experts_used > 0 ? experts_used : n_experts_used);
                     const block_q8_1 * y = (const block_q8_1 *) ((const char *) vy_base +
                         (size_t) token * src1_token_stride + (size_t) slot * src1_row_stride);
@@ -2707,8 +2714,7 @@ static void mul_mat_vec_moe_ordered_xmx(
             const int row = row_base + row_local;
             if (row < nrows && route_local < route_count) {
                 const uint32_t route = sorted_routes[route_base + route_local];
-                // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
-                const uint32_t token = route / (experts_used > 0 ? experts_used : n_experts_used);
+                const uint32_t token = token_of(route);
                 const uint32_t slot  = route - token * (experts_used > 0 ? experts_used : n_experts_used);
                 float * dst = (float *) ((char *) dst_base +
                     (size_t) token * dst_token_stride + (size_t) slot * dst_row_stride);
@@ -2733,6 +2739,7 @@ static void launch_mul_mat_vec_moe_ordered_xmx_impl(
     constexpr int tile_n = 16;
     constexpr int tile_k = 32;
     const int block_num_y = (nrows + tile_m - 1) / tile_m;
+    const sycl::uint3 used_fd = init_fastdiv_values(n_experts_used);
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<int8_t, 1> tile_a(tile_m * tile_k, cgh);
         sycl::local_accessor<int8_t, 1> tile_b(tile_k * tile_n, cgh);
@@ -2747,7 +2754,7 @@ static void launch_mul_mat_vec_moe_ordered_xmx_impl(
                     (const typename traits::block_t *) vx_base, vy, dst_base,
                     route_order.expert_offsets, route_order.sorted_routes,
                     route_order.active_experts, route_order.n_active,
-                    ncols, nrows, n_experts_used, expert_weight_stride,
+                    ncols, nrows, n_experts_used, used_fd, expert_weight_stride,
                     dst_row_stride, src1_row_stride, dst_token_stride, src1_token_stride,
                     tile_a, tile_b, scales_a, scales_b, tile_c, item);
             });
@@ -3082,35 +3089,31 @@ static void mul_mat_vec_q_moe(
     const int32_t * __restrict__ ids_dev,
     const int ncols,
     const int nrows,
-    const int block_num_y,
-    const int n_experts_used,
     const int n_tokens,
+    const sycl::uint3 n_tokens_fd,
     const size_t expert_weight_stride,
     const size_t dst_row_stride,
     const size_t src1_row_stride,
     const size_t ids_token_stride,
     const size_t dst_token_stride,
     const size_t src1_token_stride,
-    const sycl::nd_item<1> & item_ct1) {
+    const sycl::nd_item<3> & item_ct1) {
 
     auto sg = item_ct1.get_sub_group();
 
-    const int wg_idx       = item_ct1.get_group(0);
-    const int route_idx    = wg_idx / block_num_y;  // NOLINT(custom-sycl-int-div): 32-bit
-    const int token_all    = route_idx / n_experts_used;  // NOLINT(custom-sycl-int-div): 32-bit
-    const int expert_idx   = route_idx - token_all * n_experts_used;
+    const int token_all    = item_ct1.get_group(0);
+    const int expert_idx   = item_ct1.get_group(1);
+    const int group_y      = item_ct1.get_group(2);
     // weights that share vy and ids_dev are stacked after each other in the grid
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
-    const int mat_idx      = token_all / n_tokens;
+    const int mat_idx      = fastdiv((uint32_t) token_all, n_tokens_fd);
     const int token_idx    = token_all - mat_idx * n_tokens;
-    const int group_y      = wg_idx - route_idx * block_num_y;
 
     // Determine sub-group ID and lane ID within this work-group
-    const int sg_id        = item_ct1.get_local_id(0) / WARP_SIZE;
-    const int lane_id      = item_ct1.get_local_id(0) % WARP_SIZE;
+    const int sg_id        = item_ct1.get_local_id(2) / WARP_SIZE;
+    const int lane_id      = item_ct1.get_local_id(2) % WARP_SIZE;
 
     // Each sub-group calculates exactly 1 matrix row
-    const int row          = (group_y * (item_ct1.get_local_range(0) / WARP_SIZE)) + sg_id;
+    const int row          = (group_y * (item_ct1.get_local_range(2) / WARP_SIZE)) + sg_id;
 
     if (row >= nrows) {
         return;
@@ -3151,7 +3154,7 @@ static void mul_mat_vec_q_moe(
 
     #pragma unroll 4
     for (int i = lane_id / (qi / vdr); i < blocks_per_row; i += blocks_per_warp) {
-        const int ibx = row_offset + i;
+        const int ibx = row_offset + i; // kernel-lint: load8  # a field of the block, read before the inner loop
         const int iby = i * (qk / QK8_1);
 
         for (size_t elem = 0; elem < qi / vdr; elem += WARP_SIZE) {
@@ -3223,17 +3226,17 @@ static void launch_mul_mat_vec_q_moe(
 
     constexpr int rows_per_wg = 8; // Process 8 rows per work-group for high occupancy
     const int block_num_y     = (nrows + rows_per_wg - 1) / rows_per_wg;
-    const int total_wgs       = mats.n_mats * n_tokens * n_experts_used * block_num_y;
 
-    const sycl::range<1> global_range(total_wgs * rows_per_wg * WARP_SIZE);
-    const sycl::range<1> local_range(rows_per_wg * WARP_SIZE);
+    const sycl::range<3> global_range((size_t) mats.n_mats * n_tokens, n_experts_used, (size_t) block_num_y * rows_per_wg * WARP_SIZE);
+    const sycl::range<3> local_range(1, 1, rows_per_wg * WARP_SIZE);
+    const sycl::uint3    n_tokens_fd = init_fastdiv_values(n_tokens);
 
     stream->parallel_for(
-        sycl::nd_range<1>(global_range, local_range),
-        [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+        sycl::nd_range<3>(global_range, local_range),
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             mul_mat_vec_q_moe<qk, qi, block_q_t, vdr, vec_dot_q_sycl>(
                 vx_base0, vx_base1, vx_base2, dst_base0, dst_base1, dst_base2, vy, ids_dev,
-                ncols, nrows, block_num_y, n_experts_used, n_tokens,
+                ncols, nrows, n_tokens, n_tokens_fd,
                 expert_weight_stride, dst_row_stride, src1_row_stride,
                 ids_token_stride, dst_token_stride, src1_token_stride,
                 item_ct1);

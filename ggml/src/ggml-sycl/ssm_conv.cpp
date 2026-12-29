@@ -19,6 +19,8 @@ static __dpct_inline__ void ssm_conv_element(
     int d_conv,
     int d_inner,
     int n_t,
+    const sycl::uint3 d_inner_fd,
+    const sycl::uint3 n_t_fd,
     int src_stride_inner,
     int src_stride_seq,
     int dst_stride_token,
@@ -29,9 +31,8 @@ static __dpct_inline__ void ssm_conv_element(
     // src is token-contiguous per channel, dst is channel-contiguous per token,
     // so indexing token-fastest coalesces the d_conv loads.
     // work-item ids are below 2^31
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
-    const uint32_t row     = static_cast<uint32_t>(idx) / static_cast<uint32_t>(n_t);
-    const int      seq     = row / static_cast<uint32_t>(d_inner);  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const uint32_t row     = fastdiv(static_cast<uint32_t>(idx), n_t_fd);
+    const int      seq     = fastdiv(row, d_inner_fd);
     const int      token   = static_cast<uint32_t>(idx) - row * n_t;
     const int      channel = row - seq * d_inner;
 
@@ -95,6 +96,9 @@ static void kernel_ssm_conv_impl(
     const range<1> global_range(num_work_groups * work_group_size);
     const range<1> local_range(work_group_size);
 
+    const sycl::uint3 d_inner_fd = init_fastdiv_values(d_inner);
+    const sycl::uint3 n_t_fd     = init_fastdiv_values(n_t);
+
     if constexpr (FUSED) {
         q.submit([&](handler &h) {
             h.parallel_for(
@@ -105,7 +109,7 @@ static void kernel_ssm_conv_impl(
                         return;
                     }
 
-                    ssm_conv_element<DC>(idx, src_data, weights, dst_data, d_conv, d_inner, n_t,
+                    ssm_conv_element<DC>(idx, src_data, weights, dst_data, d_conv, d_inner, n_t, d_inner_fd, n_t_fd,
                                          src_stride_inner, src_stride_seq, dst_stride_token,
                                          dst_stride_seq, apply_silu, bias);
                 }
@@ -124,7 +128,7 @@ static void kernel_ssm_conv_impl(
                         return;
                     }
 
-                    ssm_conv_element<DC>(idx, src_data, weights, dst_data, d_conv, d_inner, n_t,
+                    ssm_conv_element<DC>(idx, src_data, weights, dst_data, d_conv, d_inner, n_t, d_inner_fd, n_t_fd,
                                          src_stride_inner, src_stride_seq, dst_stride_token,
                                          dst_stride_seq, false, nullptr);
                 }

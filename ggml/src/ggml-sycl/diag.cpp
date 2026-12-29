@@ -6,7 +6,7 @@
 template <typename T>
 static void diag_kernel(T * __restrict__ dst, const T * __restrict__ src,
                         const int64_t ne0, const int64_t ne1,
-                        const int64_t ne2, const int64_t ne3,
+                        const sycl::uint3 ne0_fd, const sycl::uint3 ne1_fd,
                         const int64_t total_elements,
                         const sycl::nd_item<1> & item) {
     const int64_t i = item.get_global_id(0);
@@ -15,15 +15,12 @@ static void diag_kernel(T * __restrict__ dst, const T * __restrict__ src,
     }
 
     // work-item ids are below 2^31
-    const uint32_t row       = (uint32_t) i / (uint32_t) ne0;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
-    const int64_t  batch_idx = row / (uint32_t) ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
+    const uint32_t row       = fastdiv((uint32_t) i, ne0_fd);
+    const int64_t  batch_idx = fastdiv(row, ne1_fd);
     const int64_t  i0        = i - row * ne0;
     const int64_t  i1        = row - batch_idx * ne1;
 
     dst[i] = i0 == i1 ? src[batch_idx * ne0 + i0] : T(0);
-
-    (void)ne2;
-    (void)ne3;
 }
 
 inline void ggml_sycl_op_diag(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -41,8 +38,8 @@ inline void ggml_sycl_op_diag(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
     const int64_t ne0 = dst->ne[0];
     const int64_t ne1 = dst->ne[1];
-    const int64_t ne2 = dst->ne[2];
-    const int64_t ne3 = dst->ne[3];
+    const sycl::uint3 ne0_fd = init_fastdiv_values(ne0);
+    const sycl::uint3 ne1_fd = init_fastdiv_values(ne1);
     const int64_t n_elems = ggml_nelements(dst);
     const int64_t num_blocks = (n_elems + SYCL_DIAG_BLOCK_SIZE - 1) / SYCL_DIAG_BLOCK_SIZE;
 
@@ -52,7 +49,7 @@ inline void ggml_sycl_op_diag(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         [=](sycl::nd_item<1> item) {
             diag_kernel(static_cast<float *>(dst_d),
                         static_cast<const float *>(src0_d),
-                        ne0, ne1, ne2, ne3, n_elems, item);
+                        ne0, ne1, ne0_fd, ne1_fd, n_elems, item);
         });
 }
 

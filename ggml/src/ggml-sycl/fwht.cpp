@@ -540,6 +540,7 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
         default:  break;
     }
 
+    const sycl::uint3 per_fd = init_fastdiv_values(per);
     ctx.stream()->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> zs(sycl::range<1>(N), cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) rows * N, N), [=](sycl::nd_item<1> it) {
@@ -563,7 +564,7 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                 }
                 const float   d   = amax / ((1 << 7) - 1);
                 const float   id  = d ? 1.0f / d : 0.0f;
-                const int     tok = r / per;  // NOLINT(custom-sycl-int-div): 32-bit, once per block
+                const int     tok = fastdiv((uint32_t) r, per_fd);
                 const int64_t row = host_kv ? tok : i64 ? ((const int64_t *) cidx)[tok] : ((const int32_t *) cidx)[tok];
                 char * blk = cache + (size_t) row * crow + (size_t) (((r - tok * per) * n + t) / QK8_0) * sizeof(block_q8_0);
                 // kernel-lint: store16  # the f16 factor of a q8_0 block of 34 bytes

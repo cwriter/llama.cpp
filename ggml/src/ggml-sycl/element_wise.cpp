@@ -16,11 +16,11 @@
     (ITEM.get_local_range(IDX) * ITEM.get_group(IDX) + ITEM.get_local_id(IDX))
 
 static void acc_f32(const char * x, const char * y, float * dst, const int64_t ne,
-    const int64_t ne0, const int64_t ne1, const int64_t ne2,
     const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
     const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
     const int64_t nb10, const int64_t nb11, const int64_t nb12, const int64_t nb13,
-    const int64_t s11, const int64_t s12, const int64_t s13, const int64_t offset) {
+    const int64_t s11, const int64_t s12, const int64_t s13, const int64_t offset,
+    const sycl::uint3 s_fd[3], const sycl::uint3 ne_fd[3]) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t i = SYCL_LOCAL_ID_CALC(item_ct1, 2);
 
@@ -30,23 +30,23 @@ static void acc_f32(const char * x, const char * y, float * dst, const int64_t n
 
     int64_t src1_idx = i - offset;
 
-    int64_t tmp = src1_idx;
-    const int64_t i13 = tmp / s13;
+    // work-item ids are below 2^31
+    int64_t tmp = sycl::max(src1_idx, (int64_t) 0);
+    const int64_t i13 = fastdiv((uint32_t) tmp, s_fd[2]);
     tmp -= i13 * s13;
-    const int64_t i12 = tmp / s12;
+    const int64_t i12 = fastdiv((uint32_t) tmp, s_fd[1]);
     tmp -= i12 * s12;
-    const int64_t i11 = tmp / s11;
+    const int64_t i11 = fastdiv((uint32_t) tmp, s_fd[0]);
     tmp -= i11 * s11;
     const int64_t i10 = tmp;
 
-    int64_t tmp_dst = i;
-    const int64_t i3 = tmp_dst / (ne2*ne1*ne0);
-    tmp_dst -= i3 * (ne2*ne1*ne0);
-    const int64_t i2 = tmp_dst / (ne1*ne0);
-    tmp_dst -= i2 * (ne1*ne0);
-    const int64_t i1 = tmp_dst / ne0;
-    tmp_dst -= i1 * ne0;
-    const int64_t i0 = tmp_dst;
+    const sycl::uint2 d0 = fast_div_modulo((uint32_t) i, ne_fd[0]);
+    const sycl::uint2 d1 = fast_div_modulo(d0.x(), ne_fd[1]);
+    const sycl::uint2 d2 = fast_div_modulo(d1.x(), ne_fd[2]);
+    const int64_t i0 = d0.y();
+    const int64_t i1 = d1.y();
+    const int64_t i2 = d2.y();
+    const int64_t i3 = d2.x();
 
     float val = *(const float *) (x + i0*nb00 + i1*nb01 + i2*nb02 + i3*nb03);
     if (src1_idx >= 0 && i10 < ne10 && i11 < ne11 && i12 < ne12 && i13 < ne13) {
@@ -435,15 +435,16 @@ static void acc_f32_sycl(const char *x, const char *y, float *dst,
                          const int64_t s1, const int64_t s2, const int64_t s3,
                          const int64_t offset, queue_ptr stream) {
     const int num_blocks = (n_elements + SYCL_ACC_BLOCK_SIZE - 1) / SYCL_ACC_BLOCK_SIZE;
+    const sycl::uint3 s_fd[3]  = { init_fastdiv_values(s1), init_fastdiv_values(s2), init_fastdiv_values(s3) };
+    const sycl::uint3 ne_fd[3] = { init_fastdiv_values(ne0), init_fastdiv_values(ne1), init_fastdiv_values(ne2) };
     stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_ACC_BLOCK_SIZE),
                                            sycl::range<3>(1, 1, SYCL_ACC_BLOCK_SIZE)),
                          [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                             acc_f32(x, y, dst, n_elements,
-                                ne0, ne1, ne2,
                                 nb00, nb01, nb02, nb03,
                                 ne10, ne11, ne12, ne13,
                                 nb10, nb11, nb12, nb13,
-                                s1, s2, s3, offset);
+                                s1, s2, s3, offset, s_fd, ne_fd);
                          });
 }
 
@@ -1115,7 +1116,7 @@ __dpct_inline__ float ggml_sycl_op_swiglu_oai_single(float x, float g, float alp
 
 template <typename T>
 static void swiglu_oai_kernel(const T * x, const T * g, T * dst, const int64_t k,
-                              const int64_t n, const int64_t o0, const int64_t o1,
+                              const int64_t n, const sycl::uint3 n_fd, const int64_t o0, const int64_t o1,
                               float alpha, float limit, sycl::nd_item<3> item_ct1) {
     const int64_t i = int64_t(item_ct1.get_local_range(2)) * item_ct1.get_group(2) + item_ct1.get_local_id(2);
 
@@ -1123,8 +1124,7 @@ static void swiglu_oai_kernel(const T * x, const T * g, T * dst, const int64_t k
         return;
     }
 
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
-    const int64_t row = (uint32_t) i / (uint32_t) n;  // work-item ids are below 2^31
+    const int64_t row = fastdiv((uint32_t) i, n_fd);  // work-item ids are below 2^31
     const int64_t col = i - row * n;
     const int64_t j0  = row * o0 + col;
     const int64_t j1  = row * o1 + col;
@@ -1146,11 +1146,12 @@ static void swiglu_oai_sycl(const T *       x,
                             const float     alpha,
                             const float     limit,
                             dpct::queue_ptr stream) {
+    const sycl::uint3 n_fd = init_fastdiv_values(n);
     const int64_t num_blocks = (k + SYCL_GLU_BLOCK_SIZE - 1) / SYCL_GLU_BLOCK_SIZE;
     stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_GLU_BLOCK_SIZE),
                                            sycl::range<3>(1, 1, SYCL_GLU_BLOCK_SIZE)),
                          [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                             swiglu_oai_kernel(x, g, dst, k, n, o0, o1, alpha, limit, item_ct1);
+                             swiglu_oai_kernel(x, g, dst, k, n, n_fd, o0, o1, alpha, limit, item_ct1);
                          });
 }
 
@@ -1215,6 +1216,7 @@ static void swiglu_clamp_kernel(const T *        gate,
                                 T *              dst,
                                 const int64_t    k,
                                 const int64_t    n,
+                                const sycl::uint3 n_fd,
                                 const int64_t    o0,
                                 const int64_t    o1,
                                 float            limit,
@@ -1225,8 +1227,7 @@ static void swiglu_clamp_kernel(const T *        gate,
         return;
     }
 
-    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
-    const int64_t row = (uint32_t) i / (uint32_t) n;  // work-item ids are below 2^31
+    const int64_t row = fastdiv((uint32_t) i, n_fd);  // work-item ids are below 2^31
     const int64_t col = i - row * n;
     const int64_t j0  = row * o0 + col;
     const int64_t j1  = row * o1 + col;
@@ -1246,11 +1247,12 @@ static void swiglu_clamp_sycl(const T *       gate,
                               const int64_t   o1,
                               float           limit,
                               dpct::queue_ptr stream) {
+    const sycl::uint3 n_fd = init_fastdiv_values(n);
     const int64_t num_blocks = (k + SYCL_GLU_BLOCK_SIZE - 1) / SYCL_GLU_BLOCK_SIZE;
     stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_GLU_BLOCK_SIZE),
                                            sycl::range<3>(1, 1, SYCL_GLU_BLOCK_SIZE)),
                          [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                             swiglu_clamp_kernel(gate, up, dst, k, n, o0, o1, limit, item_ct1);
+                             swiglu_clamp_kernel(gate, up, dst, k, n, n_fd, o0, o1, limit, item_ct1);
                          });
 }
 

@@ -4,6 +4,8 @@
 #include "kv-soa.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
+
+#include "esimd.hpp"
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -64,7 +66,7 @@ struct qsa_dec_args {
     int          n_tps;
     int          n_head_kv;
     int          n_chunks;
-    uint32_t     tps_mp, tps_sh; // init_fastdiv_values(n_tps)
+    ggml_sycl_esimd::esimd_fastdiv tps_fd; // n_tps
     float        scale;
     // K/V in host memory: the windows of their rows, and the stream of the first list
     ggml_sycl_host_kv_window wk, wv;
@@ -78,12 +80,11 @@ static inline int qsa_dec_v_off(int i, int row_bytes) {
 }
 
 template <int D, int G, int R, int KV, bool MBITS>
-// kernel-lint: call  # emulated divisions of the thread index, once per thread
 // kernel-lint: load16  # f16 factors of the key blocks, 34 bytes apart
 struct qsa_dec_attend_kernel {
     qsa_dec_args a;
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
         using namespace sycl::ext::intel::esimd;
         constexpr int NT  = D / 32;
         constexpr int SPT = R / NT;
@@ -97,15 +98,12 @@ struct qsa_dec_attend_kernel {
         constexpr int SLM_SZ = SLM_C + R * 4;
         slm_init<SLM_SZ>();
 
-        const int i     = it.get_local_id(0);
-        int       w     = it.get_group(0);
-        const int chunk = w % a.n_chunks;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        w /= a.n_chunks;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        const int g = w % a.n_head_kv;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        w /= a.n_head_kv;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        const int t = w % a.n_tps;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        const int s = w / a.n_tps;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        const int r = s * a.n_tps + t;
+        const int i     = it.get_local_id(2);
+        const int chunk = it.get_group(2);
+        const int g     = it.get_group(1);
+        const int r     = it.get_group(0);
+        const int s     = a.tps_fd.div(r);
+        const int t     = r - s * a.n_tps;
 
         // q of the G heads, features [32i, 32i+32) per thread, into shared memory as half
 #pragma unroll
@@ -396,10 +394,8 @@ struct qsa_dec_attend_xmx_kernel {
         const int chunk = it.get_group(2);
         const int g     = it.get_group(1);
         const int r     = it.get_group(0);
-        // fastdiv() without its SPMD builtin
-        const uint32_t r_hi = (uint32_t) (((uint64_t) (uint32_t) r * a.tps_mp) >> 32);
-        const int      s    = (r_hi + (uint32_t) r) >> a.tps_sh;
-        const int      t    = r - s * a.n_tps;
+        const int s     = a.tps_fd.div(r);
+        const int t     = r - s * a.n_tps;
 
         // staging: block i of every head, quantized as quantize_row_q8_0 does (round half away
         // from zero with 1/d, the dot scaled by d rounded to f16)
@@ -699,9 +695,9 @@ static void qsa_dec_combine(const float * part, float * dst, int n_rows, int n_h
 
 template <int D, int G, int R, int KV, bool MBITS>
 static void qsa_dec_launch(const qsa_dec_args & a, int n_rows, dpct::queue_ptr stream) {
-    const size_t n_wg = (size_t) n_rows * a.n_head_kv * a.n_chunks;
+    const sycl::nd_range<3> range({ (size_t) n_rows, (size_t) a.n_head_kv, (size_t) a.n_chunks * (D / 32) }, { 1, 1, D / 32 });
     stream->submit([&](sycl::handler & cgh) {
-        cgh.parallel_for(sycl::nd_range<1>(n_wg * (D / 32), D / 32), qsa_dec_attend_kernel<D, G, R, KV, MBITS>{ a });
+        cgh.parallel_for(range, qsa_dec_attend_kernel<D, G, R, KV, MBITS>{ a });
     });
 }
 
@@ -816,9 +812,7 @@ static bool qsa_dec_fa(ggml_backend_sycl_context & ctx, const ggml_tensor * fa, 
     a.width     = (int) idx->ne[0];
     a.n_tps     = (int) Q->ne[1];
     a.n_head_kv = (int) K->ne[2];
-    const sycl::uint3 div_tps = init_fastdiv_values(a.n_tps);
-    a.tps_mp    = div_tps.x();
-    a.tps_sh    = div_tps.y();
+    a.tps_fd    = ggml_sycl_esimd::esimd_fastdiv(a.n_tps);
     // the q8_0 cache runs on the matrix engines (GGML_SYCL_QSA_DECODE_XMX=0: the vector kernel)
     const bool       q8     = K->type == GGML_TYPE_Q8_0;
     const bool       xmx    = q8 && qsa_decode_xmx();

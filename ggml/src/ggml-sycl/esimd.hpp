@@ -46,6 +46,7 @@ struct esimd_fastdiv {
     uint32_t mul;
     uint32_t shift;
 
+    esimd_fastdiv() = default;
     explicit esimd_fastdiv(uint64_t d) {
         const sycl::uint3 v = init_fastdiv_values(d);
         mul   = v.x();
@@ -53,6 +54,13 @@ struct esimd_fastdiv {
     }
 
     ESIMD_INLINE int div(uint32_t n) const { return ((uint32_t) (((uint64_t) n * mul) >> 32) + n) >> shift; }
+
+    template <int N>
+    ESIMD_INLINE sycl::ext::intel::esimd::simd<uint32_t, N> div(sycl::ext::intel::esimd::simd<uint32_t, N> n) const {
+        using namespace sycl::ext::intel::esimd;
+        simd<uint64_t, N> hi = (simd<uint64_t, N>(n) * (uint64_t) mul) >> 32;
+        return (simd<uint32_t, N>(hi) + n) >> shift;
+    }
 };
 
 // build a 32-lane vector whose low 16 lanes are `lo` and high 16 are `hi`

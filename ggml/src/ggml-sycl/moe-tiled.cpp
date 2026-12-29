@@ -45,7 +45,6 @@ using moe_arch = grouped_gemm_xe2;
 // its accumulators to the gate thread through SLM. One thread holding both products' accumulators kept too few
 // registers for loads in flight and ran 1.5x slower than two separate launches, and interleaving the products'
 // k steps in one thread evicted the weight lines from L1 between steps (6.8x slower).
-// kernel-lint: call  # an emulated division of the thread index, once per thread
 // kernel-lint: load1  # dwords per row of the tile, the rows are a stride apart, and grid entries at data dependent indices
 // kernel-lint: load16  # 16-bit fields, one per row of the tile: the rows are a stride apart
 template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
@@ -64,13 +63,13 @@ template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
     int                                 Npad;
     bool                                merged;
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         if constexpr (grouped_gemm_built<moe_arch>()) {
             run(it);
         }
     }
 
-    ESIMD_INLINE void run(sycl::nd_item<1> it) const {
+    ESIMD_INLINE void run(sycl::nd_item<2> it) const {
         using namespace sycl::ext::intel::esimd;
         constexpr int MR = moe_arch::MR;
         constexpr int NW = moe_arch::NW;
@@ -81,11 +80,9 @@ template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
 
         slm_init<SLM_X + X_SIZE>();
 
-        const int q       = it.get_local_id(0); // 0 gate, 1 up
-        const int mblocks = n_ff / MR;
-        const int w       = it.get_group(0);
-        const int t       = w / mblocks;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
-        const int m0      = (w % mblocks) * MR;  // NOLINT(custom-sycl-int-div): 32-bit, once per thread
+        const int q       = it.get_local_id(1); // 0 gate, 1 up
+        const int t       = it.get_group(0);
+        const int m0      = (int) it.get_group(1) * MR;
 
         const ggml_sycl_grouped_gemm_tile tile = tiles[t];
         if (tile.n1 <= tile.n0) {
@@ -249,7 +246,7 @@ static void moe_tiled_run(ggml_backend_sycl_context & ctx, const ggml_tensor * u
 
         moe_visit_type(wu->type, [&](auto tag) {
             using block_q_t = typename decltype(tag)::type;
-            const sycl::nd_range<1> range((size_t) count * (n_ff / moe_arch::MR) * 2, 2);
+            const sycl::nd_range<2> range({ (size_t) count, (size_t) (n_ff / moe_arch::MR) * 2 }, { 1, 2 });
             const auto launch = [&](auto aos) {
                 stream->parallel_for(range, moe_gate_up_kernel<block_q_t, T, decltype(aos)::value>{
                                                 (const char *) wg->data, (const char *) wu->data, wu->nb[2], tiles, xp, ap,

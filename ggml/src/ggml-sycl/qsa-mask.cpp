@@ -443,6 +443,8 @@ static void qsa_top_k_list(ggml_backend_sycl_context & ctx, const ggml_tensor * 
     constexpr int WG = 256;
     // work-item ids are below 2^31, so fastdiv is exact
     const sycl::uint3 div_blk = init_fastdiv_values(n_blk);
+    const sycl::uint3 ne1_fd  = init_fastdiv_values(ne1);
+    const sycl::uint3 ne2_fd  = init_fastdiv_values(ne2);
     ctx.stream()->parallel_for(
         sycl::nd_range<2>(sycl::range<2>(n_rows, ((width + WG - 1) / WG) * WG), sycl::range<2>(1, WG)),
         [=](sycl::nd_item<2> it) {
@@ -450,13 +452,14 @@ static void qsa_top_k_list(ggml_backend_sycl_context & ctx, const ggml_tensor * 
             if (w >= width) {
                 return;
             }
-            // the row is the group id: uniform, split once in 32 bits
-            const uint32_t r  = (uint32_t) it.get_group(0);
-            const uint32_t r1 = r / (uint32_t) ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-            const int64_t  i1 = r - r1 * (uint32_t) ne1;
-            const int64_t  i2 = r1 % (uint32_t) ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-            const int64_t  i3 = r1 / (uint32_t) ne2;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-            int32_t        c  = -1;
+            // the row is the group id, so its position is uniform
+            const uint32_t    r  = (uint32_t) it.get_group(0);
+            const sycl::uint2 r1 = fast_div_modulo(r, ne1_fd);
+            const sycl::uint2 r2 = fast_div_modulo(r1.x(), ne2_fd);
+            const int64_t     i1 = r1.y();
+            const int64_t     i2 = r2.y();
+            const int64_t     i3 = r2.x();
+            int32_t           c  = -1;
             if (w < n_cell) {
                 const sycl::uint2 ik = fast_div_modulo((uint32_t) w, div_blk);
                 const int64_t     i  = ik.x();

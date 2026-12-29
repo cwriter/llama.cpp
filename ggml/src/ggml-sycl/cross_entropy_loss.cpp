@@ -16,8 +16,9 @@ struct cross_entropy_strides {
         s2(t->nb[2] / sizeof(float)),
         s3(t->nb[3] / sizeof(float)) {}
 
-    int64_t row_offset(const int64_t row, const int64_t ne1, const int64_t ne2) const {
-        return (row % ne1) * s1 + ((row / ne1) % ne2) * s2 + (row / (ne1 * ne2)) * s3;
+    // a work-group is a row, its dimensions are (ne3, ne2, ne1)
+    int64_t row_offset(const sycl::nd_item<3> & item) const {
+        return item.get_group(2) * s1 + item.get_group(1) * s2 + item.get_group(0) * s3;
     }
 };
 
@@ -28,18 +29,16 @@ static __dpct_inline__ void cross_entropy_loss_f32_kernel(
         float * __restrict__ row_loss,
         const int nclasses,
         const int nrows,
-        const int64_t ne1,
-        const int64_t ne2,
         const cross_entropy_strides & st_logits,
         const cross_entropy_strides & st_labels,
         float * __restrict__ smem,
         const sycl::nd_item<3> & item) {
 
-    const int row = item.get_group(2);
+    const int row = item.get_group_linear_id();
     const int tid = item.get_local_id(2);
 
-    logits += st_logits.row_offset(row, ne1, ne2) + tid * st_logits.s0;
-    labels += st_labels.row_offset(row, ne1, ne2) + tid * st_labels.s0;
+    logits += st_logits.row_offset(item) + tid * st_logits.s0;
+    labels += st_labels.row_offset(item) + tid * st_labels.s0;
 
     const int64_t step_logits = WARP_SIZE * st_logits.s0;
     const int64_t step_labels = WARP_SIZE * st_labels.s0;
@@ -85,20 +84,17 @@ static __dpct_inline__ void cross_entropy_loss_back_f32_kernel(
         float * __restrict__ dst,
         const int nclasses,
         const int nrows,
-        const int64_t ne1,
-        const int64_t ne2,
         const cross_entropy_strides & st_logits,
         const cross_entropy_strides & st_labels,
         const cross_entropy_strides & st_dst,
         float * __restrict__ smem,
         const sycl::nd_item<3> & item) {
 
-    const int row = item.get_group(2);
     const int tid = item.get_local_id(2);
 
-    logits += st_logits.row_offset(row, ne1, ne2) + tid * st_logits.s0;
-    labels += st_labels.row_offset(row, ne1, ne2) + tid * st_labels.s0;
-    dst    += st_dst.row_offset(row, ne1, ne2) + tid * st_dst.s0;
+    logits += st_logits.row_offset(item) + tid * st_logits.s0;
+    labels += st_labels.row_offset(item) + tid * st_labels.s0;
+    dst    += st_dst.row_offset(item) + tid * st_dst.s0;
 
     const int64_t step_logits = WARP_SIZE * st_logits.s0;
     const int64_t step_labels = WARP_SIZE * st_labels.s0;
@@ -156,6 +152,7 @@ void ggml_sycl_cross_entropy_loss(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int64_t nrows = ggml_nrows(src0);
     const int64_t ne1 = src0->ne[1];
     const int64_t ne2 = src0->ne[2];
+    const int64_t ne3 = src0->ne[3];
 
     const cross_entropy_strides st_logits(src0);
     const cross_entropy_strides st_labels(src1);
@@ -168,7 +165,7 @@ void ggml_sycl_cross_entropy_loss(ggml_backend_sycl_context & ctx, ggml_tensor *
     float * row_loss = row_loss_alloc.get();
 
     const sycl::range<3> block(1, 1, WARP_SIZE);
-    const sycl::range<3> grid(1, 1, nrows);
+    const sycl::range<3> grid(ne3, ne2, ne1);
     const size_t nbytes_shared = (size_t) nclasses * sizeof(float);
     const size_t smpbo = ggml_sycl_info().devices[ctx.device].smpbo;
 
@@ -181,7 +178,7 @@ void ggml_sycl_cross_entropy_loss(ggml_backend_sycl_context & ctx, ggml_tensor *
                     cross_entropy_loss_f32_kernel<true>(
                         logits_d, labels_d, row_loss,
                         (int) nclasses, (int) nrows,
-                        ne1, ne2, st_logits, st_labels,
+                        st_logits, st_labels,
                         get_pointer(smem), item);
                 });
         });
@@ -192,7 +189,7 @@ void ggml_sycl_cross_entropy_loss(ggml_backend_sycl_context & ctx, ggml_tensor *
                 cross_entropy_loss_f32_kernel<false>(
                     logits_d, labels_d, row_loss,
                     (int) nclasses, (int) nrows,
-                    ne1, ne2, st_logits, st_labels,
+                    st_logits, st_labels,
                     nullptr, item);
             });
     }
@@ -223,6 +220,7 @@ void ggml_sycl_cross_entropy_loss_back(ggml_backend_sycl_context & ctx, ggml_ten
     const int64_t nrows = ggml_nrows(src0f);
     const int64_t ne1 = src0f->ne[1];
     const int64_t ne2 = src0f->ne[2];
+    const int64_t ne3 = src0f->ne[3];
 
     const cross_entropy_strides st_logits(src0f);
     const cross_entropy_strides st_labels(src1f);
@@ -234,7 +232,7 @@ void ggml_sycl_cross_entropy_loss_back(ggml_backend_sycl_context & ctx, ggml_ten
     float * dst_d = (float *) dst->data;
 
     const sycl::range<3> block(1, 1, WARP_SIZE);
-    const sycl::range<3> grid(1, 1, nrows);
+    const sycl::range<3> grid(ne3, ne2, ne1);
     const size_t nbytes_shared = (size_t) nclasses * sizeof(float);
     const size_t smpbo = ggml_sycl_info().devices[ctx.device].smpbo;
 
@@ -247,7 +245,7 @@ void ggml_sycl_cross_entropy_loss_back(ggml_backend_sycl_context & ctx, ggml_ten
                     cross_entropy_loss_back_f32_kernel<true>(
                         grad_d, logits_d, labels_d, dst_d,
                         (int) nclasses, (int) nrows,
-                        ne1, ne2, st_logits, st_labels, st_dst,
+                        st_logits, st_labels, st_dst,
                         get_pointer(smem), item);
                 });
         });
@@ -258,7 +256,7 @@ void ggml_sycl_cross_entropy_loss_back(ggml_backend_sycl_context & ctx, ggml_ten
                 cross_entropy_loss_back_f32_kernel<false>(
                     grad_d, logits_d, labels_d, dst_d,
                     (int) nclasses, (int) nrows,
-                    ne1, ne2, st_logits, st_labels, st_dst,
+                    st_logits, st_labels, st_dst,
                     nullptr, item);
             });
     }

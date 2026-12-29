@@ -221,7 +221,8 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
         const int j0_start = stride_j == warp_size ? 0 : ((J/2)/cpy_ne) - ((J/2)/cpy_ne) % (2*stride_j);
         // NOLINTNEXTLINE(custom-sycl-int-div): stride_j is a constant in every call
         const int j0_stop  =                             ((J/2)/cpy_ne) - ((J/2)/cpy_ne) % (1*stride_j);
-        const int stride_i = warp_size / stride_j;  // NOLINT(custom-sycl-int-div): stride_j is a constant in every call
+        // NOLINTNEXTLINE(custom-sycl-int-div): stride_j is a constant in every call
+        const int stride_i = warp_size / stride_j;
 
         if (j0_start == j0_stop) {
             return;
@@ -296,7 +297,8 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
         const int j0_start = stride_j == warp_size ? 0 : (J/cpy_ne) - (J/cpy_ne) % (2*stride_j);
         // NOLINTNEXTLINE(custom-sycl-int-div): stride_j is a constant in every call
         const int j0_stop  =                             (J/cpy_ne) - (J/cpy_ne) % (1*stride_j);
-        const int stride_i = warp_size / stride_j;  // NOLINT(custom-sycl-int-div): stride_j is a constant in every call
+        // NOLINTNEXTLINE(custom-sycl-int-div): stride_j is a constant in every call
+        const int stride_i = warp_size / stride_j;
 
         if (j0_start == j0_stop) {
             return;

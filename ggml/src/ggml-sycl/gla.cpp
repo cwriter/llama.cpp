@@ -10,8 +10,8 @@ static void gated_linear_attn_f32_kernel(const dpct::queue_ptr stream, u_int B, 
     const u_int head_size    = HEAD_SIZE;
     const u_int state_size   = C * head_size;
     const u_int n_seq_tokens = T / B;
-    sycl::range<1> block_dims((C / H));
-    sycl::range<1> grid_dims((B * H));
+    sycl::range<3> block_dims(1, 1, C / H);
+    sycl::range<3> grid_dims(B, H, 1);
     stream->submit([&](sycl::handler & cgh) {
         /* local memory accessors*/
         auto _k  = sycl::local_accessor<float, 1>(sycl::range<1>(head_size), cgh);
@@ -19,12 +19,10 @@ static void gated_linear_attn_f32_kernel(const dpct::queue_ptr stream, u_int B, 
         auto _td = sycl::local_accessor<float, 1>(sycl::range<1>(head_size), cgh);
 
         // kernel-lint: private  # the state row is indexed in a loop; unrolling it only turns the array into spills
-        cgh.parallel_for(sycl::nd_range<1>(grid_dims * block_dims, block_dims), [=](sycl::nd_item<1> item) {
-            u_int tid = item.get_local_id(0);
-            u_int bid = item.get_group(0);
-
-            u_int batch_i = bid / H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
-            u_int head_i  = bid - batch_i * H;
+        cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims), [=](sycl::nd_item<3> item) {
+            u_int tid     = item.get_local_id(2);
+            u_int batch_i = item.get_group(0);
+            u_int head_i  = item.get_group(1);
 
             float state[head_size];
 
