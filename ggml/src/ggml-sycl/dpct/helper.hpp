@@ -1450,6 +1450,7 @@ namespace dpct
             return slice * id.get(2) + pitch * id.get(1) + id.get(0);
         }
 
+        // kernel-lint: allow narrow dpct(::detail)?::dpct_memcpy  # copies a box with arbitrary byte sizes and pitches
         /// copy 3D matrix specified by \p size from 3D matrix specified by \p from_ptr
         /// and \p from_range to another specified by \p to_ptr and \p to_range.
         static inline std::vector<sycl::event>

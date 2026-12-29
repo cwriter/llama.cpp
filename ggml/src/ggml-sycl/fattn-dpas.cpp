@@ -272,6 +272,7 @@ struct fa_dpas_params {
 // KR: K/V rows are read through p.kv_rows; a separate variant so that the kernels without it are unchanged.
 // PIPE (ST 2, 16 rows): load each tile into registers one phase early, so the V loads overlap Q.K and the K loads overlap P.V.
 // PIPE P.V takes whole V blocks: the sub-groups of one block split its key groups and add their O at the end.
+// kernel-lint: allow narrow,single fattn_dpas_kernel<  # a lane loads the blocks of one cache row as dwords, 18 and 34-byte blocks of odd index shifted by 2 bytes; mask cells are f16 per lane
 template <int D, int NR16, int KG, int TC, int ST, bool LG, ggml_type KT, bool KR, bool PIPE>
 static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int RMAX  = 16 * NR16;
@@ -868,6 +869,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
 // F16 K/V decode at head size 128. One sub-group per KV split and per group of up to 16 query heads of one KV head.
 // Each lane keeps one query head and its online softmax, so all heads of the group share each K and V load.
 // S = K Q^T and O^T += V^T P^T by f16 DPAS, f32 softmax and accumulation.
+// kernel-lint: allow single fattn_dpas_f16_decode  # f16 rows with an arbitrary stride, one key per row of the dpas operand
 static void fattn_dpas_f16_decode(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int D    = 128;
     const int     ngrp = (p.G + 15) / 16;
@@ -1129,6 +1131,7 @@ enum fa_pf_rows {
     FA_PF_GATHERED = 2, // row j of the sequence's gathered copy, if kv_rows[j] is a valid row
 };
 
+// kernel-lint: allow narrow,single fattn_dpas_prefill_kernel<  # mask cells: the last tile clamps the key index, so its lanes do not read consecutive cells; block loads of Q made the kernel longer at head sizes 96 and 256
 template <int D, int KR>
 static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int NC  = D / 16;           // 16-dim chunks
@@ -1393,6 +1396,7 @@ static void fattn_dpas_prefill_kernel(const fa_dpas_params p, const int nkvh, co
 
 // Dequantize the listed rows of a q4_0 / q4_1 / q8_0 cache to f16 as [D, n_kv, n_head, n_slices].
 // Rows outside the cache and padding become zeros.
+// kernel-lint: allow narrow,single fattn_dpas_gather_f16<  # the cache row is data dependent and its 18, 20 or 34-byte blocks are 2-byte aligned
 template <ggml_type KT>
 static void fattn_dpas_gather_f16(const ggml_tensor * src, sycl::half * dst, const int32_t * rows, const int64_t n_kv,
                                   const int64_t n_slices, dpct::queue_ptr stream) {

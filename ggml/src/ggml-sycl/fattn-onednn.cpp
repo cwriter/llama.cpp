@@ -143,6 +143,7 @@ using namespace dnnl;
 using namespace dnnl::graph;
 
 // strided src (f16 or f32) -> contiguous f16 [ne0,ne1,ne2,ne3] (ne0 innermost). nb* are BYTE strides.
+// kernel-lint: allow narrow,single cont_to_f16_sycl<  # already 8 values per item in the aligned case; narrow is the fallback for unaligned rows
 template <typename src_t>
 static void cont_to_f16_sycl(const char * src, sycl::half * dst,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,

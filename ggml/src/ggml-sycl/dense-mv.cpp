@@ -197,6 +197,7 @@ struct iq2_xs {
     }
 };
 
+// kernel-lint: allow narrow ggml_sycl_dense_mv::(dequant_)?kernel<  # f16 block scales, 2-byte aligned for an odd block index
 template <typename F, int C, int R, bool GRF256> struct kernel {
     const uint8_t *  w;
     const float *    y;

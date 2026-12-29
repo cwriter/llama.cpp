@@ -379,6 +379,7 @@ static void dispatch_mmvq_ncols(int ncols_dst, const F & launch) {
     }
 }
 
+// kernel-lint: allow narrow,single launch_mul_mat_vec_q(_glu)?<  # canonical 18 to 210-byte blocks are 2-byte aligned: a lane reads the fields of one block; reordered weights take the block-loading kernels
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl, int assert_qk>
 static void launch_mul_mat_vec_q(const void * vx, const void * vy, float * dst,
                                  const int ncols, const int nrows, const int ncols_dst,
@@ -1333,6 +1334,7 @@ static void mul_mat_vec_q4_K_q8_1_sycl_switch_ncols(
 }
 
 
+// kernel-lint: allow narrow,single reorder_mul_mat_vec_[0-9a-zA-Z_]+_sycl(_ncols(_impl)?)?[<(]  # a lane owns one block and reads its fields from separate streams, among them f16 factors and packed 4 and 6-bit scales; table lookups are data dependent
 static void reorder_mul_mat_vec_q4_k_q8_1_sycl(const void * vx, const void * vy, float * dst, const int ncols,
     const int nrows, dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
@@ -1534,6 +1536,7 @@ static void mul_mat_vec_q6_K_q8_1_sycl_switch_ncols(
 
 
 
+// kernel-lint: allow narrow,single (^|[^a-z_])mul_mat_vec_(iq|q)[0-9a-zA-Z_]+_q8_1_sycl(_ncols)?[<(]  # canonical 18 to 210-byte blocks are 2-byte aligned, and the importance types look up 8-byte grid entries at data dependent indices
 static void mul_mat_vec_iq2_xxs_q8_1_sycl(const void *vx, const void *vy,
                                           float *dst, const int ncols,
                                           const int nrows,
@@ -2693,6 +2696,7 @@ static void mul_mat_vec_moe_ordered_xmx(
     }
 }
 
+// kernel-lint: allow narrow,single launch_mul_mat_vec_moe_ordered_xmx_impl<  # row order is data dependent, the f16 factors of a tile are one per row
 template <typename traits, int experts_used>
 static void launch_mul_mat_vec_moe_ordered_xmx_impl(
     const void * vx_base, const void * vy, float * dst_base,
@@ -3138,6 +3142,7 @@ static void mul_mat_vec_q_moe(
     }
 }
 
+// kernel-lint: allow narrow,single launch_mul_mat_vec_q_moe(_ordered_impl)?<  # canonical blocks of an expert, 2-byte aligned; the common types take the ESIMD expert kernels, this is the fallback
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl>
 static void launch_mul_mat_vec_q_moe(
     const void * vx_base, const void * vy, const int32_t * ids_dev,
@@ -3490,6 +3495,7 @@ static void mul_mat_vec_q_moe_reorder_glu(
     }
 }
 
+// kernel-lint: allow narrow,single launch_mul_mat_vec_q_(moe_reorder(_impl|_ordered)|reorder_glu_impl|reorder_multi)<  # fallback of the ESIMD kernels: a lane reads one block's fields from separate streams, f16 factors and packed scales among them
 template <typename reorder_vec_dot_q_sycl, bool has_glu>
 static void launch_mul_mat_vec_q_moe_reorder_impl(
     const void * vx_gate_base, const void * vx_up_base, const void * vy, const int32_t * ids_dev,

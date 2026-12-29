@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include "gla.hpp"
 
+// kernel-lint: allow single gated_linear_attn_f32_kernel<  # one state column per item, read once before the token loop, rows are a head size apart
 template <u_int HEAD_SIZE>
 static void gated_linear_attn_f32_kernel(const dpct::queue_ptr stream, u_int B, u_int T, u_int C, u_int H, float scale,
                                          const float * k, const float * v, const float * r, const float * td,

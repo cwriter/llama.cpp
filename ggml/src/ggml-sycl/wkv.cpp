@@ -179,6 +179,7 @@ static void rwkv_wkv7_f32_kernel(
     }
 }
 
+// kernel-lint: allow single ggml_sycl_op_rwkv_wkv6  # one state column per item, read once before the token loop, rows are a head size apart
 void ggml_sycl_op_rwkv_wkv6(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/6);
     const float* k_d = (const float*)dst->src[0]->data;

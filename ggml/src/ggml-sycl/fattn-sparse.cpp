@@ -232,6 +232,7 @@ static void sparse_fa_gather_rows_soa(sycl::queue * stream,
 
 // n_rows_g >= n_rows: the extra rows are -inf, so a tile kernel that reads a whole ncols1 group
 // past the last query finds nothing visible there.
+// kernel-lint: allow narrow sparse_fa_gather_mask  # an f16 mask cell at a data dependent column
 static void sparse_fa_gather_mask(sycl::queue * stream,
                                   const sycl::half * __restrict__ mask,
                                   sycl::half * __restrict__ mask_g,

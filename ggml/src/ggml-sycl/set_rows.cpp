@@ -149,6 +149,7 @@ struct set_rows_split {
     }
 };
 
+// kernel-lint: allow narrow,single set_rows_sycl_q<  # the destination row is data dependent and the quantizers shared by all types write block fields that are 2-byte aligned; f16 sources start anywhere
 template <typename TIn, typename TIdx, typename blockType, int qk, cpy_kernel_t cpyblck>
 static void set_rows_sycl_q(const char * __restrict__ src0_d,
                             const TIdx * __restrict__ src1_d,
@@ -221,6 +222,7 @@ using quantize_rows_f_t = size_t (*)(const float *, void *, int64_t, int64_t, co
 // Per-row SoA q8_0 write, the layout kv-soa.hpp documents. Same block-per-work-item mapping as
 // set_rows_sycl_q(); only the destination offsets differ: quants pack from the row base, scales
 // follow them in the row's tail.
+// kernel-lint: allow single set_rows_sycl_q8_0_soa  # the 32 source values of one block per lane, already loaded in pairs or fours
 template <typename TIn, typename TIdx>
 static void set_rows_sycl_q8_0_soa(const char * __restrict__ src0_d, const TIdx * __restrict__ src1_d,
                                    char * __restrict__ dst_d,

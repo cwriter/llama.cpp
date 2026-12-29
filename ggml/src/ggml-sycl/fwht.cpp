@@ -87,6 +87,7 @@ static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, co
     }
 }
 
+// kernel-lint: allow narrow launch_fwht(_wide)?<  # rows are block loads; what is left are the per-lane fallback for an f16 row that starts at a 2-byte boundary and the f16 stores
 template <int N, typename T>
 static void launch_fwht(const T * src, float * dst, const int64_t n_rows, const float scale,
                         dpct::queue_ptr stream) {
@@ -303,6 +304,7 @@ static void kronecker_kernel(const T * __restrict__ src,
     }
 }
 
+// kernel-lint: allow single launch_kronecker<  # the 12 or 20 values of a kron block belong to one lane and f16 blocks are only 2-byte aligned
 template <int N, int m, typename T>
 static void launch_kronecker(const T *       src,
                              float *         dst,
@@ -478,6 +480,7 @@ bool ggml_sycl_fwht_set_rows_done(const ggml_cgraph * cgraph, int k) {
     return false;
 }
 
+// kernel-lint: allow narrow,single ggml_sycl_(fwht_set_rows|rms_norm_rope)  # q8_0 cache blocks are 34 bytes with the quants 2 bytes in, each lane writes one block; the single loads are in the SLM fallback for odd row sizes, one element per item
 int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     const int k = fwht_set_rows_match(cgraph, i);
     if (k < 0) {

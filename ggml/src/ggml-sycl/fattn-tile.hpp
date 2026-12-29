@@ -840,6 +840,7 @@ template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool 
 /*
 The total declared local variable size in device function flash_attn_tile exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure.
 */
+// kernel-lint: allow narrow,single flash_attn_tile<  # tile loads widen to the size the head and the template allow; left are canonical 2-byte aligned q8_0 blocks, f16 mask cells and out of range rows, tested per row
 static void flash_attn_tile(const char *  Q,
                             const char *  K,
                             const char *  V,

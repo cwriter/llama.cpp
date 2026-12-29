@@ -232,6 +232,7 @@ template <int D> void fa_xmx_pack_q(sycl::queue & q, const fa_xmx_params p) {
 }
 
 // keys c0 .. c1 - 1 to f16, in the dpas B layout of Q K^T (IS_V false) or P V (IS_V true)
+// kernel-lint: allow narrow,single fa_xmx_unpack_kv<  # 16 cache rows per thread, gathered as dwords because the rows may come from a list; f16 scales sit in 18, 22 or 34-byte blocks
 template <typename block_t, int SPAN, int D, bool IS_V> void fa_xmx_unpack_kv(sycl::queue & q, const fa_xmx_params p, const int bs, const int c0, const int c1) {
     static_assert(D % 32 == 0, "whole blocks a head");
     q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh, (size_t) (c1 - c0 + 15) / 16 }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {

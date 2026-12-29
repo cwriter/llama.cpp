@@ -336,6 +336,7 @@ static void topk_moe_radix_kernel(const float * __restrict__ logits,
 
 // The group must cover the 256 buckets of the radix scan. Past the row width the extra lanes only
 // idle through every sweep, so the group stops there.
+// kernel-lint: allow single launch_topk_moe_radix  # radix passes move one key and index per item to a data dependent slot
 static void launch_topk_moe_radix(ggml_backend_sycl_context & ctx, const float * logits, float * weights,
                                   int32_t * ids, int n_rows, int n_experts, int n_expert_used, float clamp_val,
                                   float scale_val, const topk_moe_config & config) {

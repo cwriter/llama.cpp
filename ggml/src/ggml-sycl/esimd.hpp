@@ -1367,6 +1367,7 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
 
 // KS_MAX bounds the threads that split K for one tile, the launch uses as few as keep every thread to the same
 // number of super-blocks as the busiest one
+// kernel-lint: allow narrow,single xmx_mul_mat_launch_ks<  # f16 block scales, one per row and block, 2-byte aligned for an odd block index
 template <typename HW, typename T, int NC, int KS_MAX, bool FUSED>
 static void xmx_mul_mat_launch_ks(const void *    vx,
                                   const void *    vg,

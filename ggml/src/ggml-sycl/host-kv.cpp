@@ -175,6 +175,7 @@ void ggml_sycl_host_kv_store_rows(const ggml_tensor * dst, const char * rows, qu
     }
 }
 
+// kernel-lint: allow single ggml_sycl_host_kv_fetch  # tags and rows of the listed cells are data dependent, the row copy itself is block loads
 void ggml_sycl_host_kv_fetch(const ggml_tensor * K, const ggml_sycl_host_kv_window & wk, const ggml_tensor * V,
                              const ggml_sycl_host_kv_window & wv, int32_t strm, const ggml_tensor * lists, queue_ptr stream) {
     constexpr int CPT = 4; // cells per thread

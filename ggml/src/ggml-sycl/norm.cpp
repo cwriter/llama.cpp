@@ -738,6 +738,7 @@ void ggml_sycl_op_rms_norm_gate_fused(ggml_backend_sycl_context & ctx, const ggm
 }
 
 // BLOCK: ncols is a multiple of WARP_SIZE and dst is 16 B aligned, so whole sub-groups use block messages
+// kernel-lint: allow narrow,single rms_norm_gate_submit<false  # fallback for rows that are not whole sub-groups of block loads
 template <bool BLOCK, typename TD>
 static void rms_norm_gate_submit(queue_ptr stream, const float * x, const float * w, const float * g, TD * dst,
                                  float eps, bool sigmoid, int ncols, int64_t nrows, int64_t n_wg, int rows_per_wg) {

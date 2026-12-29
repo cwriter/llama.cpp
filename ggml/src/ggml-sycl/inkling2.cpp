@@ -154,6 +154,7 @@ struct ggml_sycl_short_conv_args {
 // one work-item per (channel, run of tokens of one sequence)
 // the last K columns of x stay in registers, right-aligned in M = GGML_SYCL_SHORT_CONV_MAX_K slots with zero weights in front, so K needs no template and the sums keep their order
 // a work-item reads cur at a token before it writes dst there and never again
+// kernel-lint: allow single short_conv_f32_sycl<  # a lane owns one channel and slides over tokens, which are a whole row apart
 template <bool has_dyn, bool has_res>
 static void short_conv_f32_sycl(const ggml_sycl_short_conv_args a, queue_ptr stream) {
     constexpr int M = GGML_SYCL_SHORT_CONV_MAX_K;

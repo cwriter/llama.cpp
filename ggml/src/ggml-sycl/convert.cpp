@@ -26,6 +26,7 @@ static void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ 
     y[iybs + iqs + y_offset] = v.y();
 }
 
+// kernel-lint: allow narrow dequantize_block(_nc)?_sycl<  # a lane expands two values of a packed block of 18 to 34 bytes, 2-byte aligned
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void dequantize_block_sycl(const void *__restrict__ vx,
                                   dst_t *__restrict__ y, const int64_t k,
@@ -168,6 +169,7 @@ static void dequantize_row_q4_0_sycl_reorder(const void *vx, dst_t *y, const int
         });
 }
 
+// kernel-lint: allow narrow dequantize_row_q8_0_sycl_reorder_impl<false  # fallback for tensors or buffers that are not 16-byte aligned
 template <bool WIDE, typename dst_t>
 static void dequantize_row_q8_0_sycl_reorder_impl(const void *vx, dst_t *y, const int64_t k,
                                      dpct::queue_ptr stream) {
@@ -223,6 +225,7 @@ static void dequantize_row_q4_1_sycl(const void *vx, dst_t *y, const int64_t k,
 }
 
 
+// kernel-lint: allow narrow dequantize_row_[a-z0-9_K]+_sycl<  # a lane expands 1 to 8 values: scales and f16 factors of a super-block of 84 to 292 bytes or an 18-byte block, 2-byte aligned, and per-byte table lookups
 template <typename dst_t>
 static void dequantize_row_q4_K_sycl(const void *vx, dst_t *y, const int64_t k,
                                      dpct::queue_ptr stream) {
@@ -480,6 +483,7 @@ static void dequantize_row_iq3_s_sycl(const void *vx, dst_t *y, const int64_t k,
     }
 }
 
+// kernel-lint: allow narrow dequantize_row_(iq4_nl|iq4_xs|mxfp4)_sycl_reorder<  # the quants are dword loads; left are the per-nibble value table lookups and the f16 factor
 template <typename dst_t>
 static void dequantize_row_iq4_nl_sycl_reorder(const void *vx, dst_t *y, const int64_t k,
                                                dpct::queue_ptr stream) {
@@ -512,6 +516,7 @@ static void dequantize_row_q45_1_sycl_reorder(const void * vx, dst_t * y, const 
                          [=](sycl::nd_item<3> item_ct1) { dequantize_block_q45_1_reorder<Block>(vx, y, k, item_ct1); });
 }
 
+// kernel-lint: allow narrow dequantize_row_(iq2_s|iq2_xs|iq3_s|q3_K|q45_1)_sycl_reorder<  # bit-packed scales and f16 factors from separate streams, one byte each per lane, and data dependent sign and grid lookups
 template <typename dst_t>
 static void dequantize_row_iq2_xs_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
     GGML_ASSERT(k % QK_K == 0);
@@ -712,6 +717,7 @@ static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ 
     }
 }
 
+// kernel-lint: allow single convert_unary_nc_sycl<  # fallback for rows that are not whole aligned vectors, the f32 to f16 case has a vector path
 template <typename src_t, typename dst_t>
 static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restrict__ y,
                                   const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
@@ -958,6 +964,7 @@ static void dequantize_run_q6_K_reorder(const void * vx, sycl::half * y, int64_t
 
 // a reordered tensor keeps each field in its own stream over the whole tensor, so a row slice needs
 // the block offset and the total block count; only the layouts listed here can be sliced. nr == 0 only asks
+// kernel-lint: allow narrow ggml_sycl_dequant_rows_to_f16  # one f16 factor per block and lane, the quants are vectors
 bool ggml_sycl_dequant_rows_to_f16(ggml_tensor * dst, const void * src0_dd, int64_t r0, int64_t nr, sycl::half * y,
                                    dpct::queue_ptr stream) {
     const ggml_tensor * src0 = dst->src[0];

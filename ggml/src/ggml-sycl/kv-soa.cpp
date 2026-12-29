@@ -67,6 +67,7 @@ static void kv_soa_dequant_f16(const char * __restrict__ vx, sycl::half * __rest
     }
 }
 
+// kernel-lint: allow single ggml_sycl_kv_soa_to_fp16  # the 32 quants of a lane's block, already 8 dwords
 void ggml_sycl_kv_soa_to_fp16(const void * vx, sycl::half * y, int64_t ne0, int64_t ne1,
                               int64_t ne2, size_t nb1, size_t nb2, queue_ptr stream) {
     const int64_t nblk_row = ne0 / QK8_0;

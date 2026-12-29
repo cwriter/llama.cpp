@@ -38,6 +38,7 @@ template <int D,
           int warp_size,
           int nthreads,
           bool use_kv_rows>  // D == head size
+// kernel-lint: allow narrow,single flash_attn_ext_vec<  # generic decode kernel for every K and V type: a lane expands its part of a cache row whose packed blocks are 2-byte aligned, rows start at arbitrary strides
 static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const char* __restrict__ K,
                         const char* __restrict__ V,

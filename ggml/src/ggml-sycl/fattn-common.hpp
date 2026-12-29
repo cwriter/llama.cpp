@@ -950,6 +950,7 @@ static void lauch_kernel(
 }
 
 // use_large_grf lets the compiler choose the large register file. Opt in where spilling limits the kernel, not thread occupancy.
+// kernel-lint: allow single launch_fattn<  # combine and row count passes of the generic attention: one element per item from each split, the number of splits is a run-time value
 template <int DV, int ncols1, int ncols2, fattn_kernel_t fattn_kernel, int warp_size, bool use_large_grf = false>
 void launch_fattn(
     ggml_backend_sycl_context & ctx, ggml_tensor * dst, const int nwarps, const size_t nbytes_shared,

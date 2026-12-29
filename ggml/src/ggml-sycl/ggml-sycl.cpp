@@ -3978,6 +3978,7 @@ static void copy_argsort_indices_unpadded(const int *              idx_padded,
     dst[(size_t) row * (size_t) ncols + (size_t) col] = idx_padded[(size_t) row * (size_t) ncols_pad + (size_t) col];
 }
 
+// kernel-lint: allow narrow,single argsort_i32_sycl  # compares keys at data dependent indices
 template<typename T>
 static void argsort_i32_sycl(const T *x, int *dst, const int ncols,
                                  const int nrows, ggml_sort_order order,
@@ -4599,6 +4600,7 @@ static int64_t ggml_sycl_bf16x3_min_rows() {
     return rows;
 }
 
+// kernel-lint: allow narrow ggml_sycl_op_mul_mat_sycl  # splits an f32 activation into three bf16 parts ahead of a GEMM, one 2-byte store each
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -7947,6 +7949,7 @@ static const ggml_tensor * ggml_sycl_moe_reordered_slices(const ggml_tensor * te
 // Converts n expert slices between the canonical blocks and the planes of ggml_sycl_reorder_planes(), from src to dst
 // on the queue: into the planes for the slices the MoE cache fills, back for the ones it copies out. Every byte
 // range of these types is even, so each work item moves one 16-bit word and the writes are coalesced
+// kernel-lint: allow narrow ggml_sycl_moe_convert_slices  # layout change at upload: fields are multiples of 2 bytes, one 2-byte unit per item
 static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, uint8_t * dst, size_t slice_bytes,
                                          int64_t n, bool to_planes, const queue_ptr & stream) {
     struct segments {
@@ -12123,6 +12126,7 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
     delete comm_ctx;
 }
 
+// kernel-lint: allow narrow ggml_backend_sycl_comm_allreduce_tensor  # f16 element sum of two buffers without an alignment promise, next to a cross-device copy that takes far longer
 bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) try {
     if (comm_ctx_v == nullptr) {
         return false;

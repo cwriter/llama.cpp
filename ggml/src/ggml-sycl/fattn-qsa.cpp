@@ -59,6 +59,7 @@ using oneapi::mkl::blas::column_major::gemm;
 // the mask, written at its real size, then the dense kernels
 // ---------------------------------------------------------------------------------------------
 
+// kernel-lint: allow narrow qsa_dense_scratch_fa  # f16 mask cells at the listed columns
 static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, const ggml_tensor * mask,
                                  const ggml_tensor * idx) {
     const int64_t n_kv   = fa->src[3]->ne[0];
@@ -470,6 +471,7 @@ static void qsa_bits_mkl_fa(ggml_backend_sycl_context & ctx, ggml_tensor * fa, c
     ggml_sycl_flash_attn_ext_mkl(ctx, &node, bits.get(), words, a.m_bits ? 2 : 1);
 }
 
+// kernel-lint: allow narrow,single qsa_union_fa<  # cells come from a data dependent list and canonical q8_0 rows are 34-byte blocks
 template <int KIND>
 static void qsa_union_fa(ggml_backend_sycl_context & ctx, const qsa_union_args & a) {
     const int64_t words   = (a.n_kv + 31) / 32;

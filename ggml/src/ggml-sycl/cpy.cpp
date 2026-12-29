@@ -360,6 +360,7 @@ static void ggml_cpy_f32_f32_sycl(const char * cx, char * cdst, const int ne, co
 
 // Copy of transposed matrices to a contiguous dst, as CUDA cpy_scalar_transpose: each 32x32 tile goes through SLM, so reads and writes coalesce.
 // T sets only the element size: 4 bytes for f32 and i32, 2 bytes for f16, bf16 and i16.
+// kernel-lint: allow narrow ggml_cpy_transpose_sycl<  # 16-bit elements move through an SLM tile whose edges may be cut at any column
 template <typename T>
 static void ggml_cpy_transpose_sycl(const char * cx, char * cdst, const int64_t ne00, const int64_t ne01,
                                     const int64_t nmat, queue_ptr stream) {
@@ -542,6 +543,7 @@ static void ggml_cpy_f32_q8_0_sycl(const char * cx, char * cdst, const int ne, c
                          });
 }
 
+// kernel-lint: allow narrow,single ggml_cpy_[a-z0-9_]+_f32_sycl  # expanding copy, one packed block of 16 to 34 bytes per lane, 2-byte aligned; rarely used
 static void ggml_cpy_q8_0_f32_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
                                    const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
                                    const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
@@ -683,6 +685,7 @@ static void ggml_cpy_q2_0_f32_sycl(const char * cx, char * cdst, const int ne, c
         });
 }
 
+// kernel-lint: allow narrow,single ggml_cpy_(f32|f16)_[a-z0-9_]+_sycl  # quantizing copy, one 18 to 34-byte block per lane, 2-byte aligned; rarely used
 static void ggml_cpy_f32_q4_0_sycl(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
                                    const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
                                    const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,
@@ -990,6 +993,7 @@ inline float ggml_sycl_src_to_f32<ggml_bf16_t>(const ggml_bf16_t & x) {
 }
 #endif
 
+// kernel-lint: allow narrow,single ggml_sycl_quantize_rows_q<  # rarely used quantizer shared by all types: one block per lane, its bytes are written one by one at 2-byte alignment
 template <typename SrcScalar, cpy_kernel_t quantize_block, int qk>
 static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_t ne,
                                       const int64_t ne00, const int64_t ne01, const int64_t ne02,
@@ -1164,6 +1168,7 @@ static void ggml_cpy_i32_i32_sycl(const char * cx, char * cdst, const int ne, co
     }
 }
 
+// kernel-lint: allow single ggml_cpy_([a-zA-Z0-9_]+)_\1[<(]  # copies one block struct per lane as dwords, both sides strided by the graph; rarely used
 static void ggml_cpy_q8_0_q8_0(const char * cx, char * cdst, const int ne, const cpy_dim ne00, const cpy_dim ne01,
                                    const cpy_dim ne02, const int nb00, const int nb01, const int nb02, const int nb03,
                                    const cpy_dim ne10, const cpy_dim ne11, const cpy_dim ne12, const int nb10, const int nb11,

@@ -5,6 +5,7 @@
 #include <algorithm>
 
 
+// kernel-lint: allow narrow,single top_k_radix_sycl  # radix passes move one key and index per item to a data dependent slot
 template<typename T>
 static void top_k_radix_sycl(
     ggml_backend_sycl_context & ctx,

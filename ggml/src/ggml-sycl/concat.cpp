@@ -20,6 +20,7 @@ static inline size_t elem_size(ggml_type t) {
     return ggml_type_size(t) / ggml_blck_size(t);
 }
 
+// kernel-lint: allow narrow,single concat_T_(dim0|sycl|sycl_non_cont)<  # one element per item, the border between the sources falls at any column; f16 for the narrow case
 template <typename T>
 static void concat_T_dim0(const T * x, const T * y, T * dst, size_t ne0, size_t ne00, size_t nrows, queue_ptr stream) {
     // Pack short rows (e.g. SSM convolution windows) into one work-group.

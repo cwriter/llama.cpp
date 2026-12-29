@@ -297,6 +297,7 @@ void gated_delta_net_sycl(const float *     q,
     }
 }
 
+// kernel-lint: allow single launch_gated_delta_net<  # rows are block loads; left are one v value per state column and the per-token scalars beta and g
 template <bool KDA, bool keep_rs_t, bool UNCACHED, bool REPLAY>
 static void launch_gated_delta_net(const float *   q_d,
                                    const float *   k_d,
@@ -1182,6 +1183,7 @@ static void gdn_chunk_pass(const gdn_chunk_args a, const sycl::nd_item<3> & it, 
     gdn_store_state<rows_per_lane, warp_size, UNCACHED>(state + (seq * a.H + h) * S_v * S_v + col * S_v, s_shard, lane);
 }
 
+// kernel-lint: allow narrow,single gdn_chunked_launch<  # stage 2 without XMX and the f16 operand stores: a lane owns one column, its rows are a whole state row apart
 template <int S_v, bool UNCACHED>
 static void gdn_chunked_launch(ggml_backend_sycl_context & ctx, gdn_chunk_args a, int64_t n_seqs, const float * s_d,
                                float * dst_d, float * state_d, const int32_t * s_ids, int64_t s_row_stride, float scale) {

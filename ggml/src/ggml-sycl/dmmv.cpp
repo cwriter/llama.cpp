@@ -214,6 +214,7 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
     }
 }
 
+// kernel-lint: allow single convert_mul_mat_vec_f16_sycl  # fallback for f16 rows that are not vector aligned, loads two pairs per step
 static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
                                          float *dst, const int ncols,
                                          const int nrows,
@@ -1503,6 +1504,7 @@ static void dequantize_mul_mat_vec_q6_k_reorder(const void * __restrict__ vx, co
     }
 }
 
+// kernel-lint: allow narrow,single launch_dequantize_mul_mat_vec(_reorder)?<  # generic fallback that expands two values of a packed block per lane; block sizes of 18, 22 and 34 bytes are 2-byte aligned
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
 static void launch_dequantize_mul_mat_vec(const void *vx, const dfloat *y, float *dst,
                                           const int ncols, const int nrows,
@@ -1547,6 +1549,7 @@ static void launch_dequantize_mul_mat_vec_reorder(const void *vx, const dfloat *
     }
 }
 
+// kernel-lint: allow narrow,single launch_dequantize_mul_mat_vec_k  # generic row loop over canonical or reordered super-blocks: per-lane quant bytes, packed scales and f16 factors, 2-byte aligned; the common types take the ESIMD kernels
 template <int ny, auto kernel>
 static void launch_dequantize_mul_mat_vec_k(const void *vx, const float *y, float *dst,
                                             const int ncols, const int nrows,
@@ -1677,6 +1680,7 @@ ESIMD_INLINE void dequantize_mul_mat_vec_reorder_esimd(
     }
 }
 
+// kernel-lint: allow narrow dequantize_mul_mat_vec_(q[2-6]_K_sycl|glu)_reorder_esimd[<(]  # the f16 factor of a super-block, 2-byte aligned for an odd block index
 static void dequantize_mul_mat_vec_q2_K_sycl_reorder_esimd(const void *vx, const float *y,
                                                            float *dst, const int ncols,
                                                            const int nrows,
@@ -1797,6 +1801,7 @@ ESIMD_INLINE void q6_k_persist_block(const uint8_t * vx, const size_t nb, const 
 
 // MUL_MAT_STREAM on B60, 2 rows per unit: 10240 x 2560 243 -> 215 us, 6144 x 2560 235 -> 206, 248320 x 2560 1286 -> 1172
 // (1 and 4 rows, 2 super-blocks per step and the activation staged in SLM were no faster)
+// kernel-lint: allow narrow (q6_[kK]_(persist_esimd|esimd_ncols)|moe_reorder_esimd|mv_siblings)_launch[<(]  # the f16 factor of a super-block, 2-byte aligned for an odd block index; one message for all of a step
 template <int WG, int R>
 static void q6_k_persist_esimd_launch(const void * vx, const float * y, float * dst, const int ncols, const int nrows,
                                       const int n_wg, dpct::queue_ptr stream) {
@@ -1939,6 +1944,7 @@ ESIMD_INLINE void dequantize_mul_mat_vec_q8_0_reorder_esimd(
     }
 }
 
+// kernel-lint: allow narrow q8_0_(esimd|glu_esimd|moe_esimd|siblings|esimd_ncols)_launch(_tail|_rows|_rows_f32)?[<(]  # f16 block scales behind the quants, 2-byte aligned for a row or slice with an odd number of blocks; one message for all scales of a step
 template <int WG, bool TAIL>
 static void q8_0_esimd_launch_tail(const void * vx, const float * y, float * dst, const int ncols,
                                    const int nrows, dpct::queue_ptr stream) {
@@ -3160,6 +3166,7 @@ ESIMD_INLINE void mul_mat_vec_iq4_nl_moe_reorder_esimd(
     }
 }
 
+// kernel-lint: allow narrow,single (iq4_nl_moe(_persist|_row)?|iq4_xs_moe_glu_persist|iq3_s_moe_glu(_dp4a|_dp4a_ks)?|moe_glu_dp4a_persist|q_moe_down_dp4a_persist)_esimd_launch[<(]  # f16 factors behind the quants of an expert, 2-byte aligned for an odd block index, gathered per step; single loads are the per-row block meta, tried as aligned and merged records without gain
 template <int R, int WG>
 static void iq4_nl_moe_esimd_launch(const void * vx_base, const float * y, const int32_t * ids_dev, float * dst_base,
                                     const int ncols, const int nrows, const int n_experts_used, const int n_tokens,

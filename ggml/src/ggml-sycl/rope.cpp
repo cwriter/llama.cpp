@@ -296,6 +296,7 @@ static void rope_vision(const T *x, T *dst, const int ne00, const int ne01,
     dst[idst + n_dims] = x0 * sin_theta + x1 * cos_theta;
 }
 
+// kernel-lint: allow narrow,single rope_(norm|neox|multi|vision)_sycl<  # a lane rotates one pair: two channels, half a head apart in the neox layout, and one position and frequency factor
 template <bool forward, typename T, typename D>
 static void
 rope_norm_sycl(const T *x, D *dst, const int ne00, const int ne01,

@@ -289,6 +289,7 @@ int ggml_sycl_qsa_kpool_absorbs(const ggml_cgraph * cgraph, int node_idx) {
     return qsa_kpool_reader_of(cgraph, node_idx) >= 0 ? 1 : 0;
 }
 
+// kernel-lint: allow narrow,single qsa_kpool_pool  # the pooled q8_0 blocks are 34 bytes, so 2-byte aligned, one lane writes one block; single loads are the angle and position of its pair
 template <typename TIdx>
 static void qsa_kpool_pool(const qsa_kpool_chain & c, const ggml_tensor * sr, dpct::queue_ptr stream) {
     const ggml_tensor * gr  = c.gather;

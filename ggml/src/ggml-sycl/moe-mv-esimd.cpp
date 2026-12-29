@@ -246,6 +246,7 @@ template <ggml_type T, bool GLU> struct moe_mv_f32_pair {
 
 // Walks the (expert, R rows) units of one token with one thread per hardware thread slot: each thread takes every
 // n_threads-th unit, so there is one launch wave and no barrier in the main loop.
+// kernel-lint: allow narrow,single moe_mv_launch<  # the f16 factors of a step in one message, 2-byte aligned for an odd block index or a canonical 18 to 210-byte block; single loads are table gathers
 template <typename K> static void moe_mv_launch(const ggml_sycl_moe_mv & mv, dpct::queue_ptr stream) {
     // 8 thread slots per compute unit
     const int n_wg = std::max(1, (int) stream->get_device().get_info<sycl::info::device::max_compute_units>() * 8 / MOE_MV_WG);

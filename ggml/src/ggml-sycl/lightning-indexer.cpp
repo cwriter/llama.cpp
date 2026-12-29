@@ -48,6 +48,7 @@ static inline float li_mask_val(const char * row, int64_t i, bool bits) {
 // one sub-group of 4 x WARP_SIZE work-items per row: the most rows one launch can take
 static constexpr int64_t LI_F32_MAX_ROWS = INT32_MAX / (4 * WARP_SIZE) * 4;
 
+// kernel-lint: allow narrow,single lightning_indexer_f32_sycl  # generic kernel for every key type, one 8-value piece of a row per lane; f16, f32, bf16 and gathered q8_0 keys take the vector and XMX kernels
 template <typename Weight>
 static void lightning_indexer_f32_sycl(
         const char * q, const char * k, Weight w, const char * m, float * dst,
@@ -251,6 +252,7 @@ struct li_k_gather_q8_0 {
     }
 };
 
+// kernel-lint: allow narrow,single lightning_indexer_vec_sycl<  # q8_0 keys are 34-byte blocks at listed rows; single loads are per-head weights and one mask value per key
 template <typename KA, typename Weight>
 static void lightning_indexer_vec_sycl(
         const char * q, KA ka, Weight w, const char * m, char * dst,
@@ -359,6 +361,7 @@ static bool li_xmx_supported(queue_ptr stream) {
     return false;
 }
 
+// kernel-lint: allow narrow,single lightning_indexer_xmx_sycl<  # one mask value, weight and score per token of the tile, a whole row stride apart; q8_0 keys are 34-byte blocks at listed rows
 template <typename KA, typename Weight>
 static void lightning_indexer_xmx_sycl(
         ggml_backend_sycl_context & ctx,

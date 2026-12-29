@@ -32,6 +32,7 @@ bool ggml_sycl_top_k_mask_supported(const ggml_tensor * op) {
 
 // One work-group per row: fill the row with -inf, then copy the mask cells of the live picks and
 // the extra cells. A cell kept twice gets the same value twice.
+// kernel-lint: allow narrow,single top_k_mask_sycl  # a mask cell is an f16 at a data dependent column, scores are swept through an arbitrary byte stride
 template <typename T, bool BITS>
 static void top_k_mask_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * mask   = dst->src[0];
@@ -337,6 +338,7 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
         });
 }
 
+// kernel-lint: allow narrow,single top_k_rows(_grouped)?_sycl  # the row lists are data dependent, scores are swept through an arbitrary byte stride
 template <typename T>
 static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * top_k  = dst->src[0];

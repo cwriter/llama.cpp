@@ -96,6 +96,7 @@ static void cumsum_f32_kernel(
     }
 }
 
+// kernel-lint: allow single ggml_sycl_op_cumsum  # running sum through an arbitrary byte stride, one row per item; rarely used
 inline void ggml_sycl_op_cumsum(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 

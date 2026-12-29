@@ -322,6 +322,7 @@ static void upscale_f32_bilinear_sycl(const float *   x,
     }
 }
 
+// kernel-lint: allow single upscale_f32_bicubic_sycl  # the 4x4 neighbourhood of a sampled position, clamped at the borders
 static void upscale_f32_bicubic_sycl(const float *   x,
                                      float *         dst,
                                      const int       nb00,

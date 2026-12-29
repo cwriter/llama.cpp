@@ -261,6 +261,7 @@ static void mkl_fa_online_softmax_chunk(
 // or past n are padding. first: the accumulator holds no data yet, so it is not rescaled.
 static constexpr int MKL_FA_SM_NV = 8;  // float4 per item: rows up to MKL_FA_WG_SIZE * 32 cells
 
+// kernel-lint: allow single mkl_fa_softmax_chunk_1p  # scores and mask are vectors of 4; the single loads are the selection words, one per 32 cells
 template <int SEL>
 static void mkl_fa_softmax_chunk_1p(
     dpct::queue_ptr stream,
@@ -599,6 +600,7 @@ static void mkl_fa_q8_kq_tile(
     }
 }
 
+// kernel-lint: allow single mkl_fa_q8_kq  # the 32 quants of the one q8_0 block a lane stages per step, already dwords
 static void mkl_fa_q8_kq(
     dpct::queue_ptr stream, const mkl_fa_kv_desc & K_desc, const sycl::half * packed_q, float * dst,
     int ikvh, int chunk_start, int M, int N, int K, int q0, int q_padded, int ldd) {
@@ -711,6 +713,7 @@ static void mkl_fa_q8_vkq_tile(
     }
 }
 
+// kernel-lint: allow narrow,single mkl_fa_q8_vkq  # q8_0 rows of 34-byte blocks, one per lane: one f16 scale and pairs of quants, only 2-byte aligned
 static void mkl_fa_q8_vkq(
     dpct::queue_ptr stream, const mkl_fa_kv_desc & V_desc, const sycl::half * S, float * dst,
     int ikvh, int chunk_start, int chunk_size, int q_rows, int DV, int s_stride) {
@@ -758,6 +761,7 @@ static void mkl_fa_dequant_q8_0(dpct::queue_ptr stream, const char * base, sycl:
 }
 
 // Dequant one KV-head chunk into a dense [this_chunk x D] fp16 buffer.
+// kernel-lint: allow narrow mkl_fa_dequant_chunk  # fallback for f16 cache rows that are not whole 16-byte aligned vectors
 static void mkl_fa_dequant_chunk(
     dpct::queue_ptr stream, const mkl_fa_kv_desc & d, ggml_tensor * dst_ctx,
     sycl::half * out, int ikvh, int chunk_start, int this_chunk) {

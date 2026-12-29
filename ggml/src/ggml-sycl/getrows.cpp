@@ -213,6 +213,7 @@ static void get_rows_launch_chunked(int64_t ne1112, int64_t ne10, int64_t block_
     }
 }
 
+// kernel-lint: allow narrow get_rows_sycl(_f32)?[<(]  # the source row is data dependent and a lane expands two values of one packed block, whose size is only a multiple of 2 for most types
 template <int qk, int qr, dequantize_kernel_t dq>
 static void get_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor *src0, const ggml_tensor *src1,
                           ggml_tensor *dst, const void *src0_dd,
@@ -288,6 +289,7 @@ static void get_rows_sycl_reorder(const ggml_tensor *src0, const ggml_tensor *sr
 }
 
 // K-quants in reorder layout: one work-group dequantizes one QK_K block of one row
+// kernel-lint: allow narrow get_rows_sycl_reorder_(k|iq3)[<(]  # the source row is data dependent; a lane reads one quant byte, its scale and the f16 factor from separate streams
 template <int dims, int nthreads, int nlocal, typename F>
 static void get_rows_sycl_reorder_k(const ggml_tensor *src0, const ggml_tensor *src1,
                                     ggml_tensor *dst, const int32_t *src1_dd, float *dst_dd,
