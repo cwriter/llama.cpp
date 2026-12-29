@@ -904,8 +904,8 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     // Weak decay over a long prompt: rounding errors in the chunked kernels build up in the state.
-    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 2048, 1, 1, false, false, true));
-    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 2048, 1, 1, false, false, false, false, false, false, /*g_min=*/-0.001f));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 2048, 1, 1, false, false, 1, 0, false, 0, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 2048, 1, 1, false, false, 1, 0, false, 0, false, false, false, false, /*g_min=*/-0.001f));
 
     // Odd V strides require element loads instead of aligned matrix loads.
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, 65, 1, 1, false, false, 1, 0, false, 0, false, true));
