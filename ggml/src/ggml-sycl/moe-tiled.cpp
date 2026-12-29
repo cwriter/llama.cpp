@@ -77,10 +77,6 @@ template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
         constexpr int NT = BN / NW;
 
         slm_init<SLM_X + X_SIZE>();
-        if constexpr (F::slm_bytes > 0) {
-            // both threads write the same table; the barrier below orders it before any read
-            F::init_slm();
-        }
 
         const int q       = it.get_local_id(0); // 0 gate, 1 up
         const int mblocks = n_ff / MR;
@@ -91,6 +87,10 @@ template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
         const ggml_sycl_grouped_gemm_tile tile = tiles[t];
         if (tile.n1 <= tile.n0) {
             return; // both threads: the tile is the work-group's
+        }
+        if constexpr (F::slm_bytes > 0) {
+            // both threads write the same table; the barrier below orders it before any read
+            F::init_slm();
         }
         const int b0 = t * BN;
         barrier();

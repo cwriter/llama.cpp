@@ -89,36 +89,38 @@ static __dpct_inline__ float vec_dot_q6_K_q8_1_impl_mmvq_scalar(
 
 // Decode 8 nibbles of q4 to kvalues_iq4nl int8 values (low nibbles -> val1, high nibbles -> val2) without table loads.
 // With u = value + 128: u >> 4 is code - [9 <= code <= 14], and each bit of u & 15 is computed in-place for all 8 nibbles.
-static __dpct_inline__ void iq4nl_codes_to_int8(const uint32_t q4, int & val1, int & val2) {
-    const uint32_t l1 = q4 << 1;
-    const uint32_t l2 = q4 << 2;
-    const uint32_t l3 = q4 << 3;
-    const uint32_t r1 = q4 >> 1;
-    const uint32_t r2 = q4 >> 2;
-    const uint32_t r3 = q4 >> 3;
+// U is uint32_t, or an ESIMD simd<uint32_t, N> that decodes N dwords at once.
+template <typename U, typename V>
+static __dpct_inline__ void iq4nl_codes_to_int8(const U q4, V & val1, V & val2) {
+    const U l1 = q4 << 1;
+    const U l2 = q4 << 2;
+    const U l3 = q4 << 3;
+    const U r1 = q4 >> 1;
+    const U r2 = q4 >> 2;
+    const U r3 = q4 >> 3;
 
     // bits 0..3 of u, args: the code bits 0..3 moved to that position
-    const auto bit0 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+    const auto bit0 = [](const U & q0, const U & q1, const U & q2, const U & q3) -> U {
         return ~(q2 ^ ((q0 | q2) & ~(q1 ^ (q3 & (q1 | ~q2)))));
     };
-    const auto bit1 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+    const auto bit1 = [](const U & q0, const U & q1, const U & q2, const U & q3) -> U {
         return q0 ^ ((q0 & ~q1) | (q2 & ~(q0 ^ q3)));
     };
-    const auto bit2 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+    const auto bit2 = [](const U & q0, const U & q1, const U & q2, const U & q3) -> U {
         return (q0 & (q2 ^ q3)) | (q1 ^ (q2 | (q1 & q3)));
     };
-    const auto bit3 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+    const auto bit3 = [](const U & q0, const U & q1, const U & q2, const U & q3) -> U {
         return ~((q3 | ~(q1 ^ q2)) & ~(q0 ^ (q1 | (q0 & q2))));
     };
-    const uint32_t b01 = (bit0(q4, r1, r2, r3) & 0x55555555u) | (bit1(l1, q4, r1, r2) & 0xaaaaaaaau);
-    const uint32_t b23 = (bit2(l2, l1, q4, r1) & 0x55555555u) | (bit3(l3, l2, l1, q4) & 0xaaaaaaaau);
-    const uint32_t lo  = (b01 & 0x33333333u) | (b23 & 0xccccccccu);
+    const U b01 = (bit0(q4, r1, r2, r3) & 0x55555555u) | (bit1(l1, q4, r1, r2) & 0xaaaaaaaau);
+    const U b23 = (bit2(l2, l1, q4, r1) & 0x55555555u) | (bit3(l3, l2, l1, q4) & 0xaaaaaaaau);
+    const U lo  = (b01 & 0x33333333u) | (b23 & 0xccccccccu);
 
-    const uint32_t c9_14 = r3 & ((q4 ^ r1) | (q4 ^ r2)) & 0x11111111u;
-    const uint32_t hi    = (q4 - c9_14) ^ 0x88888888u; // remove +128 offset
+    const U c9_14 = r3 & ((q4 ^ r1) | (q4 ^ r2)) & 0x11111111u;
+    const U hi    = (q4 - c9_14) ^ 0x88888888u; // remove +128 offset
 
-    val1 = (int) ((lo & 0x0f0f0f0fu) | ((hi << 4) & 0xf0f0f0f0u));
-    val2 = (int) (((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u));
+    val1 = V((lo & 0x0f0f0f0fu) | ((hi << 4) & 0xf0f0f0f0u));
+    val2 = V(((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u));
 }
 
 // Four E2M1 codes (one per byte, bits 0..3) to their kvalues_mxfp4 int8 values. SWAR arithmetic
@@ -126,21 +128,22 @@ static __dpct_inline__ void iq4nl_codes_to_int8(const uint32_t q4, int & val1, i
 // eight per int, which made the MXFP4 GEMV compute-bound on Intel GPUs.
 // Magnitudes 0,1,2,3,4,6,8,12 = m + [m>=5] + [m>=6] + 3*[m>=7]; each byte stays below 256, so the
 // byte-wise adds never carry. -0 (code 8) is left as 0 so the two's-complement +1 cannot carry either.
-static __dpct_inline__ int mxfp4_codes_to_int8(const uint32_t x) {
-    const uint32_t m   = x & 0x07070707u;
-    const uint32_t ge5 = ((m + 0x03030303u) >> 3) & 0x01010101u;
-    const uint32_t ge6 = ((m + 0x02020202u) >> 3) & 0x01010101u;
-    const uint32_t ge7 = ((m + 0x01010101u) >> 3) & 0x01010101u;
-    const uint32_t mag = m + ge5 + ge6 + 3u * ge7;
-    const uint32_t nz  = ((mag + 0x7f7f7f7fu) >> 7) & 0x01010101u;
-    const uint32_t neg = (x >> 3) & nz & 0x01010101u;
-    return (int) ((mag ^ (neg * 0xffu)) + neg);
+// U as in iq4nl_codes_to_int8().
+template <typename U> static __dpct_inline__ U mxfp4_codes_to_int8(const U x) {
+    const U m   = x & 0x07070707u;
+    const U ge5 = ((m + 0x03030303u) >> 3) & 0x01010101u;
+    const U ge6 = ((m + 0x02020202u) >> 3) & 0x01010101u;
+    const U ge7 = ((m + 0x01010101u) >> 3) & 0x01010101u;
+    const U mag = m + ge5 + ge6 + 3u * ge7;
+    const U nz  = ((mag + 0x7f7f7f7fu) >> 7) & 0x01010101u;
+    const U neg = (x >> 3) & nz & 0x01010101u;
+    return (mag ^ (neg * 0xffu)) + neg;
 }
 
 // Same result as a kvalues_mxfp4 table lookup: x = low nibbles, y = high nibbles.
 static __dpct_inline__ sycl::int2 get_int_from_mxfp4(const int q4) {
-    return sycl::int2(mxfp4_codes_to_int8((uint32_t) q4 & 0x0f0f0f0fu),
-                      mxfp4_codes_to_int8(((uint32_t) q4 >> 4) & 0x0f0f0f0fu));
+    return sycl::int2((int) mxfp4_codes_to_int8((uint32_t) q4 & 0x0f0f0f0fu),
+                      (int) mxfp4_codes_to_int8(((uint32_t) q4 >> 4) & 0x0f0f0f0fu));
 }
 
 #define VDR_Q2_K_Q8_1_MMVQ 1
