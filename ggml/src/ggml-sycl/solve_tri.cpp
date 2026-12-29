@@ -24,8 +24,10 @@ static void solve_tri_f32_fast(const float * __restrict__ A,
         return;
     }
 
+    // NOLINTBEGIN(custom-sycl-int-div): once per work-group
     const int64_t i03 = batch_idx / ne02;
     const int64_t i02 = batch_idx % ne02;
+    // NOLINTEND(custom-sycl-int-div)
 
     const float * A_batch = (const float *) ((const char *) A + i02 * nb02 + i03 * nb03);
     const float * B_batch = (const float *) ((const char *) B + i02 * nb12 + i03 * nb13);

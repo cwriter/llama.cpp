@@ -1845,10 +1845,12 @@ ESIMD_INLINE void q8_0_mac_stripe(
     simd<int8_t, 32 * NBLK> qa = block_load<int8_t, 32 * NBLK>(qs_a);
     simd<int8_t, 32 * NBLK> qb = 0;
     // Scale rows can be only 2-byte aligned when nblk_row is odd.
+    // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<sycl::half, NBLK>  da = block_load<sycl::half, NBLK>(d_a, element_aligned_tag{});
     simd<sycl::half, NBLK>  db = 0;
     if (has_b) {
         qb = block_load<int8_t, 32 * NBLK>(qs_b);
+        // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         db = block_load<sycl::half, NBLK>(d_b, element_aligned_tag{});
     }
 
@@ -1986,6 +1988,7 @@ ESIMD_INLINE void q8_0_mac_stripe_rows_loaded(
 #pragma unroll
     for (int r = 0; r < NR; ++r) {
         q[r]  = block_load<int8_t, 32 * NBLK>(qs + (base[r] + b) * QK8_0);
+        // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         dh[r] = block_load<sycl::half, NBLK>(d + base[r] + b, element_aligned_tag{});
     }
 #pragma unroll
@@ -2687,11 +2690,14 @@ template <typename P> struct esimd_moe_route_policy {
     ESIMD_INLINE const void * w_a() const { return inner.w_a(); }
     ESIMD_INLINE const void * w_b() const { return inner.w_b(); }
 
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per thread
     ESIMD_INLINE int  row_a(int g) const { return inner.row_a(g % per); }
     ESIMD_INLINE int  row_b(int g) const { return inner.row_b(g % per); }
     ESIMD_INLINE bool has_b(int g, int nrows) const { return inner.has_b(g % per, nrows); }
+    // NOLINTEND(custom-sycl-int-div)
 
     ESIMD_INLINE void epilogue(int g, int nrows, float sum_a, float sum_b) const {
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per thread
         inner.epilogue(g % per, nrows, sum_a, sum_b);
     }
 };
@@ -2700,6 +2706,7 @@ template <typename P> struct esimd_moe_route_policy {
 // expert slice has the layout of a reordered dense weight of nrows rows, so the dense kernel runs on it
 // unchanged. GLU: gate and up of one row per work-group, fused SwiGLU/GEGLU; otherwise a row pair per work-group.
 // The activation is read as f32, so the q8_1 quantize of the sub-group path is skipped.
+// kernel-lint: allow call moe_reorder_esimd_launch  # the group index is divided once per thread
 template <ggml_type T, bool GLU>
 static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, const float * y_base, const int32_t * ids_dev,
                                      float * dst_base, const int ncols, const int nrows, const int n_experts_used,
@@ -2717,8 +2724,8 @@ static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, cons
                               sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE)),
             [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
                 const int g     = it.get_group(0);
-                const int route = g / per;
-                const int token = route / n_experts_used;
+                const int route = g / per;               // NOLINT(custom-sycl-int-div): once per thread
+                const int token = route / n_experts_used;  // NOLINT(custom-sycl-int-div): once per thread
                 const int slot  = route - token * n_experts_used;
                 const int i02   = *(const int32_t *) ((const char *) ids_dev + (size_t) token * ids_token_stride +
                                                      (size_t) slot * sizeof(int32_t));
@@ -2726,7 +2733,8 @@ static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, cons
                                          (size_t) slot * dst_row_stride);
                 if (i02 < 0) {  // skipped slot (id -1): zero rows; the whole work-group leaves before the barrier
                     if (it.get_local_id(0) == 0) {
-                        const int r = GLU ? g % per : 2 * (g % per);
+                        const int gr = g - route * per;
+                        const int r  = GLU ? gr : 2 * gr;
                         dst[r] = 0.0f;
                         if (!GLU && r + 1 < nrows) {
                             dst[r + 1] = 0.0f;
@@ -2798,6 +2806,7 @@ ESIMD_INLINE sycl::ext::intel::esimd::simd<float, 32 * NBLK> q8_0_dequant_stripe
     simd<sycl::half, NBLK>  dh = 0;
     if (valid) {
         q  = block_load<int8_t, 32 * NBLK>(qs);
+        // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         dh = block_load<sycl::half, NBLK>(d, element_aligned_tag{});
     }
     simd<float, NBLK>       df = convert<float>(dh);
@@ -3083,6 +3092,7 @@ ESIMD_INLINE void iq4_nl_moe_mac_stripe(
         const int    row = row0 + r < nrows ? row0 + r : nrows - 1;
         const size_t ib  = (size_t) row * blocks_per_row + b;
         q.template select<16 * NBLK, 1>(r * 16 * NBLK) = block_load<uint8_t, 16 * NBLK>(qs + ib * (QK4_NL / 2));
+        // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         dh.template select<NBLK, 1>(r * NBLK) = block_load<sycl::half, NBLK>(d + ib, element_aligned_tag{});
     }
     simd<float, 32 * NBLK> y_vec;
@@ -3329,6 +3339,7 @@ ESIMD_INLINE void q_moe_down_row_lanes(const uint8_t * slice, const size_t nb, c
         const size_t ib = (size_t) row * NB;
         simd<uint32_t, 4 * NB>   qs = block_load<uint32_t, 4 * NB>((const uint32_t *) (slice + ib * (QK5_0 / 2)));
         simd<uint32_t, NB>       qh = block_load<uint32_t, NB>((const uint32_t *) (slice + (QK5_0 / 2) * nb) + ib, element_aligned_tag{});
+        // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         simd<sycl::half, NB>     dh = block_load<sycl::half, NB>((const sycl::half *) (slice + (QK5_0 / 2 + 4) * nb) + ib, element_aligned_tag{});
         auto w2 = w.template bit_cast_view<uint32_t, NB, 8>();
         auto q2 = qs.template bit_cast_view<uint32_t, NB, 4>();
@@ -3570,6 +3581,7 @@ ESIMD_INLINE void iq3_s_moe_mac_block(const uint8_t * vx, const size_t nb, const
     simd<uint8_t, 64>  qs   = block_load<uint8_t, 64>(vx + ib * 64);
     simd<uint8_t, 8>   qh   = block_load<uint8_t, 8>(vx + nb * 64 + ib * 8);
     simd<uint8_t, 32>  sg   = block_load<uint8_t, 32>(vx + nb * 72 + ib * 32);
+    // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<uint16_t, 3>  meta = block_load<uint16_t, 3>((const uint16_t *) (vx + nb * 104 + ib * 6), element_aligned_tag{});
 
     simd<uint16_t, 1>   d_bits = meta.template select<1, 1>(0);
@@ -3729,6 +3741,7 @@ ESIMD_INLINE void iq3_s_moe_dp4a_blocks(const uint8_t * vx, const size_t nb, con
     simd<uint8_t, 64 * NB> qs   = block_load<uint8_t, 64 * NB>(vx + ib * 64);
     simd<uint8_t, 8 * NB>  qh   = block_load<uint8_t, 8 * NB>(vx + nb * 64 + ib * 8);
     simd<uint8_t, 32 * NB> sg   = block_load<uint8_t, 32 * NB>(vx + nb * 72 + ib * 32);
+    // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<uint16_t, 3 * NB> meta = block_load<uint16_t, 3 * NB>((const uint16_t *) (vx + nb * 104 + ib * 6), element_aligned_tag{});
 
     simd<float, 8 * NB> sc;
@@ -3904,6 +3917,7 @@ ESIMD_INLINE void iq3_xxs_moe_dp4a_blocks(const uint8_t * vx, const size_t nb, c
     using namespace sycl::ext::intel::esimd;
 
     simd<uint8_t, 96 * NB> q   = block_load<uint8_t, 96 * NB>(vx + ib * 96);
+    // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<uint16_t, NB>     d_b = block_load<uint16_t, NB>((const uint16_t *) (vx + nb * 96 + ib * 2), element_aligned_tag{});
     simd<sycl::half, NB>   d_h = d_b.template bit_cast_view<sycl::half>();
     simd<float, NB>        d   = d_h;
@@ -3969,6 +3983,7 @@ ESIMD_INLINE void iq2_s_moe_dp4a_blocks(const uint8_t * vx, const size_t nb, con
     simd<uint8_t, 64 * NB> qs  = block_load<uint8_t, 64 * NB>(vx + ib * 64);
     simd<uint8_t, 8 * NB>  qh  = block_load<uint8_t, 8 * NB>(vx + nb * 64 + ib * 8);
     simd<uint8_t, 8 * NB>  scb = block_load<uint8_t, 8 * NB>(vx + nb * 72 + ib * 8);
+    // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<uint16_t, NB>     d_b = block_load<uint16_t, NB>((const uint16_t *) (vx + nb * 80 + ib * 2), element_aligned_tag{});
     simd<sycl::half, NB>   d_h = d_b.template bit_cast_view<sycl::half>();
     simd<float, NB>        d   = d_h;
@@ -4464,6 +4479,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
 // loop and streams the 5.2 MiB at ~67% of the VRAM bandwidth.
 // EPI 0: dst = a.b; 1: sigmoid(a.b); 2: softplus(a.b + bias[m]) * scale[m] (the qwen4exp alpha gate)
 // TA = sycl::half or mv_bf16 reads a 16-bit copy of the weights (half the bytes); the sums stay f32
+// kernel-lint: allow call f32_mat_vec2?_esimd_launch  # log1p of the softplus epilogue, once per row
 template <int KS, int RG, int CH, int EPI = 0, typename TA = float>
 static void f32_mat_vec_esimd_launch(const TA * a, const float * b, float * dst, const int M, const int K,
                                      const int lda, dpct::queue_ptr stream, const float * bias = nullptr,

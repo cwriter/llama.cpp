@@ -26,9 +26,11 @@ static void situ_f32_sycl(const float * gate, const float * up, float * dst, con
             return;
         }
         const int row = it.get_global_id(0);
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
         const int i1  = row % ne1;
         const int i2  = (row / ne1) % ne2;
         const int i3  = row / (ne1 * ne2);
+        // NOLINTEND(custom-sycl-int-div)
 
         const float g = gate[i3 * g_s3 + i2 * g_s2 + i1 * g_s1 + i0];
         const float u = up[i3 * u_s3 + i2 * u_s2 + i1 * u_s1 + i0];
@@ -179,7 +181,7 @@ static void short_conv_f32_sycl(const ggml_sycl_short_conv_args a, queue_ptr str
         }
 
         const int r  = it.get_global_id(0);
-        const int s  = r / n_runs;
+        const int s  = r / n_runs;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
         const int t0 = (r - s * n_runs) * a.run;
         const int t1 = sycl::min(t0 + a.run, a.Ts);
 
@@ -194,6 +196,8 @@ static void short_conv_f32_sycl(const ggml_sycl_short_conv_args a, queue_ptr str
             x[m]        = j < 0 ? 0.0f : j < K1 ? pc[j] : xc[(int64_t) (j - K1) * a.C];
         }
 
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
+        const int head = has_dyn ? c / (a.C / a.n_heads) : 0;
         for (int ts = t0; ts < t1; ++ts) {
             const int64_t t = (int64_t) s * a.Ts + ts;
 
@@ -206,7 +210,7 @@ static void short_conv_f32_sycl(const ggml_sycl_short_conv_args a, queue_ptr str
             }
 
             if constexpr (has_dyn) {
-                const float * d = a.dyn + t * a.dyn_s1 + (c / (a.C / a.n_heads)) * K;
+                const float * d = a.dyn + t * a.dyn_s1 + head * K;
 #pragma unroll
                 for (int lag = 0; lag < M; ++lag) {
                     if (lag < K) {
@@ -262,6 +266,7 @@ static void ggml_sycl_op_short_conv(ggml_backend_sycl_context & ctx, const ggml_
 // the depth mix: one work-group per (query, token) does the dot products of the B stack rows and of cur with the query, the softmax over the B + 1 rows and the weighted sum, written as [n, Q, T]
 // the norm of cur is a scale of its dot product
 
+// kernel-lint: allow single ggml_sycl_op_depth_mix  # one load per stack row and item; block reads would need a second path for hidden sizes that are no multiple of the sub-group
 static void ggml_sycl_op_depth_mix(ggml_backend_sycl_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
                                    bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst) {
     constexpr int MAX = GGML_SYCL_DEPTH_MIX_MAX_ROWS;

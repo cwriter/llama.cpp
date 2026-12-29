@@ -17,19 +17,23 @@ static void conv2d_transpose_kernel(const float * input, const kernel_t * kernel
         return;
     }
 
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
     const int out_x = global_idx % out_w;
     const int out_y = (global_idx / out_w) % out_h;
     const int c_idx = (global_idx / (out_w * out_h)) % c_out;
     const int n_idx = global_idx / (out_w * out_h * c_out);
+    // NOLINTEND(custom-sycl-int-div)
 
     float acc = 0.0f;
 
     for (int c_in_idx = 0; c_in_idx < c_in; ++c_in_idx) {
         for (int kh = 0; kh < kernel_h; ++kh) {
             int in_y = out_y - kh;
+            // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
             if (in_y < 0 || in_y % stride) {
                 continue;
             }
+            // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
             in_y /= stride;
             if (in_y >= in_h) {
                 continue;
@@ -37,9 +41,11 @@ static void conv2d_transpose_kernel(const float * input, const kernel_t * kernel
 
             for (int kw = 0; kw < kernel_w; ++kw) {
                 int in_x = out_x - kw;
+                // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
                 if (in_x < 0 || in_x % stride) {
                     continue;
                 }
+                // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
                 in_x /= stride;
                 if (in_x >= in_w) {
                     continue;

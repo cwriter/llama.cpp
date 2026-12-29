@@ -24,15 +24,19 @@ static  void conv_transpose_1d_kernel(
         return;
     }
 
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
     int out_index = global_index / dst_ne0;
 
     float accumulator = 0;
 
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
     const int idx = global_index % dst_ne0;
 
     // only inputs with i*s0 <= idx < i*s0 + src0_ne0 contribute
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
     const int i_begin = idx >= src0_ne0 ? (idx - src0_ne0) / s0 + 1 : 0;
     const int i_end   = sycl::min(src1_ne0, idx / s0 + 1);
+    // NOLINTEND(custom-sycl-int-div)
 
     for (int c = 0; c < src0_ne2; c++) {
         int kernel_offset = (src0_ne0 * src0_ne1 * c) + (out_index * src0_ne0);

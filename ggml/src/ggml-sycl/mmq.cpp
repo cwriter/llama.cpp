@@ -83,7 +83,7 @@ load_tiles_q4_0(const void *__restrict__ vx, int *__restrict__ x_ql,
         // x_dmf[i * (WARP_SIZE/QI4_0) + i / QI4_0 + kbx] = bxi->d;
     }
 
-    const int blocks_per_tile_x_row = WARP_SIZE / QI4_0;
+    constexpr int blocks_per_tile_x_row = WARP_SIZE / QI4_0;
     const int kbxd = k % blocks_per_tile_x_row;
 
 #pragma unroll
@@ -165,7 +165,7 @@ load_tiles_q4_1(const void *__restrict__ vx, int *__restrict__ x_ql,
         x_ql[i * (WARP_SIZE + 1) + k] = get_int_from_uint8_aligned(bxi->qs, kqsx);
     }
 
-    const int blocks_per_tile_x_row = WARP_SIZE / QI4_1;
+    constexpr int blocks_per_tile_x_row = WARP_SIZE / QI4_1;
     const int kbxd = k % blocks_per_tile_x_row;
 
 #pragma unroll
@@ -266,7 +266,7 @@ load_tiles_q5_0(const void *__restrict__ vx, int *__restrict__ x_ql,
         x_ql[i * (2*WARP_SIZE + 1) + 2*k+1] = qs1;
     }
 
-    const int blocks_per_tile_x_row = WARP_SIZE / QI5_0;
+    constexpr int blocks_per_tile_x_row = WARP_SIZE / QI5_0;
     const int kbxd = k % blocks_per_tile_x_row;
     float * x_dmf = (float *) x_dm;
 
@@ -366,7 +366,7 @@ load_tiles_q5_1(const void *__restrict__ vx, int *__restrict__ x_ql,
         x_ql[i * (2*WARP_SIZE + 1) + 2*k+1] = qs1;
     }
 
-    const int blocks_per_tile_x_row = WARP_SIZE / QI5_1;
+    constexpr int blocks_per_tile_x_row = WARP_SIZE / QI5_1;
     const int kbxd = k % blocks_per_tile_x_row;
 
 #pragma unroll
@@ -447,7 +447,7 @@ load_tiles_q8_0(const void *__restrict__ vx, int *__restrict__ x_ql,
         x_ql[i * (WARP_SIZE + 1) + k] = get_int_from_int8(bxi->qs, kqsx);
     }
 
-    const int blocks_per_tile_x_row = WARP_SIZE / QI8_0;
+    constexpr int blocks_per_tile_x_row = WARP_SIZE / QI8_0;
     const int kbxd = k % blocks_per_tile_x_row;
 
 #pragma unroll
@@ -522,7 +522,7 @@ load_tiles_q2_K(const void *__restrict__ vx, int *__restrict__ x_ql,
         x_ql[i * (WARP_SIZE + 1) + k] = get_int_from_uint8_aligned(bxi->qs, kqsx);
     }
 
-    const int blocks_per_tile_x_row = WARP_SIZE / QI2_K;
+    constexpr int blocks_per_tile_x_row = WARP_SIZE / QI2_K;
     const int kbxd = k % blocks_per_tile_x_row;
 
 #pragma unroll
@@ -658,7 +658,7 @@ load_tiles_q3_K(const void *__restrict__ vx, int *__restrict__ x_ql,
         x_ql[i * (WARP_SIZE + 1) + k] = get_int_from_uint8(bxi->qs, kqsx);
     }
 
-    const int blocks_per_tile_x_row = WARP_SIZE / QI3_K;
+    constexpr int blocks_per_tile_x_row = WARP_SIZE / QI3_K;
     const int kbxd = k % blocks_per_tile_x_row;
     float * x_dmf = (float *) x_dm;
 

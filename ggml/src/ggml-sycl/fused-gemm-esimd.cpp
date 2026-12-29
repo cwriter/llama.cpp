@@ -1246,7 +1246,7 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq1_m, MR> : grouped_gemm_es
 // T is the dpas operand type, sycl::half or bfloat16: the type B is packed in. A is decoded in half
 // either way and converted for bf16 (see the double rounding note at the conversion). AOS: the weight
 // is in the canonical block layout rather than the reorder (SoA) one. A: the grouped_gemm_arch built for.
-// kernel-lint: allow narrow,single (grouped|dense)_gemm_esimd_kernel<  # rows of the tile are a stride apart, so each field is one gather of dwords (16-bit fields as they are), and grid entries are looked up at data dependent indices
+// kernel-lint: allow call,narrow,single (grouped|dense)_gemm_esimd_kernel<  # rows of the tile are a stride apart, so each field is one gather of dwords (16-bit fields as they are), and grid entries are looked up at data dependent indices; the calls divide the thread index once per thread
 template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct grouped_gemm_esimd_kernel {
     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
 
@@ -1279,8 +1279,10 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
 
         const int mblocks = M / MR;
         const int gid     = it.get_global_id(0);
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per thread
         const int t       = gid / mblocks;
         const int m0      = (gid % mblocks) * MR;
+        // NOLINTEND(custom-sycl-int-div)
 
         const ggml_sycl_grouped_gemm_tile tile = tiles[t];
         if (tile.n1 <= tile.n0) {
@@ -1408,13 +1410,17 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
         const int mblocks = M / MR;
         const int ntiles  = (N + BNT - 1) / BNT;
         const int gall    = it.get_global_id(0);
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per thread
         const int kr      = gall / (mblocks * ntiles);
         const int gid     = gall - kr * mblocks * ntiles;
         const int grp     = gid / (GM * ntiles);
+        // NOLINTEND(custom-sycl-int-div)
         const int in      = gid - grp * GM * ntiles;
         const int gm      = GM < mblocks - grp * GM ? GM : mblocks - grp * GM;
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per thread
         const int mb      = grp * GM + in % gm;
         const int t       = in / gm;
+        // NOLINTEND(custom-sycl-int-div)
         const int m0      = mb * MR;
         const int n0      = t * BNT;
         const int ncols   = BNT < N - n0 ? BNT : N - n0;
@@ -1423,8 +1429,10 @@ template <typename block_q_t, typename T, bool AOS, typename A, int NT> struct d
         const grouped_gemm_esimd::slice<MR, typename A::HW> sl  = { (const uint8_t *) weights, M, bpr, M * bpr, m0,
                                                                     AOS, F::bytes };
         // K range of this thread, in whole stored blocks
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per thread
         const int kb_begin = (kr * bpr / KR) * KPB;
         const int kb_end   = ((kr + 1) * bpr / KR) * KPB;
+        // NOLINTEND(custom-sycl-int-div)
 
         grouped_gemm_core<F, T, A, NT, 1, true> core;
         core.init(kb_end - kb_begin);

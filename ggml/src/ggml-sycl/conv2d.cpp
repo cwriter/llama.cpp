@@ -72,10 +72,15 @@ static void conv2d_kernel(const float * input, const T * kernel, float * output,
         return;
     }
 
-    const int64_t out_x  = global_idx % P.OW;
-    const int64_t out_y  = (global_idx / P.OW) % P.OH;
-    const int64_t c_out  = (global_idx / (P.OW * P.OH)) % P.OC;
-    const int64_t n      = global_idx / (P.OW * P.OH * P.OC);
+    // work-item ids are below 2^31
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
+    const uint32_t row   = (uint32_t) global_idx / (uint32_t) P.OW;
+    const uint32_t plane = row / (uint32_t) P.OH;
+    const int64_t n      = plane / (uint32_t) P.OC;
+    // NOLINTEND(custom-sycl-int-div)
+    const int64_t out_x  = global_idx - row * P.OW;
+    const int64_t out_y  = row - plane * P.OH;
+    const int64_t c_out  = plane - n * P.OC;
 
     float acc = 0.0f;
 

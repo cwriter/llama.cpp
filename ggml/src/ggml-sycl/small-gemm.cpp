@@ -24,8 +24,9 @@ static void small_gemm_f32(const float * __restrict__ a, const float * __restric
     const int  ks  = lid - t * KSPLIT;
     const int  o   = item.get_group(0) * TILE_MN + t;
     const bool ok  = o < M * N;
-    const int  m   = ok ? o % M : 0;
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per output
     const int  n   = ok ? o / M : 0;
+    const int  m   = ok ? o - n * M : 0;
 
     float acc = 0.0f;
     if (ok) {

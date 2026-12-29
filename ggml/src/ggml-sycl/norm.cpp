@@ -587,9 +587,11 @@ static void l2_norm_f32_batch(l2_batch_ptrs p, l2_batch_strides st, const int nc
     const int r   = item_ct1.get_group(2);  // flattened row over ne1*ne2*ne3
     const int tid = item_ct1.get_local_id(2);
 
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
     const int i1 = r % st.ne1;
     const int i2 = (r / st.ne1) % st.ne2;
     const int i3 = r / (st.ne1 * st.ne2);
+    // NOLINTEND(custom-sycl-int-div)
 
     const float * x   = p.src[t] + i3 * st.ss3 + i2 * st.ss2 + i1 * st.ss1;
     float *       dst = p.dst[t] + i3 * st.ds3 + i2 * st.ds2 + i1 * st.ds1;
@@ -606,6 +608,7 @@ static void l2_norm_f32_batch(l2_batch_ptrs p, l2_batch_strides st, const int nc
     }
 }
 
+// kernel-lint: allow private l2_norm_f32_batch_sycl  # the pointer and stride tables are indexed by tensor
 template <int warp_size>
 static void l2_norm_f32_batch_sycl(l2_batch_ptrs p, l2_batch_strides st, const int n_tensors,
                                    const int ncols, const int nrows_total, const float eps,
@@ -1172,9 +1175,12 @@ void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * d
                 const int row = item_ct1.get_group(2);
                 const int tid = item_ct1.get_local_id(2);
 
-                const int64_t i1 = row % n1;
-                const int64_t i2 = (row / n1) % n2;
-                const int64_t i3 = row / (n1 * n2);
+                // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
+                const int     r1 = row / (int) n1;
+                const int64_t i3 = r1 / (int) n2;
+                // NOLINTEND(custom-sycl-int-div)
+                const int64_t i1 = row - r1 * n1;
+                const int64_t i2 = r1 - i3 * n2;
 
                 const float *__restrict x_row = x_base + i3 * xs3 + i2 * xs2 + i1 * xs1;
                 const float *__restrict g_row = g_base + i3 * gs3 + i2 * gs2 + i1 * gs1;

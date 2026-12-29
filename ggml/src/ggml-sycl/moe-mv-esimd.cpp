@@ -306,6 +306,7 @@ template <int N> ESIMD_INLINE simd<uint8_t, N> moe_mv_load_bytes(const uint8_t *
 }
 
 template <int N> ESIMD_INLINE simd<float, N> moe_mv_load_half(const uint8_t * p) {
+    // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<sycl::half, N> h = block_load<sycl::half, N>((const sycl::half *) p, element_aligned_tag{});
     return simd<float, N>(h);
 }
@@ -569,6 +570,7 @@ struct moe_mv_iq3_s : moe_mv_format {
         simd<uint8_t, 64 * N> qs   = block_load<uint8_t, 64 * N>(p + ib * 64);
         simd<uint8_t, 8 * N>  qh   = block_load<uint8_t, 8 * N>(p + nb * 64 + ib * 8);
         simd<uint8_t, 32 * N> sg   = block_load<uint8_t, 32 * N>(p + nb * 72 + ib * 32);
+        // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
         simd<uint16_t, 3 * N> meta = block_load<uint16_t, 3 * N>((const uint16_t *) (p + nb * 104 + ib * 6), element_aligned_tag{});
         const simd<uint32_t, 64> lane(0, 1);
 #pragma unroll

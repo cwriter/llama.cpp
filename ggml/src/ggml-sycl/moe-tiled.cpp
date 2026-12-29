@@ -45,7 +45,7 @@ using moe_arch = grouped_gemm_xe2;
 // its accumulators to the gate thread through SLM. One thread holding both products' accumulators kept too few
 // registers for loads in flight and ran 1.5x slower than two separate launches, and interleaving the products'
 // k steps in one thread evicted the weight lines from L1 between steps (6.8x slower).
-// kernel-lint: allow narrow,single moe_gate_up_kernel<  # rows of the tile are a stride apart, so each field is one gather of dwords (16-bit fields as they are), and grid entries are looked up at data dependent indices
+// kernel-lint: allow call,narrow,single moe_gate_up_kernel<  # rows of the tile are a stride apart, so each field is one gather of dwords (16-bit fields as they are), and grid entries are looked up at data dependent indices; the call divides the thread index once per thread
 template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
     using F = grouped_gemm_esimd_a<block_q_t, moe_arch::MR>;
     static constexpr int SLM_X  = (F::slm_bytes + 63) / 64 * 64; // the exchange, past the format's table
@@ -82,8 +82,10 @@ template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
         const int q       = it.get_local_id(0); // 0 gate, 1 up
         const int mblocks = n_ff / MR;
         const int w       = it.get_group(0);
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per thread
         const int t       = w / mblocks;
         const int m0      = (w % mblocks) * MR;
+        // NOLINTEND(custom-sycl-int-div)
 
         const ggml_sycl_grouped_gemm_tile tile = tiles[t];
         if (tile.n1 <= tile.n0) {

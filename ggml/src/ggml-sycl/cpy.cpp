@@ -168,6 +168,7 @@ static __dpct_inline__ sycl::int4 cpy_unravel(int i, const cpy_dim & ne0, const 
 
 // byte offset of those indices, nb0 is the size of a block of qk values
 static __dpct_inline__ int64_t cpy_offset(const sycl::int4 & i, int qk, int nb0, int nb1, int nb2, int nb3) {
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per block
     return (int64_t) (i.x() / qk) * nb0 + (int64_t) i.y() * nb1 + (int64_t) i.z() * nb2 + (int64_t) i.w() * nb3;
 }
 
@@ -993,7 +994,7 @@ inline float ggml_sycl_src_to_f32<ggml_bf16_t>(const ggml_bf16_t & x) {
 }
 #endif
 
-// kernel-lint: allow narrow,single ggml_sycl_quantize_rows_q<  # rarely used quantizer shared by all types: one block per lane, its bytes are written one by one at 2-byte alignment
+// kernel-lint: allow spill,private,narrow,single ggml_sycl_quantize_rows_q<  # rarely used quantizer shared by all types: one block per lane, its bytes are written one by one at 2-byte alignment
 template <typename SrcScalar, cpy_kernel_t quantize_block, int qk>
 static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_t ne,
                                       const int64_t ne00, const int64_t ne01, const int64_t ne02,
@@ -1002,7 +1003,7 @@ static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_
                                       const size_t nb10, const size_t nb11, const size_t nb12, const size_t nb13,
                                       queue_ptr stream) {
     GGML_ASSERT(ne % qk == 0);
-    GGML_ASSERT(ne00 % qk == 0);
+    GGML_ASSERT(ne00 % qk == 0 && ne10 % qk == 0);
 
     const int64_t total_blocks = ne / qk;
     constexpr int block_size = 256;
@@ -1015,19 +1016,16 @@ static void ggml_sycl_quantize_rows_q(const char * cx, char * cdst, const int64_
             return;
         }
 
-        const int64_t i = block_idx * qk;
-
-        const int64_t i03 = i / (ne00 * ne01 * ne02);
-        const int64_t i02 = (i - i03 * ne00 * ne01 * ne02) / (ne00 * ne01);
-        const int64_t i01 = (i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00) / ne00;
-        const int64_t i00 = i - i03 * ne00 * ne01 * ne02 - i02 * ne01 * ne00 - i01 * ne00;
-        const size_t x_offset = i00 * nb00 + i01 * nb01 + i02 * nb02 + i03 * nb03;
-
-        const int64_t i13 = i / (ne10 * ne11 * ne12);
-        const int64_t i12 = (i - i13 * ne10 * ne11 * ne12) / (ne10 * ne11);
-        const int64_t i11 = (i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11) / ne10;
-        const int64_t i10 = i - i13 * ne10 * ne11 * ne12 - i12 * ne10 * ne11 - i11 * ne10;
-        const size_t dst_offset = (i10 / qk) * nb10 + i11 * nb11 + i12 * nb12 + i13 * nb13;
+        // both shapes hold whole blocks per row
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit block positions, the two shapes can differ
+        const uint32_t sblk = ne00 / qk, dblk = ne10 / qk;
+        const uint32_t s1 = (uint32_t) block_idx / sblk, s2 = s1 / (uint32_t) ne01, s3 = s2 / (uint32_t) ne02;
+        const uint32_t d1 = (uint32_t) block_idx / dblk, d2 = d1 / (uint32_t) ne11, d3 = d2 / (uint32_t) ne12;
+        // NOLINTEND(custom-sycl-int-div)
+        const size_t x_offset = (size_t) ((uint32_t) block_idx - s1 * sblk) * qk * nb00 + (s1 - s2 * (uint32_t) ne01) * nb01 +
+                                (s2 - s3 * (uint32_t) ne02) * nb02 + s3 * nb03;
+        const size_t dst_offset = ((uint32_t) block_idx - d1 * dblk) * nb10 + (d1 - d2 * (uint32_t) ne11) * nb11 +
+                                  (d2 - d3 * (uint32_t) ne12) * nb12 + d3 * nb13;
 
         float xf[qk];
         if (nb00 == sizeof(SrcScalar)) {

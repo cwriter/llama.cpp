@@ -45,6 +45,7 @@ ESIMD_INLINE void scale_blocks(step & v, simd<float, 8> s, simd<float, 8> m) {
 }
 
 template <int N> ESIMD_INLINE simd<float, N> load_half(const uint8_t * p) {
+    // NOLINTNEXTLINE(custom-esimd-narrow-alignment): 2-byte aligned for an odd block index
     simd<sycl::half, N> h = esimd::block_load<sycl::half, N>((const sycl::half *) p, esimd::element_aligned_tag{});
     return esimd::convert<float>(h);
 }
@@ -298,6 +299,7 @@ template <typename F> struct dequant_kernel {
         for (int g = 0; g < 16; ++g) {
             h.template select<16, 1>(group_offset<F::SPLIT>(g)) = t.template select<16, 1>(16 * g);
         }
+        // NOLINTNEXTLINE(custom-esimd-narrow-alignment): the caller sets the alignment of out
         esimd::block_store<sycl::half, 256>(out + i * 256, h, esimd::element_aligned_tag{});
     }
 };

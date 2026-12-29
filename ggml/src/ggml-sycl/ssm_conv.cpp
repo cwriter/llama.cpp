@@ -28,9 +28,13 @@ static __dpct_inline__ void ssm_conv_element(
 ) {
     // src is token-contiguous per channel, dst is channel-contiguous per token,
     // so indexing token-fastest coalesces the d_conv loads.
-    const int token   = static_cast<int>(idx % n_t);
-    const int channel = static_cast<int>((idx / n_t) % d_inner);
-    const int seq     = static_cast<int>(idx / (static_cast<size_t>(n_t) * static_cast<size_t>(d_inner)));
+    // work-item ids are below 2^31
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
+    const uint32_t row     = static_cast<uint32_t>(idx) / static_cast<uint32_t>(n_t);
+    const int      seq     = row / static_cast<uint32_t>(d_inner);
+    // NOLINTEND(custom-sycl-int-div)
+    const int      token   = static_cast<uint32_t>(idx) - row * n_t;
+    const int      channel = row - seq * d_inner;
 
     const TX *s = src_data
         + static_cast<size_t>(seq) * static_cast<size_t>(src_stride_seq)
@@ -134,17 +138,15 @@ static void kernel_ssm_conv_impl(
 // stride 33, coprime with 32 banks, so both phases are bank-conflict-free.
 template <int DC, int TT, int TC, int WG, typename TX, typename TW>
 static __dpct_inline__ void ssm_conv_tile(
-    nd_item<1> it, local_accessor<float, 1> tile, const TX *src_data, const TW *weights,
-    float *dst_data, int n_t, int nt_tiles, int nc_tiles, int src_stride_inner,
+    nd_item<3> it, local_accessor<float, 1> tile, const TX *src_data, const TW *weights,
+    float *dst_data, int n_t, int src_stride_inner,
     int src_stride_seq, int dst_stride_token, int dst_stride_seq, bool apply_silu,
     const float *bias
 ) {
-    const int    lid = static_cast<int>(it.get_local_id(0));
-    const size_t g   = it.get_group(0);
-    const int    tt  = static_cast<int>(g % nt_tiles);
-    const int    ct  = static_cast<int>((g / nt_tiles) % nc_tiles);
-    const int    seq = static_cast<int>(g / (static_cast<size_t>(nt_tiles) * nc_tiles));
-    const int    t0 = tt * TT, c0 = ct * TC;
+    const int lid = static_cast<int>(it.get_local_id(2));
+    const int seq = static_cast<int>(it.get_group(0));
+    const int c0  = static_cast<int>(it.get_group(1)) * TC;
+    const int t0  = static_cast<int>(it.get_group(2)) * TT;
 
     const int ti = lid % TT;
     const int cj = lid / TT;
@@ -191,14 +193,14 @@ static void kernel_ssm_conv_tiled(
     constexpr int TT = 32, TC = 32, WG = 256;
     const int nt_tiles = (n_t + TT - 1) / TT;
     const int nc_tiles = d_inner / TC;
-    const size_t groups = static_cast<size_t>(nt_tiles) * nc_tiles * n_s;
+    const nd_range<3> ndr(range<3>(n_s, nc_tiles, static_cast<size_t>(nt_tiles) * WG), range<3>(1, 1, WG));
 
     if constexpr (FUSED) {
         q.submit([&](handler &h) {
             local_accessor<float, 1> tile(range<1>(TC * (TT + 1)), h);
-            h.parallel_for(nd_range<1>(range<1>(groups * WG), range<1>(WG)), [=](nd_item<1> it) {
-                ssm_conv_tile<DC, TT, TC, WG>(it, tile, src_data, weights, dst_data, n_t, nt_tiles,
-                                              nc_tiles, src_stride_inner, src_stride_seq,
+            h.parallel_for(ndr, [=](nd_item<3> it) {
+                ssm_conv_tile<DC, TT, TC, WG>(it, tile, src_data, weights, dst_data, n_t,
+                                              src_stride_inner, src_stride_seq,
                                               dst_stride_token, dst_stride_seq, apply_silu, bias);
             });
         });
@@ -208,9 +210,9 @@ static void kernel_ssm_conv_tiled(
 
         q.submit([&](handler &h) {
             local_accessor<float, 1> tile(range<1>(TC * (TT + 1)), h);
-            h.parallel_for(nd_range<1>(range<1>(groups * WG), range<1>(WG)), [=](nd_item<1> it) {
-                ssm_conv_tile<DC, TT, TC, WG>(it, tile, src_data, weights, dst_data, n_t, nt_tiles,
-                                              nc_tiles, src_stride_inner, src_stride_seq,
+            h.parallel_for(ndr, [=](nd_item<3> it) {
+                ssm_conv_tile<DC, TT, TC, WG>(it, tile, src_data, weights, dst_data, n_t,
+                                              src_stride_inner, src_stride_seq,
                                               dst_stride_token, dst_stride_seq, false, nullptr);
             });
         });

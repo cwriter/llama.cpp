@@ -212,9 +212,11 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
             return;
         }
 
+        // NOLINTBEGIN(custom-sycl-int-div): stride_j is a constant in every call
         const int j0_start = stride_j == warp_size ? 0 : ((J/2)/cpy_ne) - ((J/2)/cpy_ne) % (2*stride_j);
         const int j0_stop  =                             ((J/2)/cpy_ne) - ((J/2)/cpy_ne) % (1*stride_j);
         const int stride_i = warp_size / stride_j;
+        // NOLINTEND(custom-sycl-int-div)
 
         if (j0_start == j0_stop) {
             return;
@@ -223,6 +225,7 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
 #pragma unroll
         for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
             const int i = i0 + item_ct1.get_local_id(1) * stride_i +
+                          // NOLINTNEXTLINE(custom-sycl-int-div): stride_j is a constant in every call
                           (stride_j == warp_size ? 0 : item_ct1.get_local_id(2) / stride_j);
 
             if (i0 + nwarps*stride_i <= I || i < I) {
@@ -235,6 +238,7 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
 #pragma unroll
                 for (int j0 = j0_start; j0 < j0_stop; j0 += stride_j) {
                     const int j = j0 * cpy_ne + (stride_j == warp_size ? item_ct1.get_local_id(2) :
+                                                                         // NOLINTNEXTLINE(custom-sycl-int-div): stride_j is a constant in every call
                                                                          item_ct1.get_local_id(2) % stride_j) *
                                                     cpy_ne;
 
@@ -283,9 +287,11 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
             return;
         }
 
+        // NOLINTBEGIN(custom-sycl-int-div): stride_j is a constant in every call
         const int j0_start = stride_j == warp_size ? 0 : (J/cpy_ne) - (J/cpy_ne) % (2*stride_j);
         const int j0_stop  =                             (J/cpy_ne) - (J/cpy_ne) % (1*stride_j);
         const int stride_i = warp_size / stride_j;
+        // NOLINTEND(custom-sycl-int-div)
 
         if (j0_start == j0_stop) {
             return;
@@ -294,6 +300,7 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
 #pragma unroll
         for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
             const int i = i0 + item_ct1.get_local_id(1) * stride_i +
+                          // NOLINTNEXTLINE(custom-sycl-int-div): stride_j is a constant in every call
                           (stride_j == warp_size ? 0 : item_ct1.get_local_id(2) / stride_j);
 
             if (i0 + nwarps*stride_i <= I || i < I) {
@@ -306,6 +313,7 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
 #pragma unroll
                 for (int j0 = j0_start; j0 < j0_stop; j0 += stride_j) {
                     const int j = j0 * (cpy_ne / 2) + (stride_j == warp_size ? item_ct1.get_local_id(2) :
+                                                                               // NOLINTNEXTLINE(custom-sycl-int-div): stride_j is a constant in every call
                                                                                item_ct1.get_local_id(2) % stride_j) *
                                                           (cpy_ne / 2);
 
@@ -840,7 +848,7 @@ template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool 
 /*
 The total declared local variable size in device function flash_attn_tile exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure.
 */
-// kernel-lint: allow narrow,single flash_attn_tile<  # tile loads widen to the size the head and the template allow; left are canonical 2-byte aligned q8_0 blocks, f16 mask cells and out of range rows, tested per row
+// kernel-lint: allow spill,private,narrow,single flash_attn_tile<  # tile loads widen to the size the head and the template allow; left are canonical 2-byte aligned q8_0 blocks, f16 mask cells and out of range rows, tested per row; the tile sizes are chosen per device and the largest ones keep a tile of scores in private memory
 static void flash_attn_tile(const char *  Q,
                             const char *  K,
                             const char *  V,

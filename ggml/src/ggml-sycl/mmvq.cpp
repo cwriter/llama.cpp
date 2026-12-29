@@ -2452,7 +2452,7 @@ void ggml_sycl_build_moe_route_order(
             if (route >= n_routes) {
                 return;
             }
-            const uint32_t token = route / n_experts_used;
+            const uint32_t token = route / n_experts_used;  // NOLINT(custom-sycl-int-div): 32-bit, once per route
             const uint32_t slot  = route - token * n_experts_used;
             const int32_t * ids_token = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
             const int32_t expert = ids_token[slot];
@@ -2501,7 +2501,7 @@ void ggml_sycl_build_moe_route_order(
             if (route >= n_routes) {
                 return;
             }
-            const uint32_t token = route / n_experts_used;
+            const uint32_t token = route / n_experts_used;  // NOLINT(custom-sycl-int-div): 32-bit, once per route
             const uint32_t slot  = route - token * n_experts_used;
             const int32_t * ids_token = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
             const int32_t expert = ids_token[slot];
@@ -2634,6 +2634,7 @@ static void mul_mat_vec_moe_ordered_xmx(
                 int8_t value = 0;
                 if (route_local < route_count) {
                     const uint32_t route = sorted_routes[route_base + route_local];
+                    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
                     const uint32_t token = route / (experts_used > 0 ? experts_used : n_experts_used);
                     const uint32_t slot  = route - token * (experts_used > 0 ? experts_used : n_experts_used);
                     const block_q8_1 * y = (const block_q8_1 *) ((const char *) vy_base +
@@ -2646,6 +2647,7 @@ static void mul_mat_vec_moe_ordered_xmx(
                 float scale = 0.0f;
                 if (route_local < route_count) {
                     const uint32_t route = sorted_routes[route_base + route_local];
+                    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
                     const uint32_t token = route / (experts_used > 0 ? experts_used : n_experts_used);
                     const uint32_t slot  = route - token * (experts_used > 0 ? experts_used : n_experts_used);
                     const block_q8_1 * y = (const block_q8_1 *) ((const char *) vy_base +
@@ -2686,6 +2688,7 @@ static void mul_mat_vec_moe_ordered_xmx(
             const int row = row_base + row_local;
             if (row < nrows && route_local < route_count) {
                 const uint32_t route = sorted_routes[route_base + route_local];
+                // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
                 const uint32_t token = route / (experts_used > 0 ? experts_used : n_experts_used);
                 const uint32_t slot  = route - token * (experts_used > 0 ? experts_used : n_experts_used);
                 float * dst = (float *) ((char *) dst_base +
@@ -3069,12 +3072,16 @@ static void mul_mat_vec_q_moe(
     auto sg = item_ct1.get_sub_group();
 
     const int wg_idx       = item_ct1.get_group(0);
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit
     const int route_idx    = wg_idx / block_num_y;
-    const int expert_idx   = route_idx % n_experts_used;
-    const int token_idx    = (route_idx / n_experts_used) % n_tokens;
+    const int token_all    = route_idx / n_experts_used;
+    // NOLINTEND(custom-sycl-int-div)
+    const int expert_idx   = route_idx - token_all * n_experts_used;
     // weights that share vy and ids_dev are stacked after each other in the grid
-    const int mat_idx      = route_idx / (n_experts_used * n_tokens);
-    const int group_y      = wg_idx % block_num_y;
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
+    const int mat_idx      = token_all / n_tokens;
+    const int token_idx    = token_all - mat_idx * n_tokens;
+    const int group_y      = wg_idx - route_idx * block_num_y;
 
     // Determine sub-group ID and lane ID within this work-group
     const int sg_id        = item_ct1.get_local_id(0) / WARP_SIZE;
@@ -3142,7 +3149,7 @@ static void mul_mat_vec_q_moe(
     }
 }
 
-// kernel-lint: allow narrow,single launch_mul_mat_vec_q_moe(_ordered_impl)?<  # canonical blocks of an expert, 2-byte aligned; the common types take the ESIMD expert kernels, this is the fallback
+// kernel-lint: allow private,narrow,single launch_mul_mat_vec_q_moe(_ordered_impl)?<  # canonical blocks of an expert, 2-byte aligned; the common types take the ESIMD expert kernels, this is the fallback
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_sycl_t vec_dot_q_sycl>
 static void launch_mul_mat_vec_q_moe(
     const void * vx_base, const void * vy, const int32_t * ids_dev,

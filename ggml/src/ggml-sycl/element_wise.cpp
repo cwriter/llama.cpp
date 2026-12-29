@@ -1117,8 +1117,11 @@ static void swiglu_oai_kernel(const T * x, const T * g, T * dst, const int64_t k
         return;
     }
 
-    const int64_t j0 = (i / n) * o0 + (i % n);
-    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
+    const int64_t row = (uint32_t) i / (uint32_t) n;  // work-item ids are below 2^31
+    const int64_t col = i - row * n;
+    const int64_t j0  = row * o0 + col;
+    const int64_t j1  = row * o1 + col;
 
     float xi = x[j0];
     float gi = g[j1];
@@ -1216,8 +1219,11 @@ static void swiglu_clamp_kernel(const T *        gate,
         return;
     }
 
-    const int64_t j0 = (i / n) * o0 + (i % n);
-    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per element
+    const int64_t row = (uint32_t) i / (uint32_t) n;  // work-item ids are below 2^31
+    const int64_t col = i - row * n;
+    const int64_t j0  = row * o0 + col;
+    const int64_t j1  = row * o1 + col;
 
     const float gate_value = sycl::fmin((float) gate[j0], limit);
     const float up_value   = sycl::fmax(sycl::fmin((float) up[j1], limit), -limit);

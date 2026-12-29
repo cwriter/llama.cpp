@@ -81,11 +81,14 @@ static void top_k_mask_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
         [=](sycl::nd_item<1> it) {
             const int64_t ir  = (int64_t) it.get_group(0);
             const int64_t lid = (int64_t) it.get_local_id(0);
-            const int64_t i1  = ir % ne1;
-            const int64_t i2  = (ir / ne1) % ne2;
-            const int64_t i3  = ir / (ne1 * ne2);
+            // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
+            const uint32_t ir1 = (uint32_t) ir / (uint32_t) ne1;
+            const uint32_t i3  = ir1 / (uint32_t) ne2;
+            const uint32_t i2  = ir1 - i3 * (uint32_t) ne2;
+            const uint32_t i1  = (uint32_t) ir - ir1 * (uint32_t) ne1;
 
-            const char * mask_row  = mask_d + (i1 % m1) * sm1 + (i2 % m2) * sm2 + (i3 % m3) * sm3;
+            const char * mask_row  = mask_d + (i1 % (uint32_t) m1) * sm1 + (i2 % (uint32_t) m2) * sm2 + (i3 % (uint32_t) m3) * sm3;
+            // NOLINTEND(custom-sycl-int-div)
             T *          dst_row   = (T *) (dst_d + i1 * sd1 + i2 * sd2 + i3 * sd3);
             const char * top_k_row = top_k_d + i1 * sk1 + i2 * sk2 + i3 * sk3;
 
@@ -254,9 +257,12 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(n_groups) * block_size), sycl::range<1>(block_size)),
         [=](sycl::nd_item<1> item) {
             const int64_t ig  = item.get_group(0);
-            const int64_t g   = ig % n_grp1;
-            const int64_t i2  = (ig / n_grp1) % ne2;
-            const int64_t i3  = ig / (n_grp1 * ne2);
+            // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
+            const uint32_t ig1 = (uint32_t) ig / (uint32_t) n_grp1;
+            const int64_t  i3  = ig1 / (uint32_t) ne2;
+            // NOLINTEND(custom-sycl-int-div)
+            const int64_t g   = ig - (int64_t) ig1 * n_grp1;
+            const int64_t i2  = ig1 - i3 * ne2;
             const int64_t tid = item.get_local_id(0);
             const int64_t wg  = item.get_local_range(0);
             auto          grp = item.get_group();
@@ -287,12 +293,12 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
             sycl::group_barrier(grp);
 
             for (int64_t k = tid; k < static_cast<int64_t>(n_group) * n_top; k += wg) {
-                const int     j  = static_cast<int>(k / n_top);
+                const int     j  = (uint32_t) k / (uint32_t) n_top;  // NOLINT(custom-sycl-int-div): 32-bit, once per pick
                 const int64_t i1 = g * n_group + j;
                 if (i1 >= ne1) {
                     break;
                 }
-                const int32_t p = top_k_d[(k % n_top) * sk0 + i1 * sk1 + i2 * sk2 + i3 * sk3];
+                const int32_t p = top_k_d[(k - j * n_top) * sk0 + i1 * sk1 + i2 * sk2 + i3 * sk3];
                 if (p < 0 || p >= n_pick) {
                     continue;
                 }
@@ -326,10 +332,10 @@ static void top_k_rows_grouped_sycl(ggml_backend_sycl_context & ctx, ggml_tensor
 
             const int64_t e_extra = n_listed * n_blk;
             for (int64_t k = tid; k < static_cast<int64_t>(n_group) * n_extra; k += wg) {
-                const int     j  = static_cast<int>(k / n_extra);
+                const int     j  = (uint32_t) k / (uint32_t) n_extra;  // NOLINT(custom-sycl-int-div): 32-bit, once per cell
                 const int64_t i1 = g * n_group + j;
                 emit(e_extra + k,
-                     i1 < ne1 ? extra_d[(k % n_extra) * se0 + i1 * se1 + i2 * se2 + i3 * se3] : -1,
+                     i1 < ne1 ? extra_d[(k - j * n_extra) * se0 + i1 * se1 + i2 * se2 + i3 * se3] : -1,
                      1u << j);
             }
             for (int64_t e = e_extra + static_cast<int64_t>(n_group) * n_extra + tid; e < n_res; e += wg) {
@@ -426,10 +432,12 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
                 const int      tid = item.get_local_id(1);
                 const int      wg  = item.get_local_range(1);
                 const int      e0  = item.get_group(1) * wg;
+                // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
                 const uint32_t ir1 = ir / (uint32_t) ne1;
                 const int64_t  i1  = ir - ir1 * (uint32_t) ne1;
                 const int64_t  i2  = ir1 % (uint32_t) ne2;
                 const int64_t  i3  = ir1 / (uint32_t) ne2;
+                // NOLINTEND(custom-sycl-int-div)
 
                 T             * dst_row   = dst_d   + i1 * sd1 + i2 * sd2 + i3 * sd3;
                 const int32_t * top_k_row = top_k_d + i1 * sk1 + i2 * sk2 + i3 * sk3;
@@ -464,10 +472,12 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
                         }
                         sycl::group_barrier(item.get_group());
                     }
+                    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, outside the loops
                     const int parts = (uint32_t) wg / (uint32_t) nk;
                     nr              = parts * nk;
                     const int slice = (uint32_t) (n4 + parts - 1) / (uint32_t) parts;
                     const int part  = (uint32_t) tid / (uint32_t) nk;
+                    // NOLINTEND(custom-sycl-int-div)
                     if (part < parts) {
                         const int     k  = k0 + tid - part * nk;
                         const int32_t p  = use_slm ? picks_d[k] : top_k_row[k * sk0];

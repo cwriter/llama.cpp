@@ -208,15 +208,18 @@ struct fa_xmx_params {
     float *      ml;        // [kvh][wg][max, sum][row]
 };
 
+// kernel-lint: allow call fa_xmx_(pack_q|attend|finish)<  # the thread index is divided once per thread
 template <int D> void fa_xmx_pack_q(sycl::queue & q, const fa_xmx_params p) {
     constexpr int R = FA_XMX_R;
     // ESIMD kernels go out as nd_range: a plain range may be rounded up by the runtime, and the extra
     // work-items, which an ESIMD kernel cannot see, would read and write past the buffers
     q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh * p.nwg, R }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int      g = it.get_global_id(0), r = it.get_global_id(1);
+        // NOLINTBEGIN(custom-sycl-int-div): once per thread
         const int      w = g % p.nwg;
         const int      h = g / p.nwg * p.G + w / p.nwq;
         const int      t = w % p.nwq * R + r;
+        // NOLINTEND(custom-sycl-int-div)
         simd<float, D> x = 0.0f;
         if (t < p.nq) {
             x.copy_from((const float *) (p.Q + h * p.nbq2 + t * p.nbq1), element_aligned);
@@ -289,8 +292,10 @@ template <int D, bool MASK> void fa_xmx_attend(sycl::queue & q, const fa_xmx_par
             slm_init<S_S + T * R * 4>();
             const int    gi = it.get_group(0);
             const int    w  = it.get_local_id(1);
+            // NOLINTBEGIN(custom-sycl-int-div): once per thread
             const int    h  = gi / p.nwg;
             const int    t0 = gi % p.nwg % p.nwq * R;
+            // NOLINTEND(custom-sycl-int-div)
             const half * qp = p.q + (size_t) gi * D * R;
             const half * kp = p.k + (size_t) h * p.kg_stride * 16 * D;
             const half * vp = p.v + (size_t) h * p.kg_stride * 16 * D;
@@ -439,9 +444,11 @@ template <int D> void fa_xmx_finish(sycl::queue & q, const fa_xmx_params p) {
     constexpr int R = FA_XMX_R;
     q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh * p.nwg * R, D / 16 }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int g = it.get_global_id(0) / R, r = it.get_global_id(0) % R, d = it.get_global_id(1);
+        // NOLINTBEGIN(custom-sycl-int-div): once per thread
         const int w = g % p.nwg;
         const int h = g / p.nwg * p.G + w / p.nwq;
         const int t = w % p.nwq * R + r;
+        // NOLINTEND(custom-sycl-int-div)
         if (t < p.nq) {
             simd<float, 16> x;
             x.copy_from(p.o + (((size_t) g * (D / 16) + d) * R + r) * 16);

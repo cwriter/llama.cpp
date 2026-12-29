@@ -3,7 +3,7 @@
 #include "common.hpp"
 #include "gla.hpp"
 
-// kernel-lint: allow single gated_linear_attn_f32_kernel<  # one state column per item, read once before the token loop, rows are a head size apart
+// kernel-lint: allow private,single gated_linear_attn_f32_kernel<  # one state column per item, read once before the token loop, rows are a head size apart; unrolling the loops over the state only turns the array into spills
 template <u_int HEAD_SIZE>
 static void gated_linear_attn_f32_kernel(const dpct::queue_ptr stream, u_int B, u_int T, u_int C, u_int H, float scale,
                                          const float * k, const float * v, const float * r, const float * td,
@@ -23,8 +23,8 @@ static void gated_linear_attn_f32_kernel(const dpct::queue_ptr stream, u_int B, 
             u_int tid = item.get_local_id(0);
             u_int bid = item.get_group(0);
 
-            u_int batch_i = bid / H;
-            u_int head_i  = bid % H;
+            u_int batch_i = bid / H;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+            u_int head_i  = bid - batch_i * H;
 
             float state[head_size];
 

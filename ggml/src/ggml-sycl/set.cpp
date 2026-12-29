@@ -19,12 +19,15 @@ inline void set_f32(const float* src, float* dst,
     if (idx >= total) return;
 
     // Convert linear index to 4D indices
-    const size_t i3 = idx / (ne2 * ne1 * ne0);
-    const size_t rem = idx % (ne2 * ne1 * ne0);
-    const size_t i2 = rem / (ne1 * ne0);
-    const size_t rem2 = rem % (ne1 * ne0);
-    const size_t i1 = rem2 / ne0;
-    const size_t i0 = rem2 % ne0;
+    // work-item ids are below 2^31
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
+    const uint32_t row = (uint32_t) idx / (uint32_t) ne0;
+    const uint32_t plane = row / (uint32_t) ne1;
+    const size_t i3 = plane / (uint32_t) ne2;
+    // NOLINTEND(custom-sycl-int-div)
+    const size_t i2 = plane - i3 * ne2;
+    const size_t i1 = row - plane * ne1;
+    const size_t i0 = idx - row * ne0;
 
     // Compute source and destination indices and copy
     dst[i0 + i1*nb[0] + i2*nb[1] + i3*nb[2] + offset_elem] =

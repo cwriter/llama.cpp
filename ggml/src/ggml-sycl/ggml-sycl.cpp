@@ -3547,6 +3547,7 @@ static void mul_mat_p021_f16_f32(
                       item_ct1.get_local_id(1);
     const int channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) +
                         item_ct1.get_local_id(0);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
     const int channel_x = channel / (nchannels_y / nchannels_x);
 
     const int nrows_y = ncols_x;
@@ -3603,6 +3604,7 @@ static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
 
     const int row_x = item_ct1.get_local_range(1) * item_ct1.get_group(1) + item_ct1.get_local_id(1);
     const int channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) + item_ct1.get_local_id(0);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
     const int channel_x = channel / channel_x_divisor;
 
     const int nrows_dst = nrows_x;
@@ -3645,6 +3647,7 @@ static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
                       item_ct1.get_local_id(1);
     const int channel = item_ct1.get_local_range(0) * item_ct1.get_group(0) +
                         item_ct1.get_local_id(0);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
     const int channel_x = channel / channel_x_divisor;
 
     const int nrows_dst = nrows_x;
@@ -3821,12 +3824,13 @@ static void ggml_mul_mat_vec_nc_bf16_f32_sycl(
 
     const sycl::range<3> block_nums(nchannels_y, nrows_x, 1);
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+    const int channel_ratio = nchannels_y / nchannels_x;
     stream->parallel_for(
         sycl::nd_range<3>(block_nums * block_dims, block_dims),
         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
             mul_mat_vec_nc_bf16_f32(vx, y, dst, ncols_x, nrows_x,
                                     stride0_x, stride1_x, stride2_x, stride3_x,
-                                    channel_stride_y, nchannels_y / nchannels_x, item_ct1);
+                                    channel_stride_y, channel_ratio, item_ct1);
         });
 }
 #endif
@@ -3838,6 +3842,7 @@ static void ggml_mul_mat_vec_nc_f16_f32_sycl(
 
     const sycl::range<3> block_nums(nchannels_y, nrows_x, 1);
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+    const int channel_ratio = nchannels_y / nchannels_x;
     {
         dpct::has_capability_or_fail(stream->get_device(),
                                      {sycl::aspect::fp16});
@@ -3847,7 +3852,7 @@ static void ggml_mul_mat_vec_nc_f16_f32_sycl(
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 mul_mat_vec_nc_f16_f32(vx, y, dst, ncols_x, nrows_x,
                                        stride0_x, stride1_x, stride2_x, stride3_x,
-                                       channel_stride_y, nchannels_y / nchannels_x, item_ct1);
+                                       channel_stride_y, channel_ratio, item_ct1);
             });
     }
 }
@@ -3898,7 +3903,8 @@ static void init_argsort_indices_padded(
         return;
     }
 
-    idx[gid] = (int) (gid % (size_t) ncols_pad);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
+    idx[gid] = (uint32_t) gid % (uint32_t) ncols_pad;  // work-item ids are below 2^31
 }
 
 template <ggml_sort_order order, typename T>
@@ -3917,8 +3923,9 @@ static void argsort_i32_global_pass(const T *                x,
         return;
     }
 
-    const int row = (int) (gid / (size_t) ncols_pad);
-    const int col = (int) (gid % (size_t) ncols_pad);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
+    const int row = (uint32_t) gid / (uint32_t) ncols_pad;  // work-item ids are below 2^31
+    const int col = (int) (gid - (size_t) row * ncols_pad);
     const int ixj = col ^ j;
 
     if (ixj <= col || ixj >= ncols_pad) {
@@ -3972,8 +3979,9 @@ static void copy_argsort_indices_unpadded(const int *              idx_padded,
         return;
     }
 
-    const int row = (int) (gid / (size_t) ncols);
-    const int col = (int) (gid % (size_t) ncols);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
+    const int row = (uint32_t) gid / (uint32_t) ncols;  // work-item ids are below 2^31
+    const int col = (int) (gid - (size_t) row * ncols);
 
     dst[(size_t) row * (size_t) ncols + (size_t) col] = idx_padded[(size_t) row * (size_t) ncols_pad + (size_t) col];
 }
@@ -4276,8 +4284,8 @@ static void top_k_sycl(
                 sycl::nd_range<1>(sycl::range<1>(nrows * nsplit) * block_dims, block_dims),
                 [=](sycl::nd_item<1> item_ct1) {
                     const int grp = item_ct1.get_group(0);
-                    const int row = grp / nsplit;
-                    const int part = grp % nsplit;
+                    const int row = grp / nsplit;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+                    const int part = grp - row * nsplit;
 
                     const int begin = part * nchunk;
                     int end = begin + nchunk;
@@ -5011,14 +5019,10 @@ static void tri_f32_sycl(
     const ggml_tri_type ttype,
     dpct::queue_ptr main_stream
 ) {
-    const size_t total = (size_t) ne0 * (size_t) ne1 * (size_t) ne2 * (size_t) ne3;
-
-    main_stream->parallel_for(sycl::range<1>(total), [=](sycl::id<1> tid) {
-        const int64_t idx = (int64_t) tid[0];
-
-        const int64_t i0 = idx % ne0;
-        const int64_t t1 = idx / ne0;
-        const int64_t i1 = t1 % ne1;
+    main_stream->parallel_for(sycl::range<3>(ne2 * ne3, ne1, ne0), [=](sycl::id<3> id) {
+        const int64_t i0  = id[2];
+        const int64_t i1  = id[1];
+        const int64_t idx = ((int64_t) id[0] * ne1 + i1) * ne0 + i0;
 
         bool keep = false;
         switch (ttype) {
@@ -5604,8 +5608,10 @@ static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::h
         return;
     }
 
-    const int64_t i03 = i13 / r3;
-    const int64_t i02 = i12 / r2;
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per item
+    const int64_t i03 = (uint32_t) i13 / (uint32_t) r3;
+    const int64_t i02 = (uint32_t) i12 / (uint32_t) r2;
+    // NOLINTEND(custom-sycl-int-div)
 
     const uint8_t * src0_bytes = reinterpret_cast<const uint8_t *>(src0_as_f16);
     const uint8_t * src1_bytes = reinterpret_cast<const uint8_t *>(src1_as_f16);
@@ -6670,7 +6676,8 @@ __dpct_inline__ static void k_copy_src1_to_contiguous(
     const int32_t iid1 = row_mapping[src1_row].i2;
     const int32_t id   = row_mapping[src1_row].i1;
 
-    const int64_t i11 = id % ne11;
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
+    const int64_t i11 = id % (int32_t) ne11;
     const int64_t i12 = iid1;
 
     const float * src1_row_original = (const float *)(src1_original + i11*nb11 + i12*nb12);
@@ -7427,7 +7434,9 @@ static void ggml_sycl_op_mul_mat_scale(ggml_backend_sycl_context & ctx, ggml_ten
     const bool per_channel_expert = is_id && scale->ne[0] == ne0 && scale->ne[1] == dst->src[0]->ne[2];
     const bool per_expert = is_id && (ggml_nelements(scale) == dst->src[0]->ne[2] || per_channel_expert);
 
-    constexpr int64_t block_size = 256;
+    if (ggml_nelements(dst) == 0) {
+        return;
+    }
     if (is_id) {
         const ggml_tensor * ids     = dst->src[2];
         const char *        ids_d   = (const char *) ids->data;
@@ -7435,49 +7444,21 @@ static void ggml_sycl_op_mul_mat_scale(ggml_backend_sycl_context & ctx, ggml_ten
         const size_t        ids_nb1 = ids->nb[1];
         const size_t        ch_str  = per_channel_expert ? scale->nb[0] : (!per_expert && scale->ne[0] == ne0 ? scale->nb[0] : 0);
         const size_t        exp_str = per_expert ? (per_channel_expert ? scale->nb[1] : scale->nb[0]) : 0;
-        const int64_t       total   = ne0 * ne1 * ne2;
-        if (total == 0) {
-            return;
-        }
-        const int64_t n_blocks = (total + block_size - 1) / block_size;
-        stream->parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
-            [=](sycl::nd_item<1> item) {
-                const int64_t i = (int64_t) item.get_global_id(0);
-                if (i >= total) {
-                    return;
-                }
-                const int64_t i0 = i % ne0;
-                const int64_t i1 = (i / ne0) % ne1;
-                const int64_t i2 = i / (ne0 * ne1);
-                const int32_t expert = *(const int32_t *) (ids_d + i1 * ids_nb0 + i2 * ids_nb1);
-                if (expert < 0) {
-                    return;
-                }
-                dst_d[i] *= *(const float *) (scale_d + i0 * ch_str + (int64_t) expert * exp_str);
-            });
+        stream->parallel_for(sycl::range<3>(ne2, ne1, ne0), [=](sycl::id<3> id) {
+            const int64_t i0 = id[2], i1 = id[1], i2 = id[0];
+            const int32_t expert = *(const int32_t *) (ids_d + i1 * ids_nb0 + i2 * ids_nb1);
+            if (expert < 0) {
+                return;
+            }
+            dst_d[(i2 * ne1 + i1) * ne0 + i0] *= *(const float *) (scale_d + i0 * ch_str + (int64_t) expert * exp_str);
+        });
     } else {
-        const int64_t sne0 = scale->ne[0], sne1 = scale->ne[1], sne2 = scale->ne[2], sne3 = scale->ne[3];
-        const size_t  snb0 = scale->nb[0], snb1 = scale->nb[1], snb2 = scale->nb[2], snb3 = scale->nb[3];
-        const int64_t total = ne0 * ne1 * ne2 * ne3;
-        if (total == 0) {
-            return;
-        }
-        const int64_t n_blocks = (total + block_size - 1) / block_size;
-        stream->parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
-            [=](sycl::nd_item<1> item) {
-                const int64_t i = (int64_t) item.get_global_id(0);
-                if (i >= total) {
-                    return;
-                }
-                const int64_t i0 = i % ne0;
-                const int64_t i1 = (i / ne0) % ne1;
-                const int64_t i2 = (i / (ne0 * ne1)) % ne2;
-                const int64_t i3 = i / (ne0 * ne1 * ne2);
-                const size_t  si = (i0 % sne0) * snb0 + (i1 % sne1) * snb1 + (i2 % sne2) * snb2 + (i3 % sne3) * snb3;
-                dst_d[i] *= *(const float *) (scale_d + si);
-            });
+        // a scalar or one value per output (ggml_mul_mat_ext)
+        GGML_ASSERT(ggml_is_scalar(scale) || (ggml_is_vector(scale) && scale->ne[0] == ne0));
+        const size_t ch_str = scale->ne[0] == 1 ? 0 : scale->nb[0];
+        stream->parallel_for(sycl::range<2>(ne1 * ne2 * ne3, ne0), [=](sycl::id<2> id) {
+            dst_d[id[0] * ne0 + id[1]] *= *(const float *) (scale_d + id[1] * ch_str);
+        });
     }
 }
 
@@ -8000,11 +7981,17 @@ static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, ui
     GGML_ASSERT(off == slice_bytes);
     const uint32_t block = (uint32_t) block_bytes;
     const size_t   words = slice_bytes / 2;
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->parallel_for(sycl::range<1>(words * (size_t) n), [=](sycl::id<1> id) {
-        const size_t   e    = id[0] / words;
-        const uint32_t o    = (uint32_t) (id[0] % words) * 2;  // the byte written in the slice
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->parallel_for(sycl::range<2>((size_t) n, words), [=](sycl::id<2> id) {
+        const size_t   e    = id[0];
+        const uint32_t o    = (uint32_t) id[1] * 2;  // the byte written in the slice
         uint32_t       from = 0;
-        for (int k = 0; k < sg.n; ++k) {
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per uploaded word
+        // constant indices keep the table out of private memory
+        _Pragma("unroll")
+        for (int k = 0; k < 8; ++k) {
+            if (k >= sg.n) {
+                continue;
+            }
             if (to_planes) {
                 if (o >= sg.pstart[k] && o < sg.pend[k]) {
                     const uint32_t r = o - sg.pstart[k];
@@ -8020,6 +8007,7 @@ static void ggml_sycl_moe_convert_slices(ggml_type type, const uint8_t * src, ui
                 }
             }
         }
+        // NOLINTEND(custom-sycl-int-div)
         *(uint16_t *) (dst + e * slice_bytes + o) = *(const uint16_t *) (src + e * slice_bytes + from);
     })));
 }
@@ -8762,9 +8750,9 @@ static bool ggml_sycl_indexer_topk_tiled(ggml_backend_sycl_context & ctx, ggml_c
             const auto * indices = (const int32_t *) tk.data;
             auto * selected_tile = selected + first * top->ne[0];
             const int64_t width = score->ne[0], n_top = top->ne[0];
-            ctx.stream()->parallel_for(sycl::range<1>((size_t) count * n_top), [=](sycl::id<1> id) {
-                const size_t row = id[0] / n_top;
-                selected_tile[id[0]] = values[row * width + indices[id[0]]];
+            ctx.stream()->parallel_for(sycl::range<2>(count, n_top), [=](sycl::id<2> id) {
+                const size_t i = id[0] * n_top + id[1];
+                selected_tile[i] = values[id[0] * width + indices[i]];
             });
         }
         first += count;

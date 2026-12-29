@@ -151,6 +151,7 @@ static void top_k_radix_split_pass(
     const uint32_t need   = s_row[2];
 
     const int copy  = tid & (SYCL_TOP_K_RADIX_HIST_COPIES - 1);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per work-group
     const int chunk = (ncols + nparts - 1) / nparts;
     const int col0  = part * chunk;
     const int col1  = std::min(ncols, col0 + chunk);
@@ -259,6 +260,7 @@ static void top_k_radix_split_emit(
     // Exactly k - need columns beat the pivot; the first need pivot-equal ones fill the tail.
     const uint32_t base_eq = (uint32_t) k - need;
 
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per work-group
     const int chunk = (ncols + nparts - 1) / nparts;
     const int col0  = part * chunk;
     const int col1  = std::min(ncols, col0 + chunk);
@@ -342,8 +344,8 @@ static void top_k_radix_split_sycl(
                 sycl::nd_range<1>(grid_dims * block_dims, block_dims),
                 [=](sycl::nd_item<1> item_ct1) {
                     const int g    = item_ct1.get_group(0);
-                    const int row  = g / nparts;
-                    const int part = g % nparts;
+                    const int row  = g / nparts;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+                    const int part = g - row * nparts;
 
                     top_k_radix_split_pass(
                         src + (int64_t) row * ncols,
@@ -362,8 +364,8 @@ static void top_k_radix_split_sycl(
             sycl::nd_range<1>(grid_dims * block_dims, block_dims),
             [=](sycl::nd_item<1> item_ct1) {
                 const int g    = item_ct1.get_group(0);
-                const int row  = g / nparts;
-                const int part = g % nparts;
+                const int row  = g / nparts;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+                const int part = g - row * nparts;
 
                 top_k_radix_split_emit(
                     src + (int64_t) row * ncols,

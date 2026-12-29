@@ -95,14 +95,13 @@ static void mkl_fa_pack_q_xmx(
     float q_scale, int64_t q_row_stride, int64_t q_head_stride) {
 
     const int kpairs = DKQ / 2;
-    stream->parallel_for(sycl::range<1>((size_t)n_query_rows_padded * kpairs), [=](sycl::id<1> id) {
-        const int64_t idx = id[0];
-        const int     kp  = idx / n_query_rows_padded;
-        const int     row = idx - (int64_t)kp * n_query_rows_padded;
+    stream->parallel_for(sycl::range<2>(kpairs, n_query_rows_padded), [=](sycl::id<2> id) {
+        const int kp  = id[0];
+        const int row = id[1];
         sycl::half v0 = 0.0f;
         sycl::half v1 = 0.0f;
         if (row < n_query_rows) {
-            const int iqg = row / n_queries;
+            const int iqg = row / n_queries;  // NOLINT(custom-sycl-int-div): 32-bit, once per item
             const int q   = row - iqg * n_queries;
             const int iqh = kvh_base_head + iqg;
             const float * src = q_src + (int64_t)q * q_row_stride + (int64_t)iqh * q_head_stride + 2 * kp;
@@ -184,8 +183,8 @@ static void mkl_fa_online_softmax_chunk(
                 const int local_id = (int)item.get_local_id(0);
                 const int row = (int)item.get_group(0); // tile-relative
                 const int jc_abs    = q0 + row;
-                const int gqa_group = jc_abs / n_queries;
-                const int q_row     = jc_abs % n_queries;
+                const int gqa_group = jc_abs / n_queries;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+                const int q_row     = jc_abs - gqa_group * n_queries;
                 // Score buffers are tile-local (relative index).
                 const float * __restrict KQ_row = KQ_f32
                     + row * (int64_t)chunk_size;
@@ -198,7 +197,7 @@ static void mkl_fa_online_softmax_chunk(
                 int64_t m_stride = 0;
                 if (SEL != 2 && mask_data) {
                     int m_head = (mask_n_heads > 1)
-                        ? (kvh_head + gqa_group) % mask_n_heads : 0;
+                        ? (kvh_head + gqa_group) % mask_n_heads : 0;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
                     mask_h   = mask_data + (int64_t)m_head * mask_head_stride;
                     m_stride = mask_row_stride;
                 }
@@ -276,7 +275,7 @@ static void mkl_fa_softmax_chunk_1p(
             const int lid       = (int) item.get_local_id(0);
             const int row       = (int) item.get_group(0);
             const int jc_abs    = q0 + row;
-            const int gqa_group = jc_abs / n_queries;
+            const int gqa_group = jc_abs / n_queries;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
             const int q_row     = jc_abs - gqa_group * n_queries;
             const int n4        = ld / 4;
 
@@ -284,6 +283,7 @@ static void mkl_fa_softmax_chunk_1p(
             sycl::half4 *        s4  = (sycl::half4 *) (S_f16 + (int64_t) row * ld);
             const sycl::half4 *  m4  = nullptr;
             if (SEL != 2 && mask_data) {
+                // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per work-group
                 const int m_head = mask_n_heads > 1 ? (kvh_head + gqa_group) % mask_n_heads : 0;
                 m4 = (const sycl::half4 *) (mask_data + m_head * mask_head_stride + q_row * mask_row_stride + chunk_start);
             }
@@ -348,7 +348,8 @@ static void mkl_fa_normalize_head(
     int iqh, int n_queries, int DV, int n_q_heads,
     int64_t src_offset, int64_t wg_size) {
 
-    const int64_t wg = ((n_queries + wg_size - 1) / wg_size) * wg_size;
+    const int64_t wg   = ((n_queries + wg_size - 1) / wg_size) * wg_size;
+    const int     row0 = (int) (src_offset / DV);
 
     stream->submit([&](sycl::handler & cgh) {
         cgh.parallel_for(sycl::nd_range<1>(wg, wg_size),
@@ -356,7 +357,7 @@ static void mkl_fa_normalize_head(
                 int jc = item.get_global_id(0);
                 if (jc >= n_queries) return;
 
-                int     ksum_idx = (int)(src_offset / DV) + jc;
+                int     ksum_idx = row0 + jc;
                 // a row that saw no cell gives 0, as the CPU reference does
                 float   inv_sum  = KQ_sum[ksum_idx] > 0.0f ? 1.0f / KQ_sum[ksum_idx] : 0.0f;
                 const float * __restrict src = VKQ_accum
@@ -390,7 +391,7 @@ static void mkl_fa_normalize_group(
                 return;
             }
             const int   v       = (int) it.get_local_id(1) * 4;
-            const int   iqg     = row / n_queries;
+            const int   iqg     = row / n_queries;  // NOLINT(custom-sycl-int-div): 32-bit, once per item
             const int   jc      = row - iqg * n_queries;
             const float inv_sum = KQ_sum[row] > 0.0f ? 1.0f / KQ_sum[row] : 0.0f;  // a fully masked row gives 0, not NaN
             const sycl::float4 x = *(const sycl::float4 *) (VKQ_accum + (int64_t) row * DV + v);

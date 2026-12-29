@@ -48,10 +48,12 @@ static void kv_soa_dequant_f16(const char * __restrict__ vx, sycl::half * __rest
     if (ib >= total) {
         return;
     }
-    const int64_t slice = ib / nblk_row;             // which (i1, i2) row of the view
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per block
+    const int64_t slice = (uint32_t) ib / (uint32_t) nblk_row;  // which (i1, i2) row of the view
+    const int64_t i2    = (uint32_t) slice / (uint32_t) ne1;
+    // NOLINTEND(custom-sycl-int-div)
     const int64_t iblk  = ib - slice * nblk_row;     // block index inside that row
-    const int64_t i1    = slice % ne1;
-    const int64_t i2    = slice / ne1;
+    const int64_t i1    = slice - i2 * ne1;
 
     size_t span_off;
     int    iblk_in_span;

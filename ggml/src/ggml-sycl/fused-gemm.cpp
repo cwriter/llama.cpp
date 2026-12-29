@@ -79,7 +79,7 @@ bool ggml_sycl_grouped_gemm_pack_lines(const ggml_sycl_grouped_gemm_rows & rows,
                 size_t offset = (size_t) row * rows.nb1;
                 if (rows.map) {
                     const mmid_row_mapping route = rows.map[row];
-                    const int32_t          slot  = rows.ne1 == 1 ? 0 : route.i1 % (int32_t) rows.ne1;
+                    const int32_t          slot  = rows.ne1 == 1 ? 0 : route.i1 % (int32_t) rows.ne1;  // NOLINT(custom-sycl-int-div): once per line
                     offset                       = slot * rows.nb1 + route.i2 * rows.nb2;
                 }
                 const vec8 * src = (const vec8 *) (rows.base + offset) + 2 * kl;
@@ -109,10 +109,9 @@ static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N
                               dpct::queue_ptr stream) {
     constexpr int V   = 4 / sizeof(typename E::store);
     const int     kqs = K / V;
-    stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
-        const int idx = id[0];
-        const int n   = idx / kqs;
-        const int kq  = idx - n * kqs;
+    stream->parallel_for(sycl::range<2>(Npad, kqs), [=](sycl::id<2> id) {
+        const int n  = id[0];
+        const int kq = id[1];
         typename E::store vals[V] = {};
         if (n < N) {
             const T_src * src = y + (size_t) n * K + V * kq;
@@ -887,7 +886,8 @@ static void fused_dequant_gemm_tile(
                 }
                 if (dst_rows.map) {
                     const mmid_row_mapping row = dst_rows.map[n];
-                    float * out = (float *) (dst_rows.base + (row.i1 % dst_rows.ne1) * dst_rows.nb1 + row.i2 * dst_rows.nb2);
+                    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per output row
+                    float * out = (float *) (dst_rows.base + (row.i1 % (int32_t) dst_rows.ne1) * dst_rows.nb1 + row.i2 * dst_rows.nb2);
                     out[m] = sum;
                 } else {
                     dst[(size_t) n * ldd + m] = sum;
@@ -897,7 +897,7 @@ static void fused_dequant_gemm_tile(
     }
 }
 
-// kernel-lint: allow narrow,single (fused|grouped)_dequant_gemm_launch<  # a lane decodes one weight block per step: blocks are only 2-byte aligned, so fields load as 16-bit words, and grids and value tables are looked up per value; the ESIMD kernels replace these where they are supported
+// kernel-lint: allow spill,private,narrow,single (fused|grouped)_dequant_gemm_launch<  # a lane decodes one weight block per step: blocks are only 2-byte aligned, so fields load as 16-bit words, and grids and value tables are looked up per value; the ESIMD kernels replace these where they are supported; fallback of the ESIMD kernels, a tile of decoded weights does not fit in the registers
 template <typename S, typename block_q_t, bool reordered = false>
 static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb * packed, float * dst, const int M,
                                       const int N, const int Npad, const int K, const int ldd,
@@ -957,10 +957,9 @@ static void grouped_gemm_pack_b(const float * y, typename S::tsb * packed, const
     using E        = typename S::EB;
     constexpr int V = S::VNNI;
     const int kqs   = K / V;
-    stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
-        const size_t                      idx  = id[0];
-        const int                         kq   = idx / Npad;
-        const int                         n    = idx - (size_t) kq * Npad;
+    stream->parallel_for(sycl::range<2>(kqs, Npad), [=](sycl::id<2> id) {
+        const int                         kq   = id[0];
+        const int                         n    = id[1];
         const ggml_sycl_grouped_gemm_tile tile = tiles[n / S::BN];
         const int                         row  = tile.n0 + n % S::BN;
         // one guarded load run per work-item, as a per-element select costs ~1.5% prefill
@@ -1313,7 +1312,7 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                 sycl::group_barrier(grp);
 
                 for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    const int64_t   token  = r / n_ids;
+                    const int64_t   token  = (uint32_t) r / (uint32_t) n_ids;  // NOLINT(custom-sycl-int-div): 32-bit, once per route
                     const int64_t   slot   = r - token * n_ids;
                     const int32_t * id_row = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
                     const int32_t   e      = id_row[slot];
@@ -1337,7 +1336,7 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
 
                 // Atomic arrival order can differ from the host sort; each expert gets the same rows.
                 for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
-                    const int64_t   token  = r / n_ids;
+                    const int64_t   token  = (uint32_t) r / (uint32_t) n_ids;  // NOLINT(custom-sycl-int-div): 32-bit, once per route
                     const int64_t   slot   = r - token * n_ids;
                     const int32_t * id_row = (const int32_t *) ((const char *) ids_dev + token * ids_token_stride);
                     const int32_t   e      = id_row[slot];
@@ -1416,16 +1415,16 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
             lines = ggml_sycl_grouped_gemm_pack_lines(src1, tile_ptr, packed, Npad, (int) K, stream);
         }
         if (!lines) {
-            stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
-                const size_t idx = id[0];
-                const int kq = idx / Npad;
-                const int n = idx - (size_t) kq * Npad;
+            stream->parallel_for(sycl::range<2>(K / V, Npad), [=](sycl::id<2> id) {
+                const int kq = id[0];
+                const int n = id[1];
                 const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
                 const int row = tile.n0 + n % S::BN;
                 typename S::tsb vals[V] = {};
                 if (row < tile.n1) {
                     const mmid_row_mapping mapping = src1.map[row];
-                    const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
+                    // NOLINTNEXTLINE(custom-sycl-int-div): fallback of the line copy
+                    const float * in = (const float *) (src1.base + (mapping.i1 % (int32_t) src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
     #pragma unroll
                     for (int v = 0; v < V; ++v) {
                         vals[v] = E::cvt(in[v]);

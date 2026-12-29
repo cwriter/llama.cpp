@@ -76,8 +76,10 @@ template <int ElementsPerWI> struct quantize_and_reorder_q8_1_soa {
         quantize_q8_1_impl<ElementsPerWI>(x, quantized_values, d, sum, it);
 
         const int num_blocks_per_row = kx / QK8_1;
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per sub-group
         auto      row                = subgroup_id / num_blocks_per_row;
         auto      col                = subgroup_id % num_blocks_per_row;
+        // NOLINTEND(custom-sycl-int-div)
         auto      row_offset         = row * (kx_padded / QK8_1) * sizeof(block_q8_1);
         auto      col_offset         = QK8_1 * col + wi_id * ElementsPerWI;
 
@@ -98,6 +100,7 @@ template <int ElementsPerWI> struct quantize_q8_1 {
         auto wi_id       = it.get_local_id(0);
 
         const int num_blocks_per_row = kx / QK8_1;
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
         auto      row                = subgroup_id / num_blocks_per_row;
         const int pitch              = kx_padded / QK8_1;
 
@@ -107,6 +110,7 @@ template <int ElementsPerWI> struct quantize_q8_1 {
         quantize_q8_1_impl<ElementsPerWI>(x, quantized_values, d, sum, it);
 
         block_q8_1 * quant_ptr = (block_q8_1 *) q8_tensor;
+        // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per sub-group
         auto         block_id  = subgroup_id % num_blocks_per_row + row * pitch;
 
         int8_t * qs                                               = &(quant_ptr[block_id].qs[wi_id * ElementsPerWI]);

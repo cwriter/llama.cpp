@@ -86,10 +86,12 @@ static void lightning_indexer_f32_sycl(
                 return;
             }
 
+            // NOLINTBEGIN(custom-sycl-int-div): generic fallback, once per row; the row count can exceed 32 bits
             const int64_t i_bs     = row / n_kv;
             const int64_t i_kv     = row % n_kv;
             const int64_t i_batch  = i_bs / n_stream;
             const int64_t i_stream = i_bs % n_stream;
+            // NOLINTEND(custom-sycl-int-div)
 
             // load K row slice into registers (row is contiguous, nbk0 == type size)
             const char * k_base = k + i_kv*nbk2 + i_stream*nbk3;
@@ -188,6 +190,7 @@ static void lightning_indexer_f32_sycl(
             }
 
             if (lane == 0) {
+                // NOLINTNEXTLINE(custom-sycl-int-div): once per key
                 const char * m_base = m + i_batch*nbm1 + (i_stream % nem3)*nbm3;
                 // flat-index store: storing through a strided base pointer
                 // hangs/misroutes writes on this stack when n_batch*n_stream > 1
@@ -327,6 +330,7 @@ static void lightning_indexer_vec_sycl(
 
             const int i_kv = kv0 + lane/2;
             if (lane % 2 == 0 && i_kv < n_kv) {
+                // NOLINTNEXTLINE(custom-sycl-int-div): once per key
                 const char * m_row = m + (size_t) i_batch*nbm1 + (size_t) (i_stream % nem3)*nbm3;
                 float * dst_row = (float *) (dst + (size_t) i_batch*nb1 + (size_t) i_stream*nb3);
                 dst_row[i_kv] = score + li_mask_val(m_row, i_kv, mbits);
@@ -517,6 +521,7 @@ static void lightning_indexer_xmx_sycl(
                         for (int t = 0; t < LI_XMX_TOK; ++t) {
                             if (t < n_t) {
                                 const size_t i_batch = t0 + t;
+                                // NOLINTNEXTLINE(custom-sycl-int-div): once per key
                                 const char * m_row = m + i_batch*nbm1 + (size_t) (i_stream % nem3)*nbm3;
                                 float * dst_row = (float *) (dst + i_batch*nb1 + (size_t) i_stream*nb3);
                                 dst_row[i_kv] = score[t] + li_mask_val(m_row, i_kv, mbits);

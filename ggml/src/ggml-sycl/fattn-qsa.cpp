@@ -94,8 +94,8 @@ static void qsa_dense_scratch_fa(ggml_backend_sycl_context & ctx, ggml_tensor * 
             return;
         }
         const int64_t r = (int64_t) it.get_global_id(0);
-        const int64_t t = r % n_tps;
-        const int64_t s = r / n_tps;
+        const int64_t s = (uint32_t) r / (uint32_t) n_tps;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+        const int64_t t = r - s * n_tps;
         const int64_t c = *(const int32_t *) (idx_d + w * sizeof(int32_t) + t * i_nb1 + s * i_nb2);
         if (c < 0 || c >= n_kv) {
             return;
@@ -136,6 +136,7 @@ static void k_qsa_bits(const char * idx, const char * mask, uint32_t * bits, int
     const int64_t w = (int64_t) it.get_global_id(1);
     // the row is the group id: uniform, split once in 32 bits
     const int64_t r = (int64_t) it.get_group(0);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
     const int64_t s = (uint32_t) r / (uint32_t) n_tps;
     const int64_t t = r - s * n_tps;
 
@@ -197,8 +198,9 @@ static void k_qsa_union(const uint32_t * bits, int32_t * ulist, int32_t * ucount
     const auto wg   = it.get_group();
     const int  lid  = (int) it.get_local_linear_id();
     const int  tile = (int) it.get_group(0);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
     const int  s    = tile / n_tiles;
-    const int  t0   = (tile % n_tiles) * QSA_UNION_T;
+    const int  t0   = (tile - s * n_tiles) * QSA_UNION_T;
     const int  t1   = (int) sycl::min((int64_t) t0 + QSA_UNION_T, n_tps);
 
     const uint32_t * rows = bits + ((int64_t) s * n_tps + t0) * words;
@@ -235,11 +237,13 @@ static void k_qsa_union(const uint32_t * bits, int32_t * ulist, int32_t * ucount
 static void k_qsa_pack_q(const char * Q, sycl::half * out, int D, int n_rows, int Tt, int t0, int h0, int s,
                          float scale, size_t q_nb1, size_t q_nb2, size_t q_nb3, const sycl::nd_item<1> & it) {
     const int64_t e   = (int64_t) it.get_global_id(0) * 4;
-    const int     row = (int) (e / D);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
+    const int     row = (uint32_t) it.get_global_id(0) / (uint32_t) (D / 4);
     if (row >= n_rows) {
         return;
     }
     const int     d   = (int) (e - (int64_t) row * D);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
     const int     hg  = row / Tt;
     const int     t   = t0 + row - hg * Tt;
     const float * q   = (const float *) (Q + (size_t) t * q_nb1 + (size_t) (h0 + hg) * q_nb2 + (size_t) s * q_nb3);
@@ -305,7 +309,8 @@ static void k_qsa_gather(const char * K, const char * V, size_t k_nb1, size_t v_
     }
     const bool    isv = e >= per;
     const int64_t x   = isv ? e - per : e;
-    const int     i   = (int) (x / fgs);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
+    const int     i   = (int) ((uint32_t) x / (uint32_t) fgs);
     const int     f0  = (int) (x - (int64_t) i * fgs) * 16;
     sycl::half *  out = (isv ? Vf : Kf) + (size_t) i * D + f0;
     if (i >= n_used) {
@@ -328,6 +333,7 @@ static void k_qsa_softmax(const float * KQ, sycl::half * S, float * kmax, float 
                           const sycl::nd_item<1> & it) {
     const int lid = (int) it.get_local_id(0);
     const int row = (int) it.get_group(0);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
     const int t   = t0 + row % Tt;
 
     const float *      kq   = KQ + (int64_t) row * n;
@@ -402,11 +408,13 @@ static void k_qsa_softmax(const float * KQ, sycl::half * S, float * kmax, float 
 static void k_qsa_normalize(const float * acc, const float * ksum, float * dst, int D, int n_rows, int Tt, int t0,
                             int h0, int s, int64_t n_tps, int n_head, const sycl::nd_item<1> & it) {
     const int64_t e   = (int64_t) it.get_global_id(0) * 4;
-    const int     row = (int) (e / D);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
+    const int     row = (uint32_t) it.get_global_id(0) / (uint32_t) (D / 4);
     if (row >= n_rows) {
         return;
     }
     const int     d   = (int) (e - (int64_t) row * D);
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit, once per item
     const int     hg  = row / Tt;
     const int     t   = t0 + row - hg * Tt;
     const float   sum = ksum[row];

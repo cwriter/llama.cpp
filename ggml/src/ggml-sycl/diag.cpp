@@ -14,20 +14,17 @@ static void diag_kernel(T * __restrict__ dst, const T * __restrict__ src,
         return;
     }
 
-    const int64_t i0 = i % ne0;
-    const int64_t i1 = (i / ne0) % ne1;
-    const int64_t i2 = (i / (ne0 * ne1)) % ne2;
-    const int64_t i3 = i / (ne0 * ne1 * ne2);
+    // work-item ids are below 2^31
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
+    const uint32_t row       = (uint32_t) i / (uint32_t) ne0;
+    const int64_t  batch_idx = row / (uint32_t) ne1;
+    // NOLINTEND(custom-sycl-int-div)
+    const int64_t  i0        = i - row * ne0;
+    const int64_t  i1        = row - batch_idx * ne1;
 
-    const int64_t dst_idx = ((i3 * ne2 + i2) * ne1 + i1) * ne0 + i0;
+    dst[i] = i0 == i1 ? src[batch_idx * ne0 + i0] : T(0);
 
-    if (i0 == i1) {
-        const int64_t batch_idx = i3 * ne2 + i2;
-        dst[dst_idx] = src[batch_idx * ne0 + i0];
-    } else {
-        dst[dst_idx] = T(0);
-    }
-
+    (void)ne2;
     (void)ne3;
 }
 

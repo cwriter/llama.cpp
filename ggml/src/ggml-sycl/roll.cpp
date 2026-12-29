@@ -47,7 +47,7 @@ static void kernel_roll_fused_i0_i1(
             const int i2 = (int) idx[1];
 
             const int fused = (int) idx[2];
-            const int i1 = fused / ne0;
+            const int i1 = fused / ne0;  // NOLINT(custom-sycl-int-div): 32-bit, a range has three dimensions
             const int i0 = fused - i1 * ne0;  // fused % ne0
 
 

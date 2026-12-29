@@ -566,9 +566,9 @@ int ggml_sycl_fwht_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                 }
                 const float   d   = amax / ((1 << 7) - 1);
                 const float   id  = d ? 1.0f / d : 0.0f;
-                const int     tok = r / per;
+                const int     tok = r / per;  // NOLINT(custom-sycl-int-div): 32-bit, once per block
                 const int64_t row = host_kv ? tok : i64 ? ((const int64_t *) cidx)[tok] : ((const int32_t *) cidx)[tok];
-                char * blk = cache + (size_t) row * crow + (size_t) (((r % per) * n + t) / QK8_0) * sizeof(block_q8_0);
+                char * blk = cache + (size_t) row * crow + (size_t) (((r - tok * per) * n + t) / QK8_0) * sizeof(block_q8_0);
                 *(sycl::half *) blk = (sycl::half) d;
                 int8_t * qs = (int8_t *) (blk + sizeof(sycl::half));
                 for (int j = 0; j < QK8_0; ++j) {

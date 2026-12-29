@@ -31,11 +31,11 @@ static void col2im_1d_sycl(
             const int t_out = (int) qr.y();
             const int t_abs = t_out + p0;
 
-            int t_in_min = (t_abs - K + s0) / s0;
+            int t_in_min = (t_abs - K + s0) / s0;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
             if (t_in_min < 0) {
                 t_in_min = 0;
             }
-            int t_in_max = t_abs / s0;
+            int t_in_max = t_abs / s0;  // NOLINT(custom-sycl-int-div): 32-bit, once per element
             if (t_in_max >= T_in) {
                 t_in_max = T_in - 1;
             }

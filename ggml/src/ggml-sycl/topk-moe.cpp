@@ -214,6 +214,7 @@ static void topk_moe_kernel(const float * __restrict__ logits,
     }
 }
 
+// kernel-lint: allow private launch_topk_moe<  # more than 128 experts, the row is held by one sub-group and masked in place
 template <int n_experts>
 static void launch_topk_moe(queue_ptr stream, const float * logits, float * weights, int32_t * ids, int n_rows,
                             int n_expert_used, float clamp_val, float scale_val, const topk_moe_config & config) {

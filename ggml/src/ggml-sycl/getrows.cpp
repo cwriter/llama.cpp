@@ -39,6 +39,7 @@ struct get_rows_pos {
 static __dpct_inline__ get_rows_pos get_rows_index(const sycl::nd_item<3> & item_ct1, int64_t i10_0, int64_t ne12) {
     const uint32_t g = (uint32_t) item_ct1.get_group(0);
     const uint32_t n = (uint32_t) ne12;
+    // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
     return { i10_0 + (int64_t) item_ct1.get_group(1), (int64_t) (g / n), (int64_t) (g % n) };
 }
 
@@ -356,7 +357,6 @@ static void get_rows_sycl_reorder_iq3(ggml_backend_sycl_context & ctx, const ggm
 
     const int64_t nblk    = ne00 / QK_K;
     const int64_t nb      = nblk * ne01; // blocks in the whole tensor
-    const int64_t ngroups = ne10 * ne11 * ne12 * nblk;
 
     const size_t s1  = nb1 / ggml_element_size(dst);
     const size_t s2  = nb2 / ggml_element_size(dst);
@@ -368,14 +368,13 @@ static void get_rows_sycl_reorder_iq3(ggml_backend_sycl_context & ctx, const ggm
 
     queue_ptr stream = ctx.stream();
     stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, ngroups * 32), sycl::range<3>(1, 1, 32)),
+        sycl::nd_range<3>(sycl::range<3>(ne11 * ne12, ne10, nblk * 32), sycl::range<3>(1, 1, 32)),
         [=](sycl::nd_item<3> item_ct1) {
-            const int64_t g   = item_ct1.get_group(2);
-            const int64_t b   = g % nblk;
-            const int64_t r   = g / nblk;
-            const int64_t i10 = r % ne10;
-            const int64_t i11 = (r / ne10) % ne11;
-            const int64_t i12 = r / (ne10 * ne11);
+            const int64_t b   = item_ct1.get_group(2);
+            const int64_t i10 = item_ct1.get_group(1);
+            const int64_t r   = item_ct1.get_group(0);
+            const int64_t i12 = (uint32_t) r / (uint32_t) ne11;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+            const int64_t i11 = r - i12 * ne11;
 
             const int64_t i01 = src1_dd[i10*s10 + i11*s11 + i12*s12];
 
@@ -511,8 +510,9 @@ static void k_get_rows_back_float(const src0_t * src0, const int32_t * src1, flo
 
         const int64_t nrows_grad_total = nrows_grad_10 * nrows_grad_11;
         for (int64_t i = 0; i < nrows_grad_total; ++i) {
-            const int64_t i10 = i % nrows_grad_10;
-            const int64_t i11 = i / nrows_grad_10;
+            // NOLINTNEXTLINE(custom-sycl-int-div): 32-bit
+            const int64_t i11 = (uint32_t) i / (uint32_t) nrows_grad_10;
+            const int64_t i10 = i - i11 * nrows_grad_10;
             if (src1[i10*s10 + i11*s11] != dst_row) {
                 continue;
             }

@@ -28,9 +28,11 @@ static void pool2d_nchw_kernel(
 
         const int I_HW = ih * iw;
         const int O_HW = oh * ow;
+        // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
         const int nc = idx / O_HW;
         const int cur_oh = idx % O_HW / ow;
         const int cur_ow = idx % O_HW % ow;
+        // NOLINTEND(custom-sycl-int-div)
         const Ti* i_ptr = src + nc * I_HW;
         To* o_ptr = dst + nc * O_HW;
         const int start_h = cur_oh * sh - ph;
@@ -78,8 +80,10 @@ static void pool1d_ncw_kernel(
         return;
     }
 
+    // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per element
     const int nc     = idx / ow;
     const int cur_ow = idx % ow;
+    // NOLINTEND(custom-sycl-int-div)
     const Ti * i_ptr = src + nc * iw;
     To *       o_ptr = dst + nc * ow;
     const int  start = cur_ow * s - p;

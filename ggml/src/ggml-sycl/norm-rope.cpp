@@ -305,8 +305,8 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
         cgh.parallel_for(sycl::nd_range<1>((size_t) n_rows * D, D), [=](sycl::nd_item<1> it) {
             const int t  = (int) it.get_local_id(0);
             const int r  = (int) it.get_group(0);
-            const int i1 = r % ne1;
-            const int i2 = r / ne1;
+            const int i2 = r / ne1;  // NOLINT(custom-sycl-int-div): 32-bit, once per work-group
+            const int i1 = r - i2 * ne1;
 
             const float v     = xd[i1 * sx1 + i2 * sx2 + t];
             const float sum   = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());

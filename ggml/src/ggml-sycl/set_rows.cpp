@@ -13,6 +13,7 @@
 
 // Uniform updates let duplicate indices share one selection bit. out[L] = (selected ? value :
 // initial) + addend(L), L the linear index of the SET_ROWS element, which out shares
+// kernel-lint: allow narrow set_rows_filled<  # an f16 output, one value per item: the base of a batch can be any multiple of 2 bytes
 template <typename TO, typename I, typename Addend>
 static void set_rows_filled(ggml_backend_sycl_context & ctx, const ggml_tensor * sr, TO * out, float initial,
                             float value, Addend addend) {
@@ -33,7 +34,11 @@ static void set_rows_filled(ggml_backend_sycl_context & ctx, const ggml_tensor *
                 selected[w] = 0;
             }
             sycl::group_barrier(item.get_group());
-            const size_t offset = (batch % ne2 % ni1) * nb1 + (batch / ne2 % ni2) * nb2;
+            // NOLINTBEGIN(custom-sycl-int-div): 32-bit, once per work-group
+            const uint32_t b3     = (uint32_t) batch / (uint32_t) ne2;
+            const uint32_t b2     = (uint32_t) batch - b3 * (uint32_t) ne2;
+            const size_t   offset = (b2 % (uint32_t) ni1) * nb1 + (b3 % (uint32_t) ni2) * nb2;
+            // NOLINTEND(custom-sycl-int-div)
             for (int64_t i = lane; i < ni; i += block) {
                 const int64_t row = *reinterpret_cast<const I *>(ids + offset + i * nb0);
                 if (row >= 0 && row < rows) {
@@ -44,8 +49,11 @@ static void set_rows_filled(ggml_backend_sycl_context & ctx, const ggml_tensor *
             }
             sycl::group_barrier(item.get_group());
             const int64_t base = batch * cols * rows;
-            for (int64_t i = lane; i < cols * rows; i += block) {
-                const int64_t row = i / cols;
+            int64_t row = 0, col = lane;
+            for (int64_t i = lane; i < cols * rows; i += block, col += block) {
+                for (; col >= cols; col -= cols) {
+                    ++row;
+                }
                 const float   v   = (selected[row >> 5] & (1u << (row & 31))) ? value : initial;
                 out[base + i]     = static_cast<TO>(v + addend(base + i));
             }
@@ -69,6 +77,7 @@ struct set_rows_bits_addend {
     size_t       rbyte;
     int64_t      ne0;
     float operator()(int64_t i) const {
+        // NOLINTNEXTLINE(custom-sycl-int-div): the packed mask can hold more than 2^32 cells
         const int64_t  r = i / ne0;
         const int64_t  c = i - r * ne0;
         const uint32_t w = ((const uint32_t *) (bits + (size_t) r * rbyte))[c >> 5];
@@ -149,7 +158,7 @@ struct set_rows_split {
     }
 };
 
-// kernel-lint: allow narrow,single set_rows_sycl_q<  # the destination row is data dependent and the quantizers shared by all types write block fields that are 2-byte aligned; f16 sources start anywhere
+// kernel-lint: allow private,narrow,single set_rows_sycl_q<  # the destination row is data dependent and the quantizers shared by all types write block fields that are 2-byte aligned; f16 sources start anywhere
 template <typename TIn, typename TIdx, typename blockType, int qk, cpy_kernel_t cpyblck>
 static void set_rows_sycl_q(const char * __restrict__ src0_d,
                             const TIdx * __restrict__ src1_d,
