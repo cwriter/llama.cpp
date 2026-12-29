@@ -84,7 +84,7 @@ Server results after mode 3 became the default, all defaults, 131k context:
 | `MEM_SAVE`: chunked weight reorder, pool release before growing | `GGML_SYCL_MEM_SAVE=2` | fdinfo peak -553/-553/-970 MiB |
 | QSA sparse FA (union tiles on XMX); later default on, see below | `GGML_SYCL_FUSE_QSA_FA_MASK` | — |
 | Source-side copy ring for cross-device copies; oneDNN multi-GPU host wait removed | `GGML_SYCL_ASYNC_COPY` bit 2, `GGML_SYCL_COPY_RING_DEPTH=2`; clear the bit for a barrier | correctness; ~86 MiB per card for the ring; pipeline prefill 545 -> 547 |
-| Wide aligned loads: grouped-GEMM B pack (4.45x), gated delta net (-24%), hc_pre/hc_post, f32->f16 convert | `GGML_SYCL_WIDE_LOADS`; `MMID_SCHED` bit 18 restores the narrow B pack | pp2048 707.7 -> 811.0 (+14.6%); prefill energy ~-10% |
+| Wide aligned loads: grouped-GEMM B pack (4.45x), gated delta net (-24%), hc_pre/hc_post, f32->f16 convert | `GGML_SYCL_WIDE_LOADS` for hc and convert; the B pack and the delta net are always wide | pp2048 707.7 -> 811.0 (+14.6%); prefill energy ~-10% |
 | Compact KQ mask (see below) | `GGML_SYCL_KQ_MASK_BITS=5` | fdinfo peak -240..-272 MiB per card; -928..-957 MiB in pipeline mode |
 | oneMKL FA per-KV-head coalesced normalize; SoA staging NaN fix; oneDNN stride fix | `GGML_SYCL_ENABLE_MKL_FA=2` restores the old normalize | FA -21.5% at 2k, -4% at 13k |
 | q8_0 MoE weight reorder on by default | `GGML_SYCL_REORDER_TYPES=3` for the old default | tg128 +2.5%, pp2048 +1.0%; the reordered q8_0 mat-vec is 5.1x faster |
