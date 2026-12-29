@@ -1790,12 +1790,17 @@ static void dequantize_block_iq4_nl_reorder(const void * __restrict__ vx, dst_t 
 
     const float d = float(*s_ptr);
 
+    // the quant stream starts at the tensor data and the outputs at a whole block
+    const sycl::vec<uint32_t, 4> q = *(const sycl::vec<uint32_t, 4> *) qs;
+    sycl::vec<dst_t, 16>         lo, hi;
 #pragma unroll
     for (int l = 0; l < QK4_NL / 2; ++l) {
-        const int vq  = qs[l];
-        y_ptr[l + 0]  = d * kvalues_iq4nl[vq & 0xF];
-        y_ptr[l + 16] = d * kvalues_iq4nl[vq >> 4];
+        const uint32_t vq = q[l / 4] >> (8 * (l % 4));
+        lo[l] = d * kvalues_iq4nl[vq & 0xF];
+        hi[l] = d * kvalues_iq4nl[(vq >> 4) & 0xF];
     }
+    ((sycl::vec<dst_t, 16> *) y_ptr)[0] = lo;
+    ((sycl::vec<dst_t, 16> *) y_ptr)[1] = hi;
 }
 
 // q5_0 in the reorder layout [qs 16][qh 4][d 2], one block per work-item; the values of dequantize_q5_0
@@ -1889,12 +1894,14 @@ static void dequantize_block_iq2_s_reorder(const void * __restrict__ vx, dst_t *
     const uint8_t   qh     = base[nb * (QK_K / 4) + ib * (QK_K / 32) + ib32];
     const uint8_t   sc     = base[nb * (QK_K / 4 + QK_K / 32) + ib * (QK_K / 32) + ib32];
     const float     d      = *(const sycl::half *) (base + nb * (QK_K / 4 + QK_K / 16) + ib * sizeof(sycl::half));
+    const uint32_t  q4     = *(const uint32_t *) (qs + 4 * ib32);
+    const uint32_t  s4     = *(const uint32_t *) (qs + QK_K / 8 + 4 * ib32);
     dst_t *         y      = yy + ib * QK_K + ib32 * 32;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint8_t * grid  = (const uint8_t *) (iq2s_grid + (qs[4 * ib32 + l] | ((qh << (8 - 2 * l)) & 0x300)));
+        const uint8_t * grid  = (const uint8_t *) (iq2s_grid + (((q4 >> (8 * l)) & 0xff) | ((qh << (8 - 2 * l)) & 0x300)));
         const float     dl    = d * (0.5f + ((sc >> (4 * (l / 2))) & 0xf)) * 0.25f;
-        const uint8_t   signs = qs[QK_K / 8 + 4 * ib32 + l];
+        const uint8_t   signs = s4 >> (8 * l);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             y[8 * l + j] = dl * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
@@ -1970,16 +1977,20 @@ static void dequantize_block_iq4_xs_reorder(const void * vx, dst_t * yy, const s
     const int il = tid / 8;
     const int ib = tid % 8;
     const auto * base = static_cast<const uint8_t *>(vx);
-    const auto * qs = base + 128 * i + 16 * ib + 4 * il;
+    const uint32_t qs = *(const uint32_t *) (base + 128 * i + 16 * ib + 4 * il);
     const auto * scales_l = base + 132 * nb + 4 * i;
     const uint16_t scales_h = *(const uint16_t *) (base + 130 * nb + 2 * i);
     const float d = (float) *(const ggml_half *) (base + 128 * nb + 2 * i) *
                     ((((scales_l[ib / 2] >> (4 * (ib % 2))) & 15) | (((scales_h >> (2 * ib)) & 3) << 4)) - 32);
     dst_t * y = yy + i * QK_K + 32 * ib + 4 * il;
+    sycl::vec<dst_t, 4> lo, hi;
+#pragma unroll
     for (int j = 0; j < 4; ++j) {
-        y[j] = d * kvalues_iq4nl[qs[j] & 15];
-        y[j + 16] = d * kvalues_iq4nl[qs[j] >> 4];
+        lo[j] = d * kvalues_iq4nl[(qs >> (8 * j)) & 15];
+        hi[j] = d * kvalues_iq4nl[(qs >> (8 * j + 4)) & 15];
     }
+    *(sycl::vec<dst_t, 4> *) (y +  0) = lo;
+    *(sycl::vec<dst_t, 4> *) (y + 16) = hi;
 }
 
 template<typename dst_t>

@@ -1,5 +1,6 @@
 #include "ssm_scan.hpp"
 #include "common.hpp"
+#include "sg-block-io.hpp"
 
 template <int c_factor, int d_state>
 static void ssm_scan_f32_group(
@@ -13,8 +14,9 @@ static void ssm_scan_f32_group(
         const int64_t K,
         const sycl::nd_item<2> & item) {
 
-    const int lane     = item.get_local_id(1) % WARP_SIZE;
-    const int warp     = item.get_local_id(1) / WARP_SIZE;
+    const auto sg      = item.get_sub_group();
+    const int lane     = sg.get_local_linear_id();
+    const int warp     = sg.get_group_linear_id();
     const int warp_idx = item.get_group(1) * c_factor + warp;
     const int seq_idx  = item.get_group(0);
 
@@ -40,10 +42,7 @@ static void ssm_scan_f32_group(
     float state[c_factor];
     float state_sum = 0.0f;
 
-#pragma unroll
-    for (int j = 0; j < c_factor; j++) {
-        state[j] = s0_warp[WARP_SIZE * j + lane];
-    }
+    sg_block_load<c_factor>(sg, s0_warp, state);
 
     for (int64_t i = 0; i < n_tok; i++) {
         const float dt_val = dt_warp[i * stride_dt];
@@ -52,12 +51,14 @@ static void ssm_scan_f32_group(
         state_sum = 0.0f;
         const float dA   = sycl::exp(dt_soft_plus * A_warp[0]);
         const float x_dt = x_warp[i * stride_x] * dt_soft_plus;
+        float B_val[c_factor];
+        float C_val[c_factor];
+        sg_block_load<c_factor>(sg, B_warp + i * stride_B, B_val);
+        sg_block_load<c_factor>(sg, C_warp + i * stride_C, C_val);
 #pragma unroll
         for (int j = 0; j < c_factor; j++) {
-            const float B_val = B_warp[i * stride_B + WARP_SIZE * j + lane];
-            const float C_val = C_warp[i * stride_C + WARP_SIZE * j + lane];
-            state[j] = (state[j] * dA) + (B_val * x_dt);
-            state_sum += state[j] * C_val;
+            state[j] = (state[j] * dA) + (B_val[j] * x_dt);
+            state_sum += state[j] * C_val[j];
         }
 
         state_sum = warp_reduce_sum<WARP_SIZE>(state_sum);

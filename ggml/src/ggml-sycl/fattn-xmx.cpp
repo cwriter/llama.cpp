@@ -226,7 +226,7 @@ template <int D> void fa_xmx_pack_q(sycl::queue & q, const fa_xmx_params p) {
 #pragma unroll
         for (int d = 0; d < D / 16; ++d) {
             simd<half, 16> s = y.template select<16, 1>(d * 16);
-            s.copy_to(p.q + (((size_t) g * (D / 16) + d) * R + r) * 16, element_aligned);
+            s.copy_to(p.q + (((size_t) g * (D / 16) + d) * R + r) * 16, overaligned_tag<32>{});
         }
     });
 }
