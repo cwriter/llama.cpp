@@ -232,17 +232,20 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                 for (int k = 0; k < 4; ++k) {
                     ps[k] = p.multi || k == 0 ? (float) pos[i2 + ne2 * k] : 0.0f;
                 }
-                float freq_l = tab.freq_l[0];
-#pragma unroll
-                for (int l = 1; l < WARP_SIZE; ++l) {
-                    freq_l = lane == l ? tab.freq_l[l] : freq_l;
+                float ffr[RH];
+                if (ff) {
+                    sg_block_load<RH>(sg, ff, ffr);
                 }
-#pragma unroll
-                for (int j = 0; j < RH; ++j) {
+                // constant indices into the captured table already here: a loop makes the compiler copy it to scratch memory
+                float freq_l = tab.freq_l[0];
+                ggml_sycl_unroll<WARP_SIZE>{}([&](int l) {
+                    freq_l = lane == l ? tab.freq_l[l] : freq_l;
+                });
+                ggml_sycl_unroll<RH>{}([&](int j) {
                     const int   l      = j * WARP_SIZE + lane;
                     const int   sec    = (tab.sec[j] >> (2 * lane)) & 3;
                     const float pv     = sec < 2 ? (sec == 0 ? ps[0] : ps[1]) : (sec == 2 ? ps[2] : ps[3]);
-                    const float extrap = pv * (tab.freq_g[j] * freq_l) / (ff ? ff[l] : 1.0f);
+                    const float extrap = pv * (tab.freq_g[j] * freq_l) / (ff ? ffr[j] : 1.0f);
                     float       theta  = p.freq_scale * extrap;
                     if (p.ext_factor != 0.0f) {
                         const float ramp = (l - p.corr_dims[0]) / sycl::max(0.001f, p.corr_dims[1] - p.corr_dims[0]);
@@ -255,7 +258,7 @@ int ggml_sycl_rms_norm_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph *
                     const float x1 = y[j + RH];
                     y[j]      = x0 * cos_theta - x1 * sin_theta;
                     y[j + RH] = x0 * sin_theta + x1 * cos_theta;
-                }
+                });
 
                 if constexpr (MC > 0) {
 #pragma unroll

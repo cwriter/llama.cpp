@@ -49,6 +49,17 @@ static constexpr float H20[20][20] = {
 #undef P
 #undef N
 
+// element i of lane l is src[i * WARP_SIZE + l] * scale
+template <int EL_W, typename T>
+static __dpct_inline__ void fwht_load_row(const sycl::sub_group & sg, const T * src, const float scale, float * reg) {
+    T x[EL_W];
+    sg_block_load<EL_W>(sg, src, x);
+#pragma unroll
+    for (int i = 0; i < EL_W; ++i) {
+        reg[i] = static_cast<float>(x[i]) * scale;
+    }
+}
+
 template <int N, typename T>
 static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, const int64_t n_rows,
                         const float scale, const sycl::nd_item<2> & item) {
@@ -65,16 +76,11 @@ static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, co
     constexpr int el_w = N / WARP_SIZE;
     static_assert(el_w >= 1 && N % WARP_SIZE == 0, "row must be a whole number of sub-group widths");
 
-    float     reg[el_w];
-    const int lane = sg.get_local_linear_id();
-
-#pragma unroll
-    for (int i = 0; i < el_w; ++i) {
-        reg[i] = static_cast<float>(src[i * WARP_SIZE + lane]) * scale;
-    }
-
+    float reg[el_w];
+    fwht_load_row<el_w>(sg, src, scale, reg);
     ggml_sycl_fwht_regs<N>(sg, reg);
 
+    const int lane = sg.get_local_linear_id();
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
         dst[i * WARP_SIZE + lane] = reg[i];
@@ -120,16 +126,18 @@ static void fwht_kernel_wide(const T * __restrict__ src,
     constexpr int el_w = N / NT;
     static_assert(el_w >= 1 && N % NT == 0, "row must be a whole number of work-group widths");
 
-    const int tid = item.get_local_id(1);
+    const sycl::sub_group sg   = item.get_sub_group();
+    const int             lane = sg.get_local_linear_id();
+    const int             tid0 = sg.get_group_linear_id() * WARP_SIZE;  // first item of this sub-group
+    const int             tid  = tid0 + lane;
 
     float reg[el_w];
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
-        reg[i] = static_cast<float>(src[i * NT + tid]) * scale;
+        T x;
+        sg_block_load<1>(sg, src + i * NT + tid0, &x);
+        reg[i] = static_cast<float>(x) * scale;
     }
-
-    const sycl::sub_group sg   = item.get_sub_group();
-    const int             lane = sg.get_local_linear_id();
 
     // Butterflies inside the sub-group, same pattern as the narrow kernel.
 #pragma unroll
