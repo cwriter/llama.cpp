@@ -837,7 +837,9 @@ static void dsv4_hc_pre_up_q8_0_esimd(
             for (int h = 0; h < HC; ++h) {
                 const int64_t row = i0 + h * n_embd;
                 q[h]  = block_load<int8_t, NI * ncols>(qs + row * ncols);
-                dh[h] = block_load<sycl::half, NI * NB>(d + row * NB, element_aligned_tag{});
+                // the weight data is 4-byte aligned and NB is even, so the scales of a row are too
+                static_assert(NB % 2 == 0, "whole dwords of scales");
+                dh[h] = block_load<sycl::half, NI * NB>(d + row * NB, overaligned_tag<4>{});
             }
 
             simd<float, ncols> a = block_load<float, ncols>(lo);

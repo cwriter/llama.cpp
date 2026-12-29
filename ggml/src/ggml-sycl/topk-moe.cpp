@@ -10,6 +10,7 @@
 #include "ggml-backend-impl.h"
 #include "topk-moe.hpp"
 #include "topk-radix.hpp"
+#include "sg-block-io.hpp"
 #include "inkling2.hpp"
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
@@ -118,14 +119,11 @@ static void topk_moe_kernel(const float * __restrict__ logits,
     constexpr int experts_per_thread = (n_experts > WARP_SIZE) ? n_experts / WARP_SIZE : 1;
 
     float wt[experts_per_thread];
-#pragma unroll
-    for (int i = 0; i < experts_per_thread; i++) {
-        wt[i] = -INFINITY;
-    }
-#pragma unroll
-    for (int i = 0; i < n_experts; i += WARP_SIZE) {
-        const int expert  = i + lane;
-        wt[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
+    if constexpr (n_experts % WARP_SIZE == 0) {
+        sg_block_load<experts_per_thread>(item_ct1.get_sub_group(), logits, wt);
+    } else {
+        static_assert(n_experts < WARP_SIZE, "one value per lane");
+        wt[0] = lane < n_experts ? logits[lane] : -INFINITY;
     }
 
     if (!config.delayed_softmax) {
