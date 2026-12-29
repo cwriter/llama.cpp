@@ -756,9 +756,8 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_Q8_0_MMV_SHAPES: %d\n", g_ggml_sycl_q8_0_mmv_shapes);
         GGML_LOG_INFO("  GGML_SYCL_FUSE_HC_PRE: %d\n", g_ggml_sycl_fuse_hc_pre);
         GGML_LOG_INFO("  GGML_SYCL_UPLOAD_QUEUE: %d (-1 = on with the Level Zero v2 adapter)\n", g_ggml_sycl_upload_queue);
-        GGML_LOG_INFO("  GGML_SYCL_WIDE_LOADS: 0x%x (hc=%d gdn=%d convert=%d)\n", g_ggml_sycl_wide_loads,
+        GGML_LOG_INFO("  GGML_SYCL_WIDE_LOADS: 0x%x (hc=%d convert=%d)\n", g_ggml_sycl_wide_loads,
                       (g_ggml_sycl_wide_loads & GGML_SYCL_WIDE_HC) != 0,
-                      (g_ggml_sycl_wide_loads & GGML_SYCL_WIDE_GDN) != 0,
                       (g_ggml_sycl_wide_loads & GGML_SYCL_WIDE_CONVERT) != 0);
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER: %d\n", g_ggml_sycl_lightning_indexer);
         GGML_LOG_INFO("  GGML_SYCL_GET_MEM_API: %d (%s)\n", g_ggml_sycl_get_mem_api, mem_api_int2str(g_ggml_sycl_get_mem_api));

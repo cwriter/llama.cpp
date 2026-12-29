@@ -286,7 +286,6 @@ extern int g_ggml_sycl_kq_mask_bits;
 // the narrow path back.
 enum ggml_sycl_wide_load_bit {
     GGML_SYCL_WIDE_HC      = 1 << 0,  // dsv4_hc_pre / dsv4_hc_post: float4 rows, no 64-bit index division
-    GGML_SYCL_WIDE_GDN     = 1 << 1,  // gated_delta_net: block loads of the k/q rows, next token loaded ahead
     GGML_SYCL_WIDE_CONVERT = 1 << 2,  // f32 -> f16 rows and reordered q8_0 -> f16/f32 dequant: 16/32 B loads and stores
 };
 static constexpr int GGML_SYCL_WIDE_LOADS_DEFAULT = ~0;
