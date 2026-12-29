@@ -2740,6 +2740,31 @@ struct test_top_k_inf : public test_top_k {
     }
 };
 
+// top_k over rows with fewer than k values above -inf: the other indices must still be distinct columns of the row
+struct test_top_k_masked : public test_top_k {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_FUSION; }
+
+    test_top_k_masked(std::array<int64_t, 4> ne, int k) : test_top_k(GGML_TYPE_F32, ne, k, true) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",masked=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(ne[0] + k);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(t->ne[0], -INFINITY);
+                for (int i = 0; i < k / 2; i++) {
+                    data[i] = i;
+                }
+                std::shuffle(data.begin(), data.end(), rng);
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+};
+
 // MoE router pattern: MUL_MAT[prec=F32] -> SOFT_MAX -> ARGSORT -> VIEW
 struct test_moe_router_prec_f32 : public test_case {
     const int64_t k_dim;
@@ -6005,6 +6030,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 // test with mul after (ffn_moe_weighted)
                 test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1, true));
             }
+        }
+    }
+    for (int k : {1, 3, 8, 16, 40}) {
+        for (int64_t n : {1000, 4096, 8193, 16385}) { // 16385: the last partition of the SYCL scan holds 2 columns
+            test_cases.emplace_back(new test_top_k_masked({n, 2, 1, 1}, k));
         }
     }
     for (int k : {1, 10, 40}) {

@@ -4115,13 +4115,13 @@ static void top_k_scan_merge(
     int * li = shared_idx + tid;
 
     for (int i = 0; i < k; i++) {
-        lv[i * block_size] = -FLT_MAX;
+        lv[i * block_size] = -INFINITY;
         li[i * block_size] = -1;
     }
 
     // The k-th best, cached in a register. The reject test is taken for the large
     // majority of elements scanned, and in that case touches no memory.
-    float kth = -FLT_MAX;
+    float kth = -INFINITY;
 
     for (int col = begin + tid; col < end; col += block_size) {
         float val = (float) src_vals[col];
@@ -4154,11 +4154,11 @@ static void top_k_scan_merge(
     int * fi = shared_idx + (size_t) k * block_size;
 
     for (int i = 0; i < k; i++) {
-        fv[i] = -FLT_MAX;
+        fv[i] = -INFINITY;
         fi[i] = -1;
     }
 
-    float fkth = -FLT_MAX;
+    float fkth = -INFINITY;
 
     // Candidates are visited in the same (t, i) order as before, so tie-breaking is
     // unchanged.
@@ -4190,6 +4190,20 @@ static void top_k_scan_merge(
             fi[pos] = idx;
 
             fkth = fv[k - 1];
+        }
+    }
+
+    // fewer than k values above -inf (masked scores, NaN): the free slots take the first columns not picked
+    for (int i = 0, col = begin; i < k; i++) {
+        for (; fi[i] < 0 && col < end; col++) {
+            const int idx  = src_map ? src_map[col] : col;
+            bool      free = idx >= 0;
+            for (int j = 0; free && j < k; j++) {
+                free = fi[j] != idx;
+            }
+            if (free) {
+                fi[i] = idx;
+            }
         }
     }
 
@@ -4236,8 +4250,8 @@ static void top_k_sycl(
 
     int nsplit = 1;
     if (ncols >= min_cols) {
-        // A partition is then always >= split_block = 128 columns, hence always more than
-        // the k <= 32 ceiling, so no pass is ever padded with -FLT_MAX sentinels.
+        // The last partition can hold fewer than k columns: its free slots are index -1, which
+        // the second pass skips.
         const int64_t want = ncols / split_block;
         nsplit = (int) (want > max_splits ? max_splits : want);
     }
