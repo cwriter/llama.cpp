@@ -258,6 +258,7 @@ option(GGML_SYCL_GRAPH                      "ggml: enable graphs in the SYCL bac
 option(GGML_SYCL_SUPPORT_LEVEL_ZERO_API     "ggml: use Level Zero API in SYCL backend"  ON)
 option(GGML_SYCL_DNN                        "ggml: enable oneDNN in the SYCL backend"         ON)
 option(GGML_SYCL_XMX_EMULATION              "ggml: compute XMX (dpas, joint_matrix) in software in the SYCL backend, for debugging" OFF)
+option(GGML_SYCL_LINT                       "ggml: warn about slow code in the SYCL kernels while building" OFF)
 set   (GGML_SYCL_TARGET "INTEL" CACHE STRING
                                             "ggml: sycl target device")
 set   (GGML_SYCL_DEVICE_ARCH "" CACHE STRING

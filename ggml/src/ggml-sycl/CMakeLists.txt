@@ -314,3 +314,23 @@ if (GGML_SYCL_DEVICE_ARCH)
     target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_XMX_AOT_SG=${_ggml_sycl_xmx_sg})
     target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_MMVQ_XMX_AOT=${_ggml_sycl_mmvq_xmx})
 endif()
+
+if (GGML_SYCL_LINT)
+    # needs the clang-tidy of the oneAPI compiler: others do not know SYCL
+    get_filename_component(_ggml_sycl_cxx_dir "${CMAKE_CXX_COMPILER}" REALPATH)
+    get_filename_component(_ggml_sycl_cxx_dir "${_ggml_sycl_cxx_dir}" DIRECTORY)
+    find_program(GGML_SYCL_CLANG_TIDY clang-tidy HINTS "${_ggml_sycl_cxx_dir}/compiler" "${_ggml_sycl_cxx_dir}" NO_DEFAULT_PATH)
+    if (GGML_SYCL_CLANG_TIDY)
+        set_target_properties(ggml-sycl PROPERTIES CXX_CLANG_TIDY
+            "${GGML_SYCL_CLANG_TIDY};--experimental-custom-checks;--quiet;--config-file=${CMAKE_CURRENT_SOURCE_DIR}/lint/clang-tidy.yaml")
+    else()
+        message(WARNING "GGML_SYCL_LINT: clang-tidy not found next to ${CMAKE_CXX_COMPILER}")
+    endif()
+    find_package(Python3 COMPONENTS Interpreter)
+    if (GGML_SYCL_DEVICE_ARCH AND Python3_FOUND)
+        # reports only: a finding does not fail the build
+        add_custom_command(TARGET ggml-sycl POST_BUILD VERBATIM
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/lint/kernel-lint.py $<TARGET_FILE:ggml-sycl>
+                    --source ${CMAKE_CURRENT_SOURCE_DIR} || ${CMAKE_COMMAND} -E true)
+    endif()
+endif()

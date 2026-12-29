@@ -1,0 +1,41 @@
+# clang-tidy checks for slow code in SYCL kernels, run by the GGML_SYCL_LINT build option.
+# They see the text of a kernel lambda; kernel-lint.py checks what the GPU compiler made of it.
+# Suppress a finding with // NOLINT(custom-sycl-int-div) and the reason.
+Checks: '-*,custom-*'
+HeaderFilterRegex: 'ggml-sycl/'
+CustomChecks:
+  - Name: sycl-int-div
+    Query: |
+      match binaryOperator(hasAnyOperatorName("/", "%", "/=", "%="), hasType(isInteger()), unless(hasRHS(anyOf(ignoringParenImpCasts(integerLiteral()), ignoringParenImpCasts(declRefExpr(to(varDecl(isConstexpr())))), ignoringParenImpCasts(substNonTypeTemplateParmExpr()), ignoringParenImpCasts(declRefExpr(to(nonTypeTemplateParmDecl())))))), hasAncestor(lambdaExpr(hasAncestor(callExpr(callee(cxxMethodDecl(matchesName("parallel_for|single_task")))))))).bind("x")
+    Diagnostic:
+      - BindName: x
+        Message: 'integer division by a runtime value in a kernel is emulated (tens of instructions, a call in ESIMD)'
+        Level: Warning
+  - Name: sycl-double
+    Query: |
+      match expr(hasType(asString("double")), anyOf(floatLiteral(), binaryOperator(), callExpr()), unless(allOf(floatLiteral(), hasParent(implicitCastExpr(hasType(asString("float")))))), hasAncestor(lambdaExpr(hasAncestor(callExpr(callee(cxxMethodDecl(matchesName("parallel_for|single_task")))))))).bind("x")
+    Diagnostic:
+      - BindName: x
+        Message: 'double arithmetic in a kernel'
+        Level: Warning
+  - Name: sycl-tensor-in-kernel
+    Query: |
+      match memberExpr(hasObjectExpression(hasType(pointsTo(recordDecl(hasName("ggml_tensor"))))), hasAncestor(lambdaExpr(hasAncestor(callExpr(callee(cxxMethodDecl(hasName("parallel_for")))))))).bind("x")
+    Diagnostic:
+      - BindName: x
+        Message: 'the kernel reads a ggml_tensor in host memory: copy the field to a local before the launch'
+        Level: Warning
+  - Name: sycl-seq-cst
+    Query: |
+      match declRefExpr(to(enumConstantDecl(hasName("seq_cst"))), hasAncestor(lambdaExpr())).bind("x")
+    Diagnostic:
+      - BindName: x
+        Message: 'seq_cst atomic in a kernel fences memory, relaxed is usually enough'
+        Level: Warning
+  - Name: esimd-narrow-alignment
+    Query: |
+      match callExpr(callee(functionDecl(hasAnyName("block_load", "block_store", "copy_from", "copy_to", "slm_block_load", "slm_block_store"))), hasAnyArgument(expr(hasType(hasCanonicalType(hasDeclaration(namedDecl(matchesName("element_aligned_tag"))))))), hasAnyArgument(expr(hasType(hasCanonicalType(pointsTo(qualType(anyOf(isAnyCharacter(), asString("unsigned short"), asString("const unsigned short"), asString("short"), asString("const short"), hasDeclaration(namedDecl(hasAnyName("half", "bfloat16"))))))))))).bind("x")
+    Diagnostic:
+      - BindName: x
+        Message: 'an element-aligned block access of 8/16-bit data becomes a gather/scatter: align it to 4 bytes or access it as uint32_t'
+        Level: Warning
