@@ -12,7 +12,7 @@ using namespace sycl::ext::intel::esimd;
 // row with the activation, and GLU selects between w * y and swiglu(w * y, w_up * y).
 //
 // Fields of a format:
-//   reordered  the layout it reads: the per-expert reorder (fg_soa_layout, ggml_sycl_reorder_planes) or the canonical blocks
+//   reordered  the layout it reads: the per-expert reorder (layout.hpp) or the canonical blocks
 //   unit       values of the smallest step
 //   bytes      bytes of a unit in the canonical layout
 //   steps      units per loop step, largest first
@@ -807,7 +807,7 @@ struct moe_mv_iq4_nl : moe_mv_format {
     }
 };
 
-// iq4_xs: [qs 128] [d 2] [scales_h 2] [scales_l 4] per block. Upstream keeps the last three in one stream
+// iq4_xs: [qs 128] [d 2] [scales_h 2] [scales_l 4] per block
 struct moe_mv_iq4_xs : moe_mv_format {
     static constexpr int unit = QK_K;
     using steps               = moe_mv_steps<1>;

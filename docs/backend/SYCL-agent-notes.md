@@ -81,7 +81,7 @@ Server results after mode 3 became the default, all defaults, 131k context:
 | Fusions (hyper-connection motif, ELEMENTWISE, MUL_ADD, MOE_REDUCE, MOE_GLU_ID, NORM_SCALE, GLU_NCOLS, FLAT_BATCH) | `GGML_SYCL_FUSE_TYPES` | hc motif +6.3% decode |
 | ESIMD multi-column mat-vec, q8_0 GLU up to 8 columns, flat batched mat-vec | `GGML_SYCL_ENABLE_ESIMD=3` | kernel-level |
 | qwen4exp QSA zeros as one repeated row | — | -32 MiB reserve per card |
-| `MEM_SAVE`: chunked weight reorder, pool release before growing, exact grouped-GEMM packed-B size | `GGML_SYCL_MEM_SAVE=7` | fdinfo peak -553/-553/-970 MiB |
+| `MEM_SAVE`: chunked weight reorder, pool release before growing | `GGML_SYCL_MEM_SAVE=2` | fdinfo peak -553/-553/-970 MiB |
 | QSA sparse FA (union tiles on XMX); later default on, see below | `GGML_SYCL_FUSE_QSA_FA_MASK` | — |
 | Source-side copy ring for cross-device copies; oneDNN multi-GPU host wait removed | `GGML_SYCL_ASYNC_COPY` bit 2, `GGML_SYCL_COPY_RING_DEPTH=2`; clear the bit for a barrier | correctness; ~86 MiB per card for the ring; pipeline prefill 545 -> 547 |
 | Wide aligned loads: grouped-GEMM B pack (4.45x), gated delta net (-24%), hc_pre/hc_post, f32->f16 convert | `GGML_SYCL_WIDE_LOADS`; `MMID_SCHED` bit 18 restores the narrow B pack | pp2048 707.7 -> 811.0 (+14.6%); prefill energy ~-10% |

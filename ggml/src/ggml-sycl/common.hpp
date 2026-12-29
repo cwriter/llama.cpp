@@ -98,8 +98,6 @@ extern int g_ggml_sycl_prioritize_dmmv;
 
 extern int g_ggml_sycl_moe_reorder;
 extern int g_ggml_sycl_moe_xmx;
-extern int g_ggml_sycl_fused_gemm;
-extern int g_ggml_sycl_grouped_gemm;
 extern int g_ggml_sycl_esimd_q8_0;
 extern int g_ggml_sycl_fuse_qsa_fa_mask;
 extern int g_ggml_sycl_fuse_qsa_live;
@@ -170,13 +168,13 @@ extern int g_ggml_sycl_xmx_gather_types;
 static constexpr int GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT = 0xff;
 extern int g_ggml_sycl_xmx_gather_shapes;
 
-// GGML_SYCL_HWEMUL: architectures whose XMX combinations a GGML_SYCL_XMX_EMULATION build offers next to
+// GGML_SYCL_XMX_EMULATED_HW: architectures whose XMX combinations a GGML_SYCL_XMX_EMULATION build offers next to
 // the device's own, one bit each; GGML_SYCL_XMX_GATHER_SHAPES then chooses among all of them
 enum {
-    GGML_SYCL_HWEMUL_XEHPG = 1 << 0, // Arc A-series, ARL-H: the sub-group 8 combinations
-    GGML_SYCL_HWEMUL_XE2   = 1 << 1, // Xe2, Xe3, Xe-HPC: the sub-group 16 combinations
+    GGML_SYCL_XMX_EMULATED_HW_XEHPG = 1 << 0, // Arc A-series, ARL-H: the sub-group 8 combinations
+    GGML_SYCL_XMX_EMULATED_HW_XE2   = 1 << 1, // Xe2, Xe3, Xe-HPC: the sub-group 16 combinations
 };
-extern int g_ggml_sycl_hwemul;
+extern int g_ggml_sycl_xmx_emulated_hw;
 
 // GGML_SYCL_DYNAMIC_PRECISION: operand type of the XMX dequant-GEMM paths. F32 turns them off and
 // keeps the library GEMM in f32. A src1 precision request of an op [TAG_GGML_PREC] is always met.
@@ -216,32 +214,10 @@ static inline bool ggml_sycl_src1_bf16_ok(const ggml_tensor * dst) {
     return src1_prec == GGML_PREC_UNDEFINED || src1_prec >= GGML_PREC_BF16;
 }
 
-// MUL_MAT_ID tile scheduling. The host path reads the routing back and sorts it on the CPU, which
-// costs a full queue drain per node; these bits select a device-built schedule instead and the
-// checks that prove the two agree. Off by default: the host path stays the correctness oracle.
+// MUL_MAT_ID tile scheduling: the host path reads the routing back and sorts it on the CPU, a full queue drain per node
 enum ggml_sycl_mmid_sched_bit {
     GGML_SYCL_MMID_SCHED_DEVICE    = 1 << 0,  // build the schedule on the device, no drain
     GGML_SYCL_MMID_SCHED_UNBOUNDED = 1 << 1,  // skip the slice-width heuristic the device cannot ask
-    GGML_SYCL_MMID_SCHED_VERIFY    = 1 << 2,  // read the device schedule back and check it
-    GGML_SYCL_MMID_SCHED_VERIFY_DST = 1 << 3, // run both arms and compare the output bitwise
-    GGML_SYCL_MMID_SCHED_HOST_TABLE = 1 << 4, // host schedule, but padded to the device arm's bound
-    GGML_SYCL_MMID_SCHED_PACKB_TIGHT = 1 << 5, // pack B at the tile's own row base, not at t * FG_BN
-    GGML_SYCL_MMID_SCHED_MTILE32     = 1 << 6, // 32 rows per work-group, not 16: half the packed-B re-reads
-    GGML_SYCL_MMID_SCHED_GRF256      = 1 << 7, // 256 GRF on the wide M tile, which holds 8 accumulator tiles
-    GGML_SYCL_MMID_SCHED_MTILE64     = 1 << 8, // 64 rows per work-group; always 256 GRF, and wins over bit 64
-    GGML_SYCL_MMID_SCHED_SLM_A       = 1 << 9, // stage the raw quantized A bytes of a stored block through SLM
-    GGML_SYCL_MMID_SCHED_PIPELINE_A  = 1 << 10, // stage the A of k step n+1 while the MADs of step n run
-    GGML_SYCL_MMID_SCHED_REGS_A      = 1 << 11, // hold one stored A block in registers over all of its k steps
-    GGML_SYCL_MMID_SCHED_REGS_LITE_A = 1 << 12, // hold only the cheap, high-reuse streams of the block in registers
-    GGML_SYCL_MMID_SCHED_BLK_A       = 1 << 15, // lay the staged A tile out as whole 8x16 matrix tiles, not row major
-    GGML_SYCL_MMID_SCHED_GRID_SLM    = 1 << 16, // hold the iq3_s lookup table in SLM, one copy per work-group
-    GGML_SYCL_MMID_SCHED_SPLIT_C     = 1 << 17, // reduce the K-split partials 8 rows at a time: half the tile_c
-    GGML_SYCL_MMID_SCHED_PACKB_NARROW = 1 << 18, // turn OFF the wide B pack: one k pair per work-item, as before
-    // DIAGNOSTIC ONLY - these produce WRONG OUTPUT. They exist to time half the kernel: with the
-    // execution units idle ~92% and no traffic, spill, instruction-count or barrier explanation
-    // left, the question is whether the time is in the A dequant or in the XMX MADs.
-    GGML_SYCL_MMID_SCHED_DIAG_NO_MAD = 1 << 13, // decode A, skip the MADs
-    GGML_SYCL_MMID_SCHED_DIAG_NO_A   = 1 << 14, // skip the A decode, run the MADs on stale tile_a
 };
 extern int g_ggml_sycl_mmid_sched;
 
@@ -256,14 +232,12 @@ enum ggml_sycl_usm_system_bit {
 };
 extern int g_ggml_sycl_usm_system;
 
-// Ways to lower the peak device memory of a process. All on by default (6); GGML_SYCL_MEM_SAVE=0
+// Ways to lower the peak device memory of a process. All on by default (2); GGML_SYCL_MEM_SAVE=0
 // turns them off. POOL_RELEASE does nothing while SYCL graphs are enabled.
 enum ggml_sycl_mem_save_bit {
     GGML_SYCL_MEM_SAVE_POOL_RELEASE  = 1 << 1, // before the pool grows, it frees cached buffers smaller than the request
-    GGML_SYCL_MEM_SAVE_PACKB_EXACT   = 1 << 2, // device-scheduled grouped GEMM: packed B at its size, not the next power of 2
 };
-static constexpr int GGML_SYCL_MEM_SAVE_DEFAULT =
-    GGML_SYCL_MEM_SAVE_POOL_RELEASE | GGML_SYCL_MEM_SAVE_PACKB_EXACT;
+static constexpr int GGML_SYCL_MEM_SAVE_DEFAULT = GGML_SYCL_MEM_SAVE_POOL_RELEASE;
 extern int g_ggml_sycl_mem_save;
 
 extern int g_ggml_sycl_enable_flash_attention;
@@ -309,7 +283,7 @@ extern int g_ggml_sycl_kv_soa;
 extern int g_ggml_sycl_kq_mask_bits;
 // Wide loads that a kernel takes only after a runtime check of its pointers and strides; the
 // narrow path stays for everything else. One bit per site, all on by default: clear a bit to get
-// the narrow path back. (The grouped GEMM B pack is GGML_SYCL_MMID_SCHED_PACKB_NARROW instead.)
+// the narrow path back.
 enum ggml_sycl_wide_load_bit {
     GGML_SYCL_WIDE_HC      = 1 << 0,  // dsv4_hc_pre / dsv4_hc_post: float4 rows, no 64-bit index division
     GGML_SYCL_WIDE_GDN     = 1 << 1,  // gated_delta_net: block loads of the k/q rows, next token loaded ahead
@@ -586,7 +560,7 @@ enum ggml_sycl_layout_kind : uint8_t {
     GGML_SYCL_LAYOUT_MASK_BITS = 3,  // a {0,-inf} mask packed to one bit per element
 };
 
-struct ggml_sycl_layout {
+struct ggml_sycl_tensor_layout {
     ggml_sycl_layout_kind kind = GGML_SYCL_LAYOUT_CANONICAL;
     ggml_type             type = GGML_TYPE_COUNT;  // the block type the permutation applies to
     int32_t               span = 0;                // elements per self-contained unit
@@ -598,7 +572,7 @@ struct ggml_sycl_layout {
 // What layout a tensor's bytes are actually in. The weight reorder and the SoA KV cache are the
 // same idea at different spans, so they share one descriptor rather than a bool beside it.
 struct optimize_feature {
-    ggml_sycl_layout layout;
+    ggml_sycl_tensor_layout layout;
 
     // a weight (or each of its expert slices) of a reorder buffer
     bool is_reordered() const { return layout.kind == GGML_SYCL_LAYOUT_SOA_WHOLE; }
@@ -748,7 +722,7 @@ struct mmid_row_mapping {
 
 // one work-group of the grouped GEMM: rows [n0, n1) of the expert-major buffers belong to expert
 
-struct ggml_sycl_gg_tile {
+struct ggml_sycl_grouped_gemm_tile {
     int32_t expert;
     int32_t n0;
     int32_t n1;
@@ -891,7 +865,7 @@ struct ggml_backend_sycl_context {
     std::unique_ptr<ggml_sycl_pool> host_pools[GGML_SYCL_MAX_DEVICES];
 
     std::vector<mmid_row_mapping> mmid_row_mapping_host;
-    std::vector<ggml_sycl_gg_tile> mmid_tile_schedule_host;
+    std::vector<ggml_sycl_grouped_gemm_tile> mmid_tile_schedule_host;
 
 
 

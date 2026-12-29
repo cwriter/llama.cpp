@@ -190,7 +190,7 @@ Merged into `performance_uplift_mega_branch` (`062f4811e`) as a merge commit, li
 
 Upstream merged several SYCL PRs whose mega versions are further along. Mega's files are kept whole:
 
-- `grouped-gemm-core.hpp`, `fused-gemm*.{cpp,hpp}` (#32733): mega's ESIMD grouped GEMM has the int8 GEMMs, every weight format and the 8-TU split. Upstream's `fused-gemm-esimd-xe2.cpp` (#34190, one device image per dpas width, built by including `fused-gemm-esimd.cpp` with `GGML_SYCL_GROUPED_GEMM_ESIMD_NW=16`) is deleted: it would compile mega's file a second time (duplicate symbols), and mega builds AOT per architecture. Upstream's `layout.hpp` (a `ggml_sycl_layout` template) is not on mega; mega's `common.hpp` has a `struct ggml_sycl_layout` of the same name.
+- `grouped-gemm-core.hpp`, `fused-gemm*.{cpp,hpp}` (#32733; replaced by upstream's on 2026-12-29, see the end): mega's ESIMD grouped GEMM has the int8 GEMMs, every weight format and the 8-TU split. Upstream's `fused-gemm-esimd-xe2.cpp` (#34190, one device image per dpas width, built by including `fused-gemm-esimd.cpp` with `GGML_SYCL_GROUPED_GEMM_ESIMD_NW=16`) is deleted: it would compile mega's file a second time (duplicate symbols), and mega builds AOT per architecture. Upstream's `layout.hpp` (a `ggml_sycl_layout` template) is not on mega; mega's `common.hpp` has a `struct ggml_sycl_layout` of the same name.
 - `lightning-indexer.cpp` (#31313 rework not taken). Upstream's `GGML_SYCL_LIGHTNING_INDEXER` (default 0) and `_XMX_TYPES`/`_XMX_SHAPES` globals, env reads and log lines came in auto-merged and redefined mega's `g_ggml_sycl_lightning_indexer` (default 2); upstream's copies are removed. Benchmark upstream's LI against mega's before the next merge.
 - `mmvq.cpp`/`mmvq.hpp` (#33903): mega's MoE mat-vec. Note the stride argument order differs from upstream's (mega: dst_row, src1_row, ids_token, dst_token, src1_token, route_order).
 - `topk-radix.cpp`.
@@ -281,3 +281,14 @@ One-token MoE mat-vec kernels for all weight types (`moe-mv-esimd.cpp`). Differe
 ## Image requests hung after the master merge
 
 The master merge makes mtmd copy the image embeddings from the projector's card to a device buffer on the first model card (one per batch, 40 MiB at 4096 tokens), before it went through the host. That is the first user of the asynchronous Level Zero copy in `dev2dev_memcpy` (`GGML_SYCL_ASYNC_COPY` bit 1 with `GGML_SYCL_DEV2DEV_MEMCPY=1`), which waited for an event that no copy had signalled yet on its first use. That route is removed, the Level Zero copy is always synchronous.
+
+# Grouped GEMM switched to upstream's (2026-12-29)
+
+`fused-gemm*.{cpp,hpp}`, `grouped-gemm-core.hpp`, `layout.hpp` and `xmx-compat.hpp` are upstream's files. What mega still changes in them:
+
+- `layout.hpp`: IQ4_XS keeps d, scales_h and scales_l in three streams, as mega's mat-vec kernels read them.
+- `fused-gemm.cpp`: Q4_0, Q4_1, Q5_0 and Q5_1 are also read reordered.
+- `ggml_sycl_grouped_gemm_rows::w`: the weighted sum of the tiled chain, in the ESIMD kernel only.
+- `GGML_SYCL_GROUPED_GEMM_DECODERS_ONLY`: `moe-tiled.cpp` and `fattn-xmx.cpp` include `fused-gemm-esimd.cpp` for its weight decoders.
+
+The tiled gate/up/SwiGLU/down chain lives in `moe-tiled.cpp` (ESIMD, Xe2 / Xe-HPC only) and the small split-K F32 GEMM in `small-gemm.cpp`. The int8 modes (`GGML_SYCL_MMID_INT8`), the joint_matrix gate/up pair and the schedule verify/tuning bits are gone.

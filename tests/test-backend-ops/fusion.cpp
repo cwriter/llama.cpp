@@ -6313,19 +6313,17 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_ffn_reduce(GGML_TYPE_Q8_0, 512, 128, 16, 4, nt));
     }
     test_cases.emplace_back(new test_moe_ffn_reduce(GGML_TYPE_Q8_0, 2560, 640, 32, 10, 96));
-    // the tiled MoE chain on the iq4 formats: paired f16, and int8 XMX with GGML_SYCL_MMID_INT8
+    // the tiled MoE chain on the iq4 formats
     for (ggml_type t : { GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
         for (int nt : { 32, 64, 96 }) {
             test_cases.emplace_back(new test_moe_ffn_reduce(t, 512, 256, 16, 4, nt));
         }
         test_cases.emplace_back(new test_moe_ffn_reduce(t, 2048, 512, 32, 8, 96));
-        // a down type without the int8 GEMM: the paired kernels' f16 output
         test_cases.emplace_back(new test_moe_ffn_reduce(t, 512, 256, 16, 4, 64, GGML_TYPE_Q5_0));
         test_cases.emplace_back(new test_moe_ffn_reduce(t, 2048, 512, 32, 8, 96, GGML_TYPE_Q5_0));
     }
-    // every format of the paired gate/up GEMM (and of the int8 path with GGML_SYCL_MMID_INT8), and the mixes of
-    // Qwen3.8-Flash-Next UD-IQ4_XS (IQ3_XXS gate/up with Q5_0 or IQ4_NL down) and an int8 format into a down type
-    // without the int8 decode
+    // every format of the tiled chain, and the mixes of Qwen3.8-Flash-Next UD-IQ4_XS (IQ3_XXS gate/up with Q5_0 or
+    // IQ4_NL down)
     for (ggml_type t : { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0,
                          GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
                          GGML_TYPE_Q6_K }) {

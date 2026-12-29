@@ -79,7 +79,9 @@
 #include "ggml-sycl/gemm.hpp"
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/send-recv.hpp"
+#include "ggml-sycl/small-gemm.hpp"
 #include "ggml-sycl/mem.hpp"
+#include "ggml-sycl/moe-tiled.hpp"
 #include "ggml-sycl/moe-mv-esimd.hpp"
 #include "ggml-sycl/norm.hpp"
 #include "ggml-sycl/presets.hpp"
@@ -161,8 +163,6 @@ int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
 int g_ggml_sycl_prioritize_dmmv = 0;
 int g_ggml_sycl_moe_reorder = -1;
 int g_ggml_sycl_moe_xmx = 1;
-int g_ggml_sycl_fused_gemm = 1;
-int g_ggml_sycl_grouped_gemm = 1;
 int g_ggml_sycl_mmid_sched = GGML_SYCL_MMID_SCHED_DEVICE;
 int g_ggml_sycl_wide_loads = GGML_SYCL_WIDE_LOADS_DEFAULT;
 int g_ggml_sycl_lightning_indexer = GGML_SYCL_LIGHTNING_INDEXER_DEFAULT;
@@ -188,7 +188,7 @@ int g_ggml_sycl_topk_moe_radix = 1;
 int g_ggml_sycl_reorder_types = GGML_SYCL_REORDER_DEFAULT;
 int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
 int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
-int g_ggml_sycl_hwemul = 0;
+int g_ggml_sycl_xmx_emulated_hw = 0;
 int g_ggml_sycl_dynamic_precision = GGML_SYCL_DYNAMIC_PRECISION_DEFAULT;
 int g_ggml_sycl_dynamic_required_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
 static const char * ggml_sycl_dynamic_precision_names[] = { "F16", "BF16", "TF32", "F32" };
@@ -582,9 +582,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
         g_ggml_sycl_moe_reorder = ggml_sycl_get_env("GGML_SYCL_MOE_REORDER", -1);
         g_ggml_sycl_moe_xmx = ggml_sycl_get_env("GGML_SYCL_MOE_XMX", 1);
-        g_ggml_sycl_fused_gemm = ggml_sycl_get_env("GGML_SYCL_FUSED_GEMM", 1);
-        g_ggml_sycl_grouped_gemm = ggml_sycl_get_env("GGML_SYCL_GROUPED_GEMM", 1);
-        g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE);
+        g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
         g_ggml_sycl_fuse_qsa_fa_mask = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_FA_MASK", 1);
         g_ggml_sycl_fuse_qsa_live = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_LIVE", 1);
         g_ggml_sycl_fuse_qsa_kpool = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_KPOOL", 1);
@@ -602,12 +600,12 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_graph_record_threshold = std::max(1, ggml_sycl_get_env("GGML_SYCL_GRAPH_RECORD_THRESHOLD", 8));
         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
         g_ggml_sycl_xmx_gather_shapes = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
-        g_ggml_sycl_hwemul = ggml_sycl_get_env("GGML_SYCL_HWEMUL", 0);
-        if (g_ggml_sycl_hwemul != 0 && !ggml_sycl_xmx::emulated) {
+        g_ggml_sycl_xmx_emulated_hw = ggml_sycl_get_env("GGML_SYCL_XMX_EMULATED_HW", 0);
+        if (g_ggml_sycl_xmx_emulated_hw != 0 && !ggml_sycl_xmx::emulated) {
             // the emulated architectures' instructions would run on this device's XMX and compute garbage
-            GGML_LOG_WARN("GGML_SYCL_HWEMUL=%d is ignored: it needs a build with GGML_SYCL_XMX_EMULATION\n",
-                          g_ggml_sycl_hwemul);
-            g_ggml_sycl_hwemul = 0;
+            GGML_LOG_WARN("GGML_SYCL_XMX_EMULATED_HW=%d is ignored: it needs a build with GGML_SYCL_XMX_EMULATION\n",
+                          g_ggml_sycl_xmx_emulated_hw);
+            g_ggml_sycl_xmx_emulated_hw = 0;
         }
         g_ggml_sycl_dynamic_precision =
             ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_PRECISION", GGML_SYCL_DYNAMIC_PRECISION_DEFAULT);
@@ -806,8 +804,6 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_OPT: %d\n", g_ggml_sycl_enable_optimize);
         GGML_LOG_INFO("  GGML_SYCL_MOE_REORDER: %d\n", g_ggml_sycl_moe_reorder);
         GGML_LOG_INFO("  GGML_SYCL_MOE_XMX: %d\n", g_ggml_sycl_moe_xmx);
-        GGML_LOG_INFO("  GGML_SYCL_FUSED_GEMM: %d\n", g_ggml_sycl_fused_gemm);
-        GGML_LOG_INFO("  GGML_SYCL_GROUPED_GEMM: %d\n", g_ggml_sycl_grouped_gemm);
         GGML_LOG_INFO("  GGML_SYCL_MMID_SCHED: %d\n", g_ggml_sycl_mmid_sched);
         GGML_LOG_INFO("  GGML_SYCL_MMVQ_WIDE: %d\n", g_ggml_sycl_mmvq_wide);
         GGML_LOG_INFO("  GGML_SYCL_FUSE_QSA_FA_MASK: %d\n", g_ggml_sycl_fuse_qsa_fa_mask);
@@ -841,7 +837,7 @@ static void ggml_check_sycl() try {
         }
         GGML_LOG_INFO("  GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS: %lld\n", (long long) g_ggml_sycl_dense_esimd_min_weights);
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
-        GGML_LOG_INFO("  GGML_SYCL_HWEMUL: %d\n", g_ggml_sycl_hwemul);
+        GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
                       ggml_sycl_dynamic_precision_names[g_ggml_sycl_dynamic_precision]);
         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_REQUIRED_PRECISION: %s\n",
@@ -1306,40 +1302,52 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-// The planes of every reordered weight layout, dense or MoE. A dense weight is laid out like one expert slice
-static int ggml_sycl_reorder_planes(ggml_type type, ggml_sycl_moe_plane * p) {
-    // the types below are not in fg_soa_layout, the fused GEMM reads only their canonical blocks
-#define PLANE(block, member) { 1, { offsetof(block, member), 0 }, { sizeof(block::member), 0 } }
-    switch (type) {
-        case GGML_TYPE_Q4_0:
-            p[0] = PLANE(block_q4_0, qs);
-            p[1] = PLANE(block_q4_0, d);
-            return 2;
-        case GGML_TYPE_Q4_1:
-            p[0] = PLANE(block_q4_1, qs);
-            p[1] = PLANE(block_q4_1, dm);
-            return 2;
-        case GGML_TYPE_Q5_1:
-            p[0] = PLANE(block_q5_1, qs);
-            p[1] = PLANE(block_q5_1, qh);
-            p[2] = PLANE(block_q5_1, dm);
-            return 3;
-        case GGML_TYPE_IQ2_XS:
-            p[0] = PLANE(block_iq2_xs, qs);
-            p[1] = PLANE(block_iq2_xs, scales);
-            p[2] = PLANE(block_iq2_xs, d);
-            return 3;
-        default:
-            break;
+// One stream of a reordered layout: a field of each block, or two that share it (d and scales of IQ3_S)
+struct ggml_sycl_moe_plane {
+    int    n_seg;
+    size_t aos[2];
+    size_t size[2];
+};
+
+template <typename block_t> static int ggml_sycl_layout_planes(ggml_sycl_moe_plane * p) {
+    using L = ggml_sycl_layout<block_t>;
+    int n = 0;
+    for (int f = 0; f < L::N; ++f) {
+        if (!L::seg[f].join) {
+            p[n++] = {};
+        }
+        ggml_sycl_moe_plane & s = p[n - 1];
+        GGML_ASSERT(n <= 4 && s.n_seg < 2);
+        s.aos[s.n_seg]  = L::seg[f].aos;
+        s.size[s.n_seg] = L::seg[f].size;
+        s.n_seg++;
     }
-#undef PLANE
-    int count = 0;
-    fg_visit_type(type, true, [&](auto tag) {
-        using layout = fg_soa_layout<typename decltype(tag)::type>;
-        count = layout::nstreams;
-        std::copy_n(layout::planes, count, p);
-    });
-    return count;
+    return n;
+}
+
+// The planes of every reordered weight layout, dense or MoE (layout.hpp), 0 for the types that are not reordered.
+// A dense weight is laid out like one expert slice
+static int ggml_sycl_reorder_planes(ggml_type type, ggml_sycl_moe_plane * p) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:    return ggml_sycl_layout_planes<block_q4_0>(p);
+        case GGML_TYPE_Q4_1:    return ggml_sycl_layout_planes<block_q4_1>(p);
+        case GGML_TYPE_Q5_0:    return ggml_sycl_layout_planes<block_q5_0>(p);
+        case GGML_TYPE_Q5_1:    return ggml_sycl_layout_planes<block_q5_1>(p);
+        case GGML_TYPE_Q8_0:    return ggml_sycl_layout_planes<block_q8_0>(p);
+        case GGML_TYPE_MXFP4:   return ggml_sycl_layout_planes<block_mxfp4>(p);
+        case GGML_TYPE_Q2_K:    return ggml_sycl_layout_planes<block_q2_K>(p);
+        case GGML_TYPE_Q3_K:    return ggml_sycl_layout_planes<block_q3_K>(p);
+        case GGML_TYPE_Q4_K:    return ggml_sycl_layout_planes<block_q4_K>(p);
+        case GGML_TYPE_Q5_K:    return ggml_sycl_layout_planes<block_q5_K>(p);
+        case GGML_TYPE_Q6_K:    return ggml_sycl_layout_planes<block_q6_K>(p);
+        case GGML_TYPE_IQ4_NL:  return ggml_sycl_layout_planes<block_iq4_nl>(p);
+        case GGML_TYPE_IQ4_XS:  return ggml_sycl_layout_planes<block_iq4_xs>(p);
+        case GGML_TYPE_IQ3_S:   return ggml_sycl_layout_planes<block_iq3_s>(p);
+        case GGML_TYPE_IQ3_XXS: return ggml_sycl_layout_planes<block_iq3_xxs>(p);
+        case GGML_TYPE_IQ2_XS:  return ggml_sycl_layout_planes<block_iq2_xs>(p);
+        case GGML_TYPE_IQ2_S:   return ggml_sycl_layout_planes<block_iq2_s>(p);
+        default:                return 0;
+    }
 }
 
 static bool ggml_sycl_has_reorder_planes(ggml_type type) {
@@ -4693,14 +4701,14 @@ inline void ggml_sycl_op_mul_mat_sycl(
 
     // dequantize inside the GEMM instead of writing the f16 weights out and reading them back; src1
     // goes in its own type, so there is no separate conversion pass
-    if (g_ggml_sycl_fused_gemm && ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1]) {
+    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1]) {
         // the reorder (SoA) offsets are relative to the start of the reordered region, so the
         // fused GEMM only runs on a reordered weight when it gets that base pointer
         const auto * src0_extra_fg  = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
         const bool   src0_reordered = src0_extra_fg && src0_extra_fg->optimized_feature.is_reordered();
         if ((!src0_reordered || src0_dd_i == (const char *) src0->data) &&
-            ggml_sycl_fused_dequant_gemm(src0->type, src0_dd_i, src1_ddf_i, src1->type, ggml_sycl_src1_prec(dst),
-                                         dst_dd_i, row_diff, src1_ncols, ne10, ldc, src0_reordered, ctx.pool(),
+            ggml_sycl_fused_dequant_gemm(src0->type, src0_reordered, src0_dd_i, src1_ddf_i, src1->type,
+                                         ggml_sycl_src1_prec(dst), dst_dd_i, row_diff, src1_ncols, ne10, ldc, ctx.pool(),
                                          stream)) {
             return;
         }
@@ -7056,160 +7064,21 @@ static void mmid_counting_sort_rows(
     routed_row_src.resize(expert_row_offsets[n_as]);
 }
 
-// Device-scheduled MUL_MAT_ID. The routing stays on the device, so there is no queue drain and
-// no host counting sort. Takes a pool and a queue rather than the context on purpose: the host
-// staging buffers live on the context, and this arm must not be able to reach them.
-static bool ggml_sycl_mul_mat_id_device_sched(ggml_sycl_pool & pool, queue_ptr stream,
-                                              unsigned int max_work_group_size, ggml_tensor * dst) {
-    GGML_UNUSED(max_work_group_size);
+// true when the device MoE schedule may handle this MUL_MAT_ID: enabled, prefill, and an
+// f32/i32 layout it accepts; ggml_sycl_grouped_dequant_gemm_device decides type and width
+static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
-    const ggml_tensor * ids  = dst->src[2];
-
-    const int64_t ne01 = src0->ne[1];
-    const int64_t n_as = src0->ne[2];
-    const int64_t ne10 = src1->ne[0];
-    const int64_t ne11 = src1->ne[1];
-    const int64_t ne0  = dst->ne[0];
-    const size_t  nb02 = src0->nb[2];
-    const size_t  nb11 = src1->nb[1];
-    const size_t  nb12 = src1->nb[2];
-    const size_t  nb1  = dst->nb[1];
-    const size_t  nb2  = dst->nb[2];
-
-    const int64_t n_ids         = ids->ne[0];
-    const int64_t n_tokens      = ids->ne[1];
-    const int64_t n_routed_rows = n_tokens * n_ids;
-
-    if (!g_ggml_sycl_grouped_gemm || n_routed_rows <= 0) {
-        return false;
-    }
-    // ids may be a view, so the row stride is nb[1] and the element stride must be plain int32
-    if (ids->nb[0] != sizeof(int32_t)) {
-        return false;
-    }
-    if (!ggml_is_contiguous(src0) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return false;
-    }
-    // the XMX paths accumulate in f32, which meets any accumulator request
-    if (nb11 != sizeof(float) * ne10 || nb1 != sizeof(float) * ne0) {
-        return false;
-    }
-
-    const auto *  extra     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-    const bool    reordered = extra && extra->optimized_feature.is_reordered();
-    const int32_t src1_prec = ggml_sycl_src1_prec(dst);
-
-    if (!ggml_sycl_grouped_dequant_gemm_dev_ok(src0->type, ne01, ne10, n_routed_rows, n_as, reordered, src1_prec,
-                                               stream)) {
-        return false;
-    }
-
-    const int64_t n_tiles_max = ggml_sycl_grouped_gemm_max_tiles(n_routed_rows, n_as);
-
-    ggml_sycl_pool_alloc<mmid_row_mapping>  row_mapping(pool, n_routed_rows);
-    ggml_sycl_pool_alloc<ggml_sycl_gg_tile> tiles(pool, n_tiles_max);
-    ggml_sycl_pool_alloc<uint32_t>          expert_offsets(pool, n_as + 1);
-
-    if (!ggml_sycl_build_mmid_schedule((const int32_t *) ids->data, ids->nb[1], n_as, n_ids, n_tokens, n_tiles_max,
-                                       row_mapping.get(), tiles.get(), expert_offsets.get(), stream)) {
-        return false;
-    }
-
-    // the B pack reads src1 and the GEMM writes dst through the route map, so neither is staged
-    // in an expert-major copy
-    const ggml_sycl_gg_rows src1_rows = { (char *) src1->data, row_mapping.get(), ne11, nb11, nb12 };
-    const ggml_sycl_gg_rows dst_rows  = { (char *) dst->data, row_mapping.get(), dst->ne[1], nb1, nb2 };
-
-    // the type and device gates above are the whole decision, so this cannot decline here
-    const bool launched = ggml_sycl_grouped_dequant_gemm_dev(
-        src0->type, src0->data, nb02, src1_rows, src1_prec, dst_rows,
-        tiles.get(), n_tiles_max, ne01, ne10, n_routed_rows, reordered, pool, stream);
-    GGML_ASSERT(launched && "device-scheduled grouped GEMM declined after its gate passed");
-
-    // the schedule drops skipped slots (id == -1), so their dst rows are zeroed here
-    ggml_sycl_mmid_zero_skipped(stream, ids, dst);
-    return true;
+    const ggml_tensor * ids = dst->src[2];
+    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) && src1->ne[2] != 1 && ggml_is_contiguous(src0) &&
+           ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+           src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           src1->nb[1] == sizeof(float)*src1->ne[0] && dst->nb[1] == sizeof(float)*dst->ne[0];
 }
 
-// Read the device-built schedule back and check it against the host one. The expert offsets and
-// the tile table must match exactly; the row mapping only per slice and only as a multiset,
-// because the device sort orders a slice by atomic arrival and the host by (token, slot).
-static void mmid_verify_device_schedule(ggml_sycl_pool & pool, queue_ptr stream, const ggml_tensor * ids,
-                                        int64_t n_as, int64_t n_ids, int64_t n_routed_rows,
-                                        const std::vector<int64_t> & expert_row_offsets,
-                                        const std::vector<mmid_row_mapping> & host_rows) {
-    const int64_t n_tokens    = ids->ne[1];
-    const int64_t n_tiles_max = ggml_sycl_grouped_gemm_max_tiles(n_routed_rows, n_as);
-    if (ids->nb[0] != sizeof(int32_t)) {
-        return;
-    }
-
-    ggml_sycl_pool_alloc<mmid_row_mapping>  d_rows(pool, n_routed_rows);
-    ggml_sycl_pool_alloc<ggml_sycl_gg_tile> d_tiles(pool, n_tiles_max);
-    ggml_sycl_pool_alloc<uint32_t>          d_off(pool, n_as + 1);
-    if (!ggml_sycl_build_mmid_schedule((const int32_t *) ids->data, ids->nb[1], n_as, n_ids, n_tokens, n_tiles_max,
-                                       d_rows.get(), d_tiles.get(), d_off.get(), stream)) {
-        return;
-    }
-
-    std::vector<mmid_row_mapping>  dev_rows(n_routed_rows);
-    std::vector<ggml_sycl_gg_tile> dev_tiles(n_tiles_max);
-    std::vector<uint32_t>          dev_off(n_as + 1);
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dev_rows.data(), d_rows.get(), n_routed_rows * sizeof(mmid_row_mapping))));
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dev_tiles.data(), d_tiles.get(), n_tiles_max * sizeof(ggml_sycl_gg_tile))));
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dev_off.data(), d_off.get(), (n_as + 1) * sizeof(uint32_t))));
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
-
-    for (int64_t e = 0; e <= n_as; ++e) {
-        if ((int64_t) dev_off[e] != expert_row_offsets[e]) {
-            GGML_ABORT("mmid schedule: expert offset %ld device=%u host=%ld", (long) e, dev_off[e],
-                       (long) expert_row_offsets[e]);
-        }
-    }
-
-    std::vector<ggml_sycl_gg_tile> want;
-    for (int64_t e = 0; e < n_as; ++e) {
-        const int64_t end = expert_row_offsets[e + 1];
-        for (int64_t n0 = expert_row_offsets[e]; n0 < end; n0 += GGML_SYCL_FG_BN) {
-            want.push_back({ (int32_t) e, (int32_t) n0, (int32_t) std::min(n0 + GGML_SYCL_FG_BN, end) });
-        }
-    }
-    if ((int64_t) want.size() > n_tiles_max) {
-        GGML_ABORT("mmid schedule: %ld tiles exceed the bound %ld", (long) want.size(), (long) n_tiles_max);
-    }
-    for (int64_t t = 0; t < n_tiles_max; ++t) {
-        const ggml_sycl_gg_tile got = dev_tiles[t];
-        const ggml_sycl_gg_tile exp = t < (int64_t) want.size() ? want[t] : ggml_sycl_gg_tile{ 0, 0, 0 };
-        if (got.expert != exp.expert || got.n0 != exp.n0 || got.n1 != exp.n1) {
-            GGML_ABORT("mmid schedule: tile %ld device=(%d,%d,%d) host=(%d,%d,%d)", (long) t, got.expert, got.n0,
-                       got.n1, exp.expert, exp.n0, exp.n1);
-        }
-    }
-
-    auto by_row = [](const mmid_row_mapping & a, const mmid_row_mapping & b) {
-        return a.i2 != b.i2 ? a.i2 < b.i2 : a.i1 < b.i1;
-    };
-    for (int64_t e = 0; e < n_as; ++e) {
-        const int64_t b = expert_row_offsets[e];
-        const int64_t n = expert_row_offsets[e + 1] - b;
-        std::vector<mmid_row_mapping> a(dev_rows.begin() + b, dev_rows.begin() + b + n);
-        std::vector<mmid_row_mapping> h(host_rows.begin() + b, host_rows.begin() + b + n);
-        std::sort(a.begin(), a.end(), by_row);
-        std::sort(h.begin(), h.end(), by_row);
-        for (int64_t i = 0; i < n; ++i) {
-            if (a[i].i1 != h[i].i1 || a[i].i2 != h[i].i2) {
-                GGML_ABORT("mmid schedule: expert %ld row %ld device=(%d,%d) host=(%d,%d)", (long) e, (long) i,
-                           a[i].i1, a[i].i2, h[i].i1, h[i].i2);
-            }
-        }
-    }
-}
-
-// Host-scheduled MUL_MAT_ID: the routing is read back and sorted on the CPU, which costs a full
-// queue drain per node. This is the correctness oracle for the device-scheduled arm above.
-static void ggml_sycl_mul_mat_id_host_sched(ggml_backend_sycl_context & ctx,
-                                            ggml_tensor *dst) try {
+static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+                                 ggml_tensor *dst) try {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
     const ggml_tensor *src0 = dst->src[0];
     const ggml_tensor *src1 = dst->src[1];
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer) && "mul_mat_id does not support split buffers");
@@ -7224,6 +7093,22 @@ static void ggml_sycl_mul_mat_id_host_sched(ggml_backend_sycl_context & ctx,
 
     if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, &dst, 1)) {
         return;
+    }
+
+    // every expert slice is reordered on its own, so one flag decides the whole launch
+    const auto * src0_extra     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    const bool   src0_reordered = src0_extra && src0_extra->optimized_feature.is_reordered();
+
+    if (ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
+        const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
+        const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
+        if (ggml_sycl_grouped_dequant_gemm_device(src0->type, src0_reordered, src0->data, nb02, src1_rows,
+                ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
+                ids->ne[1], ne01, ne10, ctx.pool(), stream)) {
+            // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
+            ggml_sycl_mmid_zero_skipped(stream, ids, dst);
+            return;
+        }
     }
 
     std::vector<char> ids_host(ggml_nbytes(ids));
@@ -7307,11 +7192,6 @@ static void ggml_sycl_mul_mat_id_host_sched(ggml_backend_sycl_context & ctx,
 
         const int64_t n_valid_rows = (int64_t) routed_row_src.size();
 
-        if (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_VERIFY) {
-            mmid_verify_device_schedule(ctx.pool(), stream, ids, n_as, n_ids, n_routed_rows,
-                                        expert_row_offsets, routed_row_src);
-        }
-
         ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping(ctx.pool(), n_routed_rows);
         SYCL_CHECK(CHECK_TRY_ERROR(
                 stream->memcpy(dev_row_mapping.get(), routed_row_src.data(), n_valid_rows*sizeof(mmid_row_mapping))));
@@ -7360,18 +7240,13 @@ static void ggml_sycl_mul_mat_id_host_sched(ggml_backend_sycl_context & ctx,
         }
 
         // one launch for all experts instead of one GEMM per expert
-        // every expert slice is reordered on its own, so one flag decides the whole launch
-        const auto * src0_extra_gg     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-        const bool   src0_reordered_gg = src0_extra_gg && src0_extra_gg->optimized_feature.is_reordered();
-
         bool grouped = false;
-        if (g_ggml_sycl_grouped_gemm && ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
+        if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
-            grouped = ggml_sycl_grouped_dequant_gemm(src0->type, src0_original, nb02,
+            grouped = ggml_sycl_grouped_dequant_gemm(src0->type, src0_reordered, src0_original, nb02,
                                                      (const float *) src1_contiguous.get(), ggml_sycl_src1_prec(dst),
                                                      (float *) dst_contiguous.get(),
                                                      expert_row_offsets.data(), n_as, ne01, ne10, n_valid_rows,
-                                                     src0_reordered_gg,
                                                      ctx.mmid_tile_schedule_host, ctx.pool(), stream);
         }
 
@@ -7429,85 +7304,6 @@ catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
-}
-
-// Fill dst with a NaN byte pattern, so an arm that never writes is caught instead of comparing
-// equal against the other arm's leftovers.
-static void mmid_poison_dst(queue_ptr stream, ggml_tensor * dst) {
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memset(dst->data, 0xFF, ggml_nbytes(dst))));
-}
-
-static bool mmid_all_poison(const std::vector<char> & buf) {
-    for (const char c : buf) {
-        if ((unsigned char) c != 0xFF) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
-
-    if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, &dst, 1)) {
-        return;
-    }
-
-    const int  sched      = g_ggml_sycl_mmid_sched;
-    const bool want_dev   = (sched & GGML_SYCL_MMID_SCHED_DEVICE) != 0;
-    const bool verify_dst = (sched & GGML_SYCL_MMID_SCHED_VERIFY_DST) != 0;
-    // the per-row branch below ne12 == 1 is the host path's own; the device arm only replaces
-    // the grouped one
-    const bool grouped = dst->src[1]->ne[2] != 1;
-
-    if (!want_dev || !grouped) {
-        ggml_sycl_mul_mat_id_host_sched(ctx, dst);
-        return;
-    }
-
-    const queue_ptr    stream = ctx.stream();
-    const unsigned int max_wg = ggml_sycl_info().max_work_group_sizes[ctx.device];
-
-    if (!verify_dst) {
-        if (ggml_sycl_mul_mat_id_device_sched(ctx.pool(), stream, max_wg, dst)) {
-            return;
-        }
-        ggml_sycl_mul_mat_id_host_sched(ctx, dst);
-        return;
-    }
-
-    // whole-op A/B: both arms write a poisoned buffer, and the two results must be bitwise equal
-    const size_t      nbytes = ggml_nbytes(dst);
-    std::vector<char> dev_out(nbytes);
-    std::vector<char> host_out(nbytes);
-
-    mmid_poison_dst(stream, dst);
-    const bool ran = ggml_sycl_mul_mat_id_device_sched(ctx.pool(), stream, max_wg, dst);
-    if (!ran) {
-        ggml_sycl_mul_mat_id_host_sched(ctx, dst);
-        return;
-    }
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dev_out.data(), dst->data, nbytes)));
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
-
-    mmid_poison_dst(stream, dst);
-    ggml_sycl_mul_mat_id_host_sched(ctx, dst);
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(host_out.data(), dst->data, nbytes)));
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
-
-    if (mmid_all_poison(dev_out)) {
-        GGML_ABORT("mmid A/B: the device arm never wrote %s", dst->name);
-    }
-    if (mmid_all_poison(host_out)) {
-        GGML_ABORT("mmid A/B: the host arm never wrote %s", dst->name);
-    }
-    for (size_t i = 0; i < nbytes; ++i) {
-        if (dev_out[i] != host_out[i]) {
-            const size_t e = i / sizeof(float);
-            GGML_ABORT("mmid A/B: %s differs at float %zu device=%.9g host=%.9g", dst->name, e,
-                       (double) ((const float *) dev_out.data())[e], (double) ((const float *) host_out.data())[e]);
-        }
-    }
 }
 
 static void ggml_sycl_scale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -9572,13 +9368,12 @@ static int ggml_sycl_mmid_tiled_moe_fused(ggml_backend_sycl_context & ctx, ggml_
             return 0;
         }
     }
-    if (!ggml_sycl_mmid_tiled_moe(ctx, up, gate, glu, down, tile_batch, reduce ? red.dst : nullptr,
-                                  reduce ? red.weights : nullptr)) {
+    if (!ggml_sycl_moe_tiled(ctx, up, gate, glu, down, tile_batch, reduce ? red.dst : nullptr,
+                             reduce ? red.weights : nullptr)) {
         return 0;
     }
-    static std::atomic<int> trace_left{ getenv("GGML_SYCL_MMID_MOE_TRACE") ? 12 : 0 };
-    if (trace_left.fetch_sub(1) > 0) {
-        fprintf(stderr, "[MMID-MOE] fired tokens=%ld tiles_per_batch=%d\n", (long) up->ne[2], tile_batch);
+    if (!reduce) {
+        ggml_sycl_mmid_zero_skipped(ctx.stream(), down->src[2], down);
     }
     return skip;
 }
@@ -10412,20 +10207,14 @@ static bool mul_mat_id_runs_on_device(ggml_backend_sycl_context & ctx, const ggm
         return false;
     }
     if (!ggml_sycl_mul_mat_id_mmvq_shape_ok(src0, src1, ids, dst)) {
-        if (!(g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) ||
-            (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_VERIFY_DST) ||
-            !g_ggml_sycl_grouped_gemm || src1->ne[2] == 1 || !ggml_is_contiguous(src0) ||
-            ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
-            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-            src1->nb[1] != sizeof(float) * src1->ne[0] || dst->nb[1] != sizeof(float) * dst->ne[0] ||
-            ids->ne[0] <= 0 || ids->ne[1] <= 0 || ids->ne[1] > INT32_MAX / ids->ne[0]) {
+        if (!ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
             return false;
         }
         const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
         const bool reordered = extra && extra->optimized_feature.is_reordered();
-        return ggml_sycl_grouped_dequant_gemm_dev_ok(src0->type, src0->ne[1], src1->ne[0],
-                                                     ids->ne[0] * ids->ne[1], src0->ne[2], reordered,
-                                                     ggml_sycl_src1_prec(dst), ctx.stream());
+        return ggml_sycl_grouped_dequant_gemm_device_supported(src0->type, reordered, ggml_sycl_src1_prec(dst), src0->ne[2],
+                                                               ids->ne[0], ids->ne[1], src0->ne[1], src1->ne[0],
+                                                               ctx.stream());
     }
     if (src1->ne[2] == 1 && ggml_sycl_moe_mv_mode() &&
         ggml_sycl_moe_mv_esimd_supported(ggml_sycl_moe_mv_args(src0, nullptr, src1, ids, dst))) {

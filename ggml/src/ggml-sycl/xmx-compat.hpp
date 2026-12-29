@@ -41,6 +41,7 @@ template <int DpasWidth, bool Block2D> struct arch {
     static constexpr int  dpas_width = DpasWidth;
     static constexpr bool block_2d   = Block2D;
 };
+
 using xe2   = arch<16, true>;  // Xe2, Xe3, Xe-HPC
 using xehpg = arch<8, false>;  // Xe-HPG: Arc A-series, ARL-H
 
@@ -48,7 +49,7 @@ using xehpg = arch<8, false>;  // Xe-HPG: Arc A-series, ARL-H
 
 namespace esimd {
 using sycl::ext::intel::esimd::xmx::dpas;
-} // namespace esimd
+}  // namespace esimd
 namespace matrix = sycl::ext::oneapi::experimental::matrix;
 
 // The sub-group of a joint_matrix kernel of sub-group size SG: launched with
@@ -261,13 +262,17 @@ namespace detail {
 // (sw + 1 bytes wide, sh + 1 rows, rows sp + 1 bytes apart) at element column x and row y, zero where
 // the block leaves the surface. Transposed (one block) returns the block column major.
 template <typename T, int BW, int BH, int NB, bool Transposed>
-ESIMD_INLINE sycl::ext::intel::esimd::simd<T, BW * BH * NB> load_2d_soft(const T * p, unsigned sw, unsigned sh,
-                                                                         unsigned sp, int x, int y) {
+ESIMD_INLINE sycl::ext::intel::esimd::simd<T, BW * BH * NB> load_2d_soft(const T * p,
+                                                                         unsigned  sw,
+                                                                         unsigned  sh,
+                                                                         unsigned  sp,
+                                                                         int       x,
+                                                                         int       y) {
     using namespace sycl::ext::intel::esimd;
     static_assert(!Transposed || NB == 1, "a transposed 2D load reads one block");
-    constexpr int     N = BW * BH * NB;
-    simd<int32_t, N>  e(0, 1);
-    simd<int32_t, N>  c, r, b = 0;
+    constexpr int    N = BW * BH * NB;
+    simd<int32_t, N> e(0, 1);
+    simd<int32_t, N> c, r, b = 0;
     if constexpr (Transposed) {
         r = e % BH;
         c = e / BH;
@@ -276,14 +281,14 @@ ESIMD_INLINE sycl::ext::intel::esimd::simd<T, BW * BH * NB> load_2d_soft(const T
         r = (e / BW) % BH;
         b = e / (BW * BH);
     }
-    const simd<int32_t, N> xe = x + b * BW + c;
-    const simd<int32_t, N> yr = y + r;
-    const simd_mask<N>     ok = (xe >= 0) & (xe * (int) sizeof(T) <= (int) sw) & (yr >= 0) & (yr <= (int) sh);
+    const simd<int32_t, N> xe  = x + b * BW + c;
+    const simd<int32_t, N> yr  = y + r;
+    const simd_mask<N>     ok  = (xe >= 0) & (xe * (int) sizeof(T) <= (int) sw) & (yr >= 0) & (yr <= (int) sh);
     simd<uint32_t, N>      off = simd<uint32_t, N>(yr) * (sp + 1) + simd<uint32_t, N>(xe) * (uint32_t) sizeof(T);
     off.merge(simd<uint32_t, N>(0), !ok);
     return gather<T, N>(p, off, ok, simd<T, N>(0));
 }
-} // namespace detail
+}  // namespace detail
 
 template <typename Arch, typename T, int BW, int BH = 1, int NB = 1, bool Transposed = false, bool Transformed = false>
 ESIMD_INLINE auto load_2d(const T * p, unsigned sw, unsigned sh, unsigned sp, int x, int y) {
@@ -295,7 +300,7 @@ ESIMD_INLINE auto load_2d(const T * p, unsigned sw, unsigned sh, unsigned sp, in
         return sycl::ext::intel::esimd::load_2d<T, BW, BH, NB, Transposed, Transformed>(p, sw, sh, sp, x, y);
     }
 }
-} // namespace esimd
+}  // namespace esimd
 
 } // namespace ggml_sycl_xmx
 

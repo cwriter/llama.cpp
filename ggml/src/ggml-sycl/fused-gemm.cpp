@@ -1,131 +1,31 @@
-#include <atomic>
-
 #include "fused-gemm.hpp"
 #include "fused-gemm-esimd.hpp"
-#include "dmmv.hpp"
-#include "quants.hpp"
-#include "iq4nl-bits.hpp"
 
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
-#include "xmx-compat.hpp"
-
-#include <algorithm>
-#include <mutex>
-#include <set>
-#include <string>
-#include <tuple>
-#include <unordered_map>
+#include "xmx.hpp"
 
 namespace mx = ggml_sycl_xmx::matrix;
+
+// FG_ / fg_ is short for fused GEMM: the weights are dequantized inside the GEMM, into the XMX tiles.
 
 // A k step is one 32-value weight sub-block; iq3_s and the other superblock formats split their
 // superblock into steps of this width. The sub-groups of a work-group each walk their own K range
 // and are summed at the end.
 static constexpr int FG_BK     = QK4_NL;
-static constexpr int FG_KSPLIT = 4;
 
-// Element traits of one joint_matrix operand type. The A stage and the B pack compute in f32 and
-// convert once, in registers, when they write the element, so any type costs the same one pass.
-//   store: storage in SLM (A) and in the packed B buffer
-//   mtype: matrix_type in matrix_combinations
-//   mode:  GGML_SYCL_DYNAMIC_PRECISION value that selects this type
-//   src:   ggml type that needs no conversion into this type (GGML_TYPE_COUNT: none)
-//   slow:  XMX throughput class, 0 is fastest. f16 and bf16 share the DPAS rate; tf32 does half the
-//          K per instruction. B60, Qwen3-30B-A3B pp512: f16 1108, bf16 1000, tf32 751 t/s
-template <typename T> struct fg_elem;
-
-template <> struct fg_elem<sycl::half> {
-    using store = sycl::half;
-    using pair  = sycl::half2;
-    static constexpr mx::matrix_type mtype = mx::matrix_type::fp16;
-    static constexpr int             mode  = GGML_SYCL_DYNAMIC_PRECISION_F16;
-    static constexpr ggml_type       src   = GGML_TYPE_F16;
-    static constexpr int             mant  = 10;
-    static constexpr int             slow  = 0;
-    static store cvt(float x) { return (store) x; }
-    static pair make(float x, float y) { return pair((store) x, (store) y); }
-};
-
-// tf32 rounds to nearest even with plain bit ops: round_to_tf32 needs a SPIR-V extension that the
-// DG2 AOT target rejects
-static inline uint32_t fg_round_bits(float x, int drop) {
-    const uint32_t u = sycl::bit_cast<uint32_t>(x);
-    if ((u & 0x7f800000u) == 0x7f800000u) {
-        return (u & 0x7fffffu) ? u | (1u << drop) : u; // nan stays nan
-    }
-    return u + ((1u << (drop - 1)) - 1) + ((u >> drop) & 1);
-}
-
-struct alignas(4) fg_bf16x2 {
-    sycl::ext::oneapi::bfloat16 x, y;
-};
-
-template <> struct fg_elem<sycl::ext::oneapi::bfloat16> {
-    using store = sycl::ext::oneapi::bfloat16;
-    using pair  = fg_bf16x2;
-    static constexpr mx::matrix_type mtype = mx::matrix_type::bf16;
-    static constexpr int             mode  = GGML_SYCL_DYNAMIC_PRECISION_BF16;
-    static constexpr ggml_type       src   = GGML_TYPE_BF16;
-    static constexpr int             mant  = 7;
-    static constexpr int             slow  = 0;
-    static store cvt(float x) { return store(x); }
-    static pair make(float x, float y) { return { cvt(x), cvt(y) }; }
-};
-
-// tf32 keeps f32 range and f16 mantissa, in f32 storage
-template <> struct fg_elem<mx::precision::tf32> {
-    using store = float;
-    using pair  = sycl::float2;
-    static constexpr mx::matrix_type mtype = mx::matrix_type::tf32;
-    static constexpr int             mode  = GGML_SYCL_DYNAMIC_PRECISION_TF32;
-    static constexpr ggml_type       src   = GGML_TYPE_COUNT;
-    static constexpr int             mant  = 10;
-    static constexpr int             slow  = 1;
-    static store cvt(float x) { return sycl::bit_cast<float>(fg_round_bits(x, 13) & ~0x1fffu); }
-    static pair make(float x, float y) { return pair(cvt(x), cvt(y)); }
-};
-
-// K rows of B packed in one 32-bit word.
-template <typename T> static constexpr int fg_vnni = 4 / sizeof(T);
-
-// One joint_matrix combination (A type, B type, TM x TN x TK, sub-group size; C and D are f32) and
-// the tiling built on it. A sub-group owns SG_ROWS rows of A (at least 16) and BN (at least 32)
-// columns of B. A and B may differ: the device lists the pairs it supports.
-template <typename TA, typename TB, int TM_, int TN_, int TK_, int SG_> struct fg_combo {
-    using ta  = TA;
-    using tb  = TB;
-    using EA  = fg_elem<TA>;
-    using EB  = fg_elem<TB>;
-    using tsa = typename EA::store;
-    using tsb = typename EB::store;
-    static constexpr int TM = TM_;
-    static constexpr int TN = TN_;
-    static constexpr int TK = TK_;
-    static constexpr int SG = SG_;
-    static constexpr int VNNI    = fg_vnni<tsb>;
-    static constexpr int SG_ROWS = TM > 16 ? TM : 16;
-    static constexpr int BN      = TN > 32 ? TN : 32;
-    static constexpr int NT      = BN / TN;
-    static constexpr int WG_SIZE = FG_KSPLIT * SG;
-    static constexpr mx::layout b_layout = VNNI == 1 ? mx::layout::row_major : mx::layout::ext_intel_packed;
-    // a 64-wide N is mostly padding here and a 32x64 f32 accumulator needs 128 registers per lane,
-    // so it spills: 13x slower on B60
-    static constexpr bool efficient = TN <= 32;
-    static_assert(SG_ROWS % SG == 0 && SG_ROWS % TM == 0 && BN % TN == 0 && FG_BK % TK == 0, "bad tile");
+// Gather tiling built on the shared XMX combination.
+template <typename S> struct fg_combo : S {
+    static constexpr int SG_ROWS = S::TM > 16 ? S::TM : 16;
+    static constexpr int RPL     = SG_ROWS / S::SG;
+    static constexpr int MT      = SG_ROWS / S::TM;
+    static constexpr int BN      = S::TN > 32 ? S::TN : 32;
+    static constexpr int NT      = BN / S::TN;
+    static constexpr int WG_SIZE = FG_KSPLIT * S::SG;
+    static_assert(SG_ROWS % S::SG == 0 && SG_ROWS % S::TM == 0 && BN % S::TN == 0 && FG_BK % S::TK == 0, "bad tile");
     static_assert(BN <= GGML_SYCL_FG_MAX_N, "header gate must cover the tile width");
 };
 
-using fg_half = sycl::half;
-using fg_tf32 = mx::precision::tf32;
-
-// The combination the GGML_SYCL_MMID_SCHED tile and A-stage variants were tuned on (B60), and its bf16 twin
-// (GGML_SYCL_DYNAMIC_PRECISION=BF16), the same shape. Only they build them; every other combination runs the
-// plain tile, which keeps the kernel count bounded.
-using fg_tuned_combo      = fg_combo<fg_half, fg_half, 8, 16, 16, 16>;
-using fg_tuned_bf16_combo = fg_combo<fg_bf16, fg_bf16, 8, 16, 16, 16>;
-template <typename S> static constexpr bool fg_is_tuned() {
-    return std::is_same_v<S, fg_tuned_combo> || std::is_same_v<S, fg_tuned_bf16_combo>;
-}
+using fg_half = xmx_half;
+using fg_bf16 = xmx_bf16;
 
 // The combinations the ESIMD grouped GEMM (fused-gemm-esimd.cpp) stands in for: 8 x SG x 16 with f16
 // or bf16 operands, the shape of one dpas, on sub-group 16 (Xe2, Xe-HPC) or 8 (Xe-HPG). Its B is
@@ -136,231 +36,29 @@ template <typename S> static constexpr bool fg_esimd_combo() {
            (std::is_same_v<typename S::ta, fg_half> || std::is_same_v<typename S::ta, fg_bf16>);
 }
 
-// One bit of GGML_SYCL_XMX_GATHER_SHAPES per combination. Only combinations some device lists in
-// matrix_combinations are built (appendix of sycl_ext_oneapi_matrix and the runtime's own list).
-template <typename F> static void fg_visit_combo(int idx, F && f);
-static constexpr int FG_N_COMBOS = 8;
-
-template <typename S> static constexpr bool fg_dense_esimd_supported() {
-    return fg_esimd_combo<S>() && S::SG == 16;
-}
-
-template <typename S, typename F> static void fg_call_combo(F && f) {
-    if constexpr (GGML_SYCL_FG_BUILD_SG(S::SG)) {
-        f(S{});
-    }
-}
-
 template <typename F> static void fg_visit_combo(int idx, F && f) {
-    switch (idx) {
-        case 0: fg_call_combo<fg_tuned_combo>(f);                              break; // Xe2, Xe3, Xe-HPC
-        case 1: fg_call_combo<fg_combo<fg_half, fg_half, 16, 16, 16, 16>>(f); break; // Xe2, Xe3, Xe-HPC
-        case 2: fg_call_combo<fg_combo<fg_half, fg_half, 32, 64, 16, 16>>(f); break; // Xe2, Xe3, Xe-HPC
-        case 3: fg_call_combo<fg_combo<fg_half, fg_half, 32, 64, 32, 16>>(f); break; // Xe2, Xe3, Xe-HPC
-        case 4: fg_call_combo<fg_combo<fg_half, fg_half, 8, 8, 16, 8>>(f);    break; // Xe-HPG (Arc A), ARL-H
-        case 5: fg_call_combo<fg_combo<fg_tf32, fg_tf32, 8, 16, 8, 16>>(f);   break; // Xe2, Xe3, Xe-HPC
-        case 6: fg_call_combo<fg_combo<fg_bf16, fg_bf16, 8, 16, 16, 16>>(f);  break; // Xe2, Xe3, Xe-HPC
-        case 7: fg_call_combo<fg_combo<fg_bf16, fg_bf16, 8, 8, 16, 8>>(f);    break; // Xe-HPG (Arc A), ARL-H
-        default: GGML_ABORT("bad XMX combination %d", idx);
-    }
+    xmx_visit_combo(idx, [&](auto s) { f(fg_combo<decltype(s)>{}); });
 }
 
-static size_t grouped_gemm_packed_capacity(size_t size) {
-    size_t capacity = 1;
-    while (capacity < size) {
-        capacity *= 2;
-    }
-    return capacity;
+static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type src1_type, int32_t src1_prec) {
+    return xmx_pick_combo(stream, src0_type, src1_type, src1_prec, g_ggml_sycl_xmx_gather_shapes);
 }
 
-// the device lists S with an f32 accumulator and output
-template <typename S> static bool fg_device_has_combo(const std::vector<mx::combination> & combinations) {
-    for (const auto & c : combinations) {
-        if (c.atype == S::EA::mtype && c.btype == S::EB::mtype && c.ctype == mx::matrix_type::fp32 &&
-            c.dtype == mx::matrix_type::fp32 &&
-            (c.max_msize >= (size_t) S::TM || c.msize == (size_t) S::TM) &&
-            (c.max_nsize >= (size_t) S::TN || c.nsize == (size_t) S::TN) &&
-            (c.max_ksize >= (size_t) S::TK || c.ksize == (size_t) S::TK)) {
-            return true;
-        }
-    }
-    return false;
+// Upper bound on the tile count when total_rows rows are routed to n_as experts: the worst case gives
+// each expert one row and fills whole tiles with the rest. The bound depends only on the shape, not
+// on the routing, so the pool reuses one buffer every ubatch instead of keeping one per size seen.
+static constexpr int64_t grouped_gemm_max_tiles(int64_t total_rows, int64_t n_as, int64_t BN) {
+    return total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / BN;
 }
-
-template <typename T> static const char * fg_type_name() {
-    return std::is_same_v<T, fg_half> ? "f16" : std::is_same_v<T, fg_bf16> ? "bf16" : "tf32";
-}
-
-static std::string fg_combo_name(int idx) {
-    std::string name;
-    fg_visit_combo(idx, [&](auto s) {
-        using S = decltype(s);
-        name = std::string(fg_type_name<typename S::ta>()) + "x" + fg_type_name<typename S::tb>() + " " +
-               std::to_string(S::TM) + "x" + std::to_string(S::TN) + "x" + std::to_string(S::TK) + " sg" +
-               std::to_string(S::SG);
-    });
-    return name;
-}
-
-// The combinations of the architectures GGML_SYCL_HWEMUL selects, one bit each: Xe-HPG's are those
-// on sub-group 8, Xe2's those on sub-group 16
-static int fg_hwemul_combos() {
-    int m = 0;
-    for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
-        fg_visit_combo(idx, [&](auto s) {
-            using S = decltype(s);
-            if (((g_ggml_sycl_hwemul & GGML_SYCL_HWEMUL_XEHPG) && S::SG == 8) ||
-                ((g_ggml_sycl_hwemul & GGML_SYCL_HWEMUL_XE2) && S::SG == 16)) {
-                m |= 1 << idx;
-            }
-        });
-    }
-    return m;
-}
-
-// Combinations this build has kernels for and the device offers, one bit each: those it lists, plus
-// those of the architectures GGML_SYCL_HWEMUL emulates (the device's own stay available), each only if
-// the device has the hardware sub-group size its joint_matrix kernel launches with
-// (ggml_sycl_xmx::hw_sub_group_size: emulated, a logical sub-group of 8 runs on hardware sub-groups of
-// 16). Cached per device: on a mixed box the first caller's verdict is not the others'.
-static int fg_device_combos(const sycl::device & dev) {
-    static std::mutex                            mtx;
-    static std::unordered_map<sycl::device, int> known;
-    std::lock_guard<std::mutex>                  lock(mtx);
-    const auto                                   it = known.find(dev);
-    if (it != known.end()) {
-        return it->second;
-    }
-    int native = 0, launchable = 0;
-    try {
-        const auto sg_sizes = dev.get_info<sycl::info::device::sub_group_sizes>();
-        for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
-            fg_visit_combo(idx, [&](auto s) {
-                const size_t hw = ggml_sycl_xmx::hw_sub_group_size(decltype(s)::SG);
-                if (std::find(sg_sizes.begin(), sg_sizes.end(), hw) != sg_sizes.end()) {
-                    launchable |= 1 << idx;
-                }
-            });
-        }
-        const auto combinations = dev.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>();
-        for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
-            fg_visit_combo(idx, [&](auto s) {
-                if (fg_device_has_combo<decltype(s)>(combinations)) {
-                    native |= 1 << idx;
-                }
-            });
-        }
-    } catch (const sycl::exception &) {
-        native = 0; // no XMX
-    }
-    const int emulated  = fg_hwemul_combos();
-    const int available = (native | emulated) & launchable;
-    GGML_LOG_INFO("%s: %s: XMX dequant-GEMM combinations available 0x%x (emulated 0x%x), allowed 0x%x\n", __func__,
-                  dev.get_info<sycl::info::device::name>().c_str(), available, available & ~native,
-                  g_ggml_sycl_xmx_gather_shapes);
-    known.emplace(dev, available);
-    return available;
-}
-
-// Rank of combination S for a src1 of type src1_type, lower is better. Order:
-//  1. throughput: a tile that does not spill, then the fastest type class of A and B
-//  2. B type equal to the src1 type, so the pack is a plain copy
-//  3. B at least as precise as f16
-//  4. the device's native DPAS tile (8 x SG x 32 bytes of K), then the largest M x K
-// A costs nothing to convert: the A stage emits any type at the same cost.
-template <typename S> static int64_t fg_rank(ggml_type src1_type) {
-    const int64_t spills  = !S::efficient;
-    const int64_t slow    = std::max(S::EA::slow, S::EB::slow);
-    const int64_t convert = S::EB::src != src1_type;
-    const int64_t lossy   = S::EB::mant < 10;
-    const int64_t foreign = !(S::TM == 8 && S::TN == S::SG);
-    const int64_t mk      = 1024 - S::TM * S::TK;
-    return ((((spills * 2 + slow) * 2 + convert) * 2 + lossy) * 2 + foreign) * 2048 + mk;
-}
-
-// whether XMX operands of type mode (a GGML_SYCL_DYNAMIC_PRECISION value) meet the src1 request
-// [TAG_GGML_PREC]. f16 lacks the f32 range that BF16 and F32 ask for; an F32 request goes only as far
-// down as GGML_SYCL_DYNAMIC_REQUIRED_PRECISION allows.
-static bool fg_mode_meets(int mode, int32_t src1_prec) {
-    if (src1_prec == GGML_PREC_UNDEFINED || src1_prec >= GGML_PREC_F16) {
-        return true;
-    }
-    if (src1_prec >= GGML_PREC_BF16) {
-        return mode != GGML_SYCL_DYNAMIC_PRECISION_F16;
-    }
-    switch (g_ggml_sycl_dynamic_required_precision) {
-        case GGML_SYCL_DYNAMIC_PRECISION_TF32: return mode == GGML_SYCL_DYNAMIC_PRECISION_TF32;
-        case GGML_SYCL_DYNAMIC_PRECISION_BF16: return mode != GGML_SYCL_DYNAMIC_PRECISION_F16;
-        default:                               return false;
-    }
-}
-
-// whether XMX operands of type mode hold every value of a src0 of type src0_type: f16 lacks the range
-// of BF16 weights, which would overflow to inf above 65504.
-static constexpr bool fg_mode_holds_src0(int mode, ggml_type src0_type) {
-    return !(src0_type == GGML_TYPE_BF16 && mode == GGML_SYCL_DYNAMIC_PRECISION_F16);
-}
-
-// Best allowed combination for this call, or -1 if none. The type is GGML_SYCL_DYNAMIC_PRECISION if it
-// meets the src1 request and holds src0; if not, bf16 then tf32 for a BF16 request or a BF16 src0
-// (fastest first) and tf32 then bf16 for an F32 request (most mantissa first). `bn`, if not 0, keeps
-// only combinations of that tile width.
-static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type src1_type, int32_t src1_prec,
-                         int bn = 0) {
-    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32) {
-        return -1;
-    }
-    const sycl::device dev     = stream->get_device();
-    const int          allowed = fg_device_combos(dev) & g_ggml_sycl_xmx_gather_shapes;
-    const bool         f32_req = src1_prec != GGML_PREC_UNDEFINED && src1_prec < GGML_PREC_BF16;
-    const int          modes[] = {
-        g_ggml_sycl_dynamic_precision,
-        f32_req ? GGML_SYCL_DYNAMIC_PRECISION_TF32 : GGML_SYCL_DYNAMIC_PRECISION_BF16,
-        f32_req ? GGML_SYCL_DYNAMIC_PRECISION_BF16 : GGML_SYCL_DYNAMIC_PRECISION_TF32,
-    };
-    int     best      = -1;
-    int64_t best_rank = 0;
-    for (int i = 0; i < 3 && best < 0; ++i) {
-        const int mode = modes[i];
-        if (!fg_mode_meets(mode, src1_prec) || !fg_mode_holds_src0(mode, src0_type)) {
-            continue;
-        }
-        for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
-            if (!(allowed & (1 << idx))) {
-                continue;
-            }
-            fg_visit_combo(idx, [&](auto s) {
-                using S = decltype(s);
-                if (S::EA::mode != mode || S::EB::mode != mode || (bn != 0 && S::BN != bn)) {
-                    return;
-                }
-                const int64_t rank = fg_rank<S>(src1_type);
-                if (best < 0 || rank < best_rank) {
-                    best      = idx;
-                    best_rank = rank;
-                }
-            });
-        }
-    }
-    // log each distinct decision once
-    // BF16 weights are the only src0 that changes the pick, so other weights log under one key
-    const int src0_key = src0_type == GGML_TYPE_BF16 ? (int) GGML_TYPE_BF16 : -1;
-    static std::mutex                                                mtx;
-    static std::set<std::tuple<size_t, int, int, int32_t, int, int>> seen;
-    std::lock_guard<std::mutex>                                      lock(mtx);
-    if (seen.emplace(std::hash<sycl::device>{}(dev), src0_key, (int) src1_type, src1_prec, bn, best).second) {
-        GGML_LOG_INFO("%s: %ssrc1 %s, src1 prec %d%s -> %s\n", __func__, src0_key >= 0 ? "src0 bf16, " : "",
-                      ggml_type_name(src1_type), src1_prec, bn != 0 ? ", device schedule" : "",
-                      best >= 0 ? fg_combo_name(best).c_str() : "none (library GEMM)");
-    }
-    return best;
-}
+// Tiles do not cross experts, so the bound is not ceil(total_rows / BN): 34 rows over 2 experts with
+// BN = 16 split 17 + 17 need 2 + 2 tiles, where the ceil gives 3.
+static_assert(grouped_gemm_max_tiles(34, 2, 16) == 4);
 
 // src1 [N][K] -> packed [K/V][Npad][V] so B tiles load straight from global memory
 template <typename E, typename T_src>
 static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N, int Npad, int K,
                               dpct::queue_ptr stream) {
-    constexpr int V   = fg_vnni<typename E::store>;
+    constexpr int V   = 4 / sizeof(typename E::store);
     const int     kqs = K / V;
     stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
         const int idx = id[0];
@@ -383,145 +81,95 @@ static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N
 }
 
 // A stage: one lane owns one row and decodes FG_BK values of it per k step, with every scale
-// folded into the value so the mad below sees plain A elements. One overload per weight format.
-template <typename E, int N>
-static __dpct_inline__ void fg_decode_lut4(const uint8_t * __restrict__ qs, const float d, const int8_t * table,
-                                          typename E::pair * a) {
-    static_assert(N % 4 == 0);
-#pragma unroll
-    for (int j = 0; j < N / 2; j += 2) {
-        const uint8_t q0 = qs[j];
-        const uint8_t q1 = qs[j + 1];
-        a[j / 2]         = E::make(d * table[q0 & 15], d * table[q1 & 15]);
-        a[j / 2 + N / 4] = E::make(d * table[q0 >> 4], d * table[q1 >> 4]);
+// folded into the value so the mad below sees plain A elements. One fg_a<format> per weight format,
+// reading the block's fields through fg_at in either layout (ggml_sycl_layout in fused-gemm.hpp).
+// values per stored block, so a row of K values is K/qk blocks
+template <typename block_q_t> struct fg_block_traits;
+template <> struct fg_block_traits<block_iq4_nl> { static constexpr int qk = QK4_NL; };
+template <> struct fg_block_traits<block_iq3_s>  { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_iq3_xxs> { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_iq4_xs>  { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_iq2_xxs> { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_iq2_xs>  { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_iq2_s>   { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_iq1_s>   { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_iq1_m>   { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_q8_0>    { static constexpr int qk = QK8_0; };
+template <> struct fg_block_traits<block_q2_K>    { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_q3_K>    { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_q4_K>    { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_q5_K>    { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_q6_K>    { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_q4_0>    { static constexpr int qk = QK4_0; };
+template <> struct fg_block_traits<block_q4_1>    { static constexpr int qk = QK4_1; };
+template <> struct fg_block_traits<block_q5_0>    { static constexpr int qk = QK5_0; };
+template <> struct fg_block_traits<block_q5_1>    { static constexpr int qk = QK5_1; };
+template <> struct fg_block_traits<block_q1_0>    { static constexpr int qk = QK1_0; };
+template <> struct fg_block_traits<block_q2_0>    { static constexpr int qk = QK2_0; };
+template <> struct fg_block_traits<block_mxfp4>   { static constexpr int qk = QK_MXFP4; };
+template <> struct fg_block_traits<block_nvfp4>   { static constexpr int qk = QK_NVFP4; };
+template <> struct fg_block_traits<sycl::half>    { static constexpr int qk = 1; };
+template <> struct fg_block_traits<sycl::ext::oneapi::bfloat16> { static constexpr int qk = 1; };
+
+// Where a block's fields are: in the canonical layout at their offset in the block, in the reorder
+// (SoA) layout in their streams over the nblocks blocks of the matrix (of the expert slice for
+// MUL_MAT_ID). f<F>(inner) is byte `inner` of field F of the block.
+template <typename T, bool reordered> struct fg_at;
+
+template <typename T> struct fg_at<T, false> {
+    using L = ggml_sycl_layout<T>;
+    const uint8_t * b;
+
+    template <int F> const __dpct_inline__ uint8_t * f(const int inner = 0) const { return b + L::seg[F].aos + inner; }
+};
+
+template <typename T> struct fg_at<T, true> {
+    using L = ggml_sycl_layout<T>;
+    const uint8_t * x;
+    size_t          nblocks;
+    size_t          ib;
+
+    template <int F> const __dpct_inline__ uint8_t * f(const int inner = 0) const {
+        return x + nblocks * ggml_sycl_layout_pre<L>(F) + ib * ggml_sycl_layout_stride<L>(F) + ggml_sycl_layout_off<L>(F) +
+               inner;
     }
+};
+
+// fields read as values: halves and the 16-bit words sit on even bytes in both layouts, a dword may
+// not (q5_0's qh is at offset 2), so it is read as bytes
+static __dpct_inline__ float fg_f16(const uint8_t * p) {
+    return (float) sycl::bit_cast<sycl::half>(*(const uint16_t *) p);
 }
 
-// The 16 code bytes of an iq4_nl block or an iq4_xs sub-block, times d: byte j holds k = j in its
-// low and k = 16 + j in its high nibble. kvalues_iq4nl is decoded by bit logic, four bytes a dword,
-// instead of 32 table loads; d * value is the same f32 product either way.
-template <typename E>
-static __dpct_inline__ void fg_decode_qs(fg_block_traits<block_iq4_nl>, const uint8_t * __restrict__ q4,
-                                        const float d, typename E::pair * a) {
+static __dpct_inline__ uint16_t fg_u16(const uint8_t * p) {
+    return *(const uint16_t *) p;
+}
+
+static __dpct_inline__ uint32_t fg_u32(const uint8_t * p) {
+    return fg_u16(p) | ((uint32_t) fg_u16(p + 2) << 16);
+}
+
+// N bytes of a field in registers, loaded once in 16-bit words: the decodes then pick their values
+// from them instead of loading a byte per value
+template <int N> struct fg_bytes {
+    uint8_t b[N];
+};
+
+template <int N> static __dpct_inline__ fg_bytes<N> fg_load(const uint8_t * p) {
+    fg_bytes<N> r;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        uint32_t q;
-        memcpy(&q, q4 + 4 * w, sizeof(q));
-        uint32_t lo, hi;
-        iq4nl_codes_to_int8(q, lo, hi);
-        a[2 * w]         = E::make(d * (int8_t) lo, d * (int8_t) (lo >> 8));
-        a[2 * w + 1]     = E::make(d * (int8_t) (lo >> 16), d * (int8_t) (lo >> 24));
-        a[8 + 2 * w]     = E::make(d * (int8_t) hi, d * (int8_t) (hi >> 8));
-        a[8 + 2 * w + 1] = E::make(d * (int8_t) (hi >> 16), d * (int8_t) (hi >> 24));
+    for (int i = 0; i < N / 2; ++i) {
+        ((uint16_t *) r.b)[i] = fg_u16(p + 2 * i);
     }
+    return r;
 }
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_iq4_nl * __restrict__ xrow, const int kb, typename E::pair * a) {
-    fg_decode_qs<E>(fg_block_traits<block_iq4_nl>{}, xrow[kb].qs, (float) xrow[kb].d, a);
-}
+template <typename T> struct fg_a;
 
-// q8_0: 32 values per block and FG_BK == 32, so one k step is exactly one block. No superblock
-// walk, no nibble unpack and no value lookup: the quants are already signed bytes.
-template <typename E>
-static __dpct_inline__ void fg_decode_qs(fg_block_traits<block_q8_0>, const int8_t * __restrict__ qs,
-                                        const float d, typename E::pair * a) {
-#pragma unroll
-    for (int j = 0; j < QK8_0 / 2; ++j) {
-        a[j] = E::make(d * qs[2 * j], d * qs[2 * j + 1]);
-    }
-}
-
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q8_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
-    fg_decode_qs<E>(fg_block_traits<block_q8_0>{}, xrow[kb].qs, (float) xrow[kb].d, a);
-}
-
-// q5_0: 32 values per block, one k step. Byte j holds k = j (low nibble) and k = j + 16 (high
-// nibble), bit k of qh the fifth bit of k; the value is that 5-bit code minus 16, times d.
-template <typename E>
-static __dpct_inline__ void fg_decode_q5_0(const uint8_t * __restrict__ qs, const uint32_t qh, const float d,
-                                           typename E::pair * a) {
-#pragma unroll
-    for (int j = 0; j < QK5_0 / 2; j += 2) {
-        const int l0 = (qs[j] & 0xf) | (((qh >> j) << 4) & 0x10);
-        const int l1 = (qs[j + 1] & 0xf) | (((qh >> (j + 1)) << 4) & 0x10);
-        const int h0 = (qs[j] >> 4) | ((qh >> (j + 12)) & 0x10);
-        const int h1 = (qs[j + 1] >> 4) | ((qh >> (j + 13)) & 0x10);
-        a[j / 2]     = E::make(d * (l0 - 16), d * (l1 - 16));
-        a[j / 2 + 8] = E::make(d * (h0 - 16), d * (h1 - 16));
-    }
-}
-
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q5_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
-    static_assert(QK5_0 == FG_BK, "the q5_0 A stage assumes one block per k step");
-    const block_q5_0 blk = xrow[kb];
-    uint32_t         qh;
-    memcpy(&qh, blk.qh, sizeof(qh));
-    fg_decode_q5_0<E>(blk.qs, qh, (float) blk.d, a);
-}
-
-// q2_0: 64 values per block, two k steps. Byte i of the step's 8 holds k = 4 i .. 4 i + 3, two bits each from
-// bit 0; the value is the code minus 1, times d.
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q2_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
-    static_assert(QK2_0 == 2 * FG_BK, "the q2_0 A stage assumes two k steps per block");
-    const block_q2_0 * blk = xrow + kb / 2;
-    const float        d   = (float) blk->d;
-    const uint8_t *    qs  = blk->qs + 8 * (kb % 2);
-#pragma unroll
-    for (int j = 0; j < FG_BK / 2; ++j) {
-        const int q = qs[j / 2] >> (4 * (j % 2));
-        a[j] = E::make(d * ((q & 3) - 1), d * (((q >> 2) & 3) - 1));
-    }
-}
-
-// One 32-value sub-block of an iq3_s superblock: its 8 qs bytes, its qh byte, its 4 sign bytes
-// and a d that already carries the sub-block scale. Same decode as dequantize_block_iq3_s: grid
-// entries are taken as dwords and the sign bit is a plain shift. Shared by the canonical, the SoA
-// and the register A stages, which differ only in where those four fields live.
-// `grid` is iq3s_grid, or a work-group's SLM copy of it under GGML_SYCL_MMID_SCHED_GRID_SLM.
-template <typename E>
-static __dpct_inline__ void fg_decode_iq3_s(const uint8_t * __restrict__ qs, const int qh,
-                                            const uint8_t * __restrict__ signs, const float d, typename E::pair * a,
-                                            const uint32_t * __restrict__ grid) {
-#pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const uint32_t grid1 = grid[qs[2 * il + 0] | ((qh << (8 - 2 * il)) & 256)];
-        const uint32_t grid2 = grid[qs[2 * il + 1] | ((qh << (7 - 2 * il)) & 256)];
-        const int      sg    = signs[il];
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const float g1a = (float) ((grid1 >> (16 * j + 0)) & 0xff);
-            const float g1b = (float) ((grid1 >> (16 * j + 8)) & 0xff);
-            const float g2a = (float) ((grid2 >> (16 * j + 0)) & 0xff);
-            const float g2b = (float) ((grid2 >> (16 * j + 8)) & 0xff);
-            const int   s   = 2 * j;
-            a[4 * il + j]     = E::make(d * ((sg & (1 << (s + 0))) ? -g1a : g1a), d * ((sg & (1 << (s + 1))) ? -g1b : g1b));
-            a[4 * il + j + 2] = E::make(d * ((sg & (1 << (s + 4))) ? -g2a : g2a), d * ((sg & (1 << (s + 5))) ? -g2b : g2b));
-        }
-    }
-}
-
-// iq3_s: k step kb is sub-block kb % 8 of superblock kb / 8. The superblock is 110 bytes, so read
-// only the fields of that sub-block instead of copying the block.
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_iq3_s * __restrict__ xrow, const int kb, typename E::pair * a,
-                                       const uint32_t * __restrict__ grid = iq3s_grid) {
-    static_assert(QK_K == 256, "the iq3_s A stage assumes 8 sub-blocks per superblock");
-    const block_iq3_s * blk = xrow + kb / (QK_K / 32);
-    const int           ib8 = kb % (QK_K / 32);
-    const float         d   = (float) blk->d * (1 + 2 * ((blk->scales[ib8 / 2] >> (4 * (ib8 % 2))) & 0xf));
-    fg_decode_iq3_s<E>(blk->qs + 8 * ib8, blk->qh[ib8], blk->signs + 4 * ib8, d, a, grid);
-}
-
-// Reorder (SoA) A stage. The reorder is a pure permutation of a slice: the same block fields in
-// the same intra-field order, but each field is one stream over the nblocks of the slice. Only
-// the addresses change, so the decode below is identical to the canonical overload.
-// Every superblock format below steps its 256 values in 32-wide k steps.
-static_assert(QK_K == 256, "the superblock A stages assume 8 sub-blocks per superblock");
-
+// The A stages of the iq formats are the dequantize_block_iq* kernels rewritten for one k step.
+// There a work-item handled one quarter (il) of one 32-wide sub-block (ib); here one lane produces
+// the whole step, so il becomes a loop and ib is the k step j inside the superblock. Each quarter
+// yields 8 consecutive values, i.e. 4 pairs at a[4*il], so nothing larger than 8 floats is ever live.
 template <typename E>
 static __dpct_inline__ void fg_pack_quarter(const float * __restrict__ t, typename E::pair * a, int il) {
 #pragma unroll
@@ -530,159 +178,239 @@ static __dpct_inline__ void fg_pack_quarter(const float * __restrict__ t, typena
     }
 }
 
-template <typename E>
-static __dpct_inline__ void fg_decode_iq4_xs(const uint8_t * qs, const uint8_t * scales_l, const uint16_t scales_h,
-                                            const float d, const int ib, typename E::pair * a) {
-    const int scale = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf) | (((scales_h >> (2 * ib)) & 3) << 4);
-    fg_decode_qs<E>(fg_block_traits<block_iq4_nl>{}, qs + 16 * ib, d * (scale - 32), a);
-}
-
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_iq4_xs * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_iq4_xs * blk = xrow + kb / (QK_K / 32);
-    fg_decode_iq4_xs<E>(blk->qs, blk->scales_l, blk->scales_h, (float) blk->d, kb % (QK_K / 32), a);
-}
-
-template <typename E>
-static __dpct_inline__ void fg_decode_iq3_xxs(const uint8_t * __restrict__ qs, const float scale, const int ib,
-                                             typename E::pair * a) {
-    const uint8_t *  q3    = qs + 8 * ib;
-    const uint16_t * gas   = (const uint16_t *) (qs + QK_K / 4) + 2 * ib;
-    const uint32_t   aux32 = gas[0] | (uint32_t(gas[1]) << 16);
-    const float      d     = scale * (0.5f + (aux32 >> 28)) * 0.5f;
+template <> struct fg_a<block_iq4_nl> {
+    template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_iq4_nl>;
+        const float     d  = fg_f16(p.template f<L::D>());
+        const auto      qb = fg_load<16>(p.template f<L::QS>());
+        const uint8_t * qs = qb.b;
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const uint8_t * grid1 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 0]);
-        const uint8_t * grid2 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 1]);
-        const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
-        float t[8];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            t[j + 0] = d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
-            t[j + 4] = d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+        for (int j = 0; j < QK4_NL / 2; j += 2) {
+            const uint8_t q0 = qs[j];
+            const uint8_t q1 = qs[j + 1];
+            a[j / 2]         = E::make(d * kvalues_iq4nl[q0 & 0xf], d * kvalues_iq4nl[q1 & 0xf]);
+            a[j / 2 + 8]     = E::make(d * kvalues_iq4nl[q0 >> 4], d * kvalues_iq4nl[q1 >> 4]);
         }
-        fg_pack_quarter<E>(t, a, il);
     }
-}
+};
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_iq3_xxs * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_iq3_xxs * blk = xrow + kb / (QK_K / 32);
-    fg_decode_iq3_xxs<E>(blk->qs, (float) blk->d, kb % (QK_K / 32), a);
-}
-
-template <typename E>
-static __dpct_inline__ void fg_decode_iq2_grid(const uint8_t * grid, const uint8_t signs, const float d,
-                                              typename E::pair * a, int il) {
-    float t[8];
+// iq3_s: k step j is sub-block j of the superblock; grid entries are taken as dwords and the sign
+// bit is a plain shift, as in dequantize_block_iq3_s
+template <> struct fg_a<block_iq3_s> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib8, typename E::pair * a) {
+        using L               = ggml_sycl_layout<block_iq3_s>;
+        const uint8_t * qs    = p.template f<L::QS>(8 * ib8);
+        const int       qh    = *p.template f<L::QH>(ib8);
+        const uint8_t * signs = p.template f<L::SG>(4 * ib8);
+        const float     d =
+            fg_f16(p.template f<L::D>()) * (1 + 2 * ((*p.template f<L::SC>(ib8 / 2) >> (4 * (ib8 % 2))) & 0xf));
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
-    }
-    fg_pack_quarter<E>(t, a, il);
-}
-
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_iq2_xxs * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_iq2_xxs * blk = xrow + kb / (QK_K / 32);
-    const int ib = kb % (QK_K / 32);
-    const uint16_t * q2    = blk->qs + 4 * ib;
-    const uint8_t *  aux8  = (const uint8_t *) q2;
-    const uint32_t   aux32 = q2[2] | (q2[3] << 16);
-    const float      d     = (float) blk->d * (0.5f + (aux32 >> 28)) * 0.25f;
+        for (int il = 0; il < 4; ++il) {
+            const uint32_t grid1 = iq3s_grid[qs[2 * il + 0] | ((qh << (8 - 2 * il)) & 256)];
+            const uint32_t grid2 = iq3s_grid[qs[2 * il + 1] | ((qh << (7 - 2 * il)) & 256)];
+            const int      sg    = signs[il];
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const uint8_t * grid  = (const uint8_t *) (iq2xxs_grid + aux8[il]);
-        const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
-        fg_decode_iq2_grid<E>(grid, signs, d, a, il);
+            for (int j = 0; j < 2; ++j) {
+                const float g1a = (float) ((grid1 >> (16 * j + 0)) & 0xff);
+                const float g1b = (float) ((grid1 >> (16 * j + 8)) & 0xff);
+                const float g2a = (float) ((grid2 >> (16 * j + 0)) & 0xff);
+                const float g2b = (float) ((grid2 >> (16 * j + 8)) & 0xff);
+                const int   s   = 2 * j;
+                a[4 * il + j] =
+                    E::make(d * ((sg & (1 << (s + 0))) ? -g1a : g1a), d * ((sg & (1 << (s + 1))) ? -g1b : g1b));
+                a[4 * il + j + 2] =
+                    E::make(d * ((sg & (1 << (s + 4))) ? -g2a : g2a), d * ((sg & (1 << (s + 5))) ? -g2b : g2b));
+            }
+        }
     }
-}
+};
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_iq2_xs * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_iq2_xs * blk = xrow + kb / (QK_K / 32);
-    const int ib = kb % (QK_K / 32);
-    const uint16_t * q2 = blk->qs + 4 * ib;
+template <> struct fg_a<block_iq4_xs> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_iq4_xs>;
+        // low nibbles fill the first half of the step, high nibbles the second, so the two halves
+        // land at a[0..7] and a[8..15] and no quarter loop is needed
+        const int       sl = (*p.template f<L::SL>(ib / 2) >> (4 * (ib % 2))) & 0xf;
+        const int       sh = (fg_u16(p.template f<L::SH>()) >> (2 * ib)) & 3;
+        const float     d  = fg_f16(p.template f<L::D>()) * ((sl | (sh << 4)) - 32);
+        const uint8_t * q4 = p.template f<L::QS>(16 * ib);
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const uint8_t * grid  = (const uint8_t *) (iq2xs_grid + (q2[il] & 511));
-        const float     d     = (float) blk->d * (0.5f + ((blk->scales[ib] >> (4 * (il / 2))) & 0xf)) * 0.25f;
-        const uint8_t   signs = ksigns_iq2xs[q2[il] >> 9];
-        fg_decode_iq2_grid<E>(grid, signs, d, a, il);
+        for (int j = 0; j < 8; ++j) {
+            a[j]     = E::make(d * kvalues_iq4nl[q4[2 * j] & 0xf], d * kvalues_iq4nl[q4[2 * j + 1] & 0xf]);
+            a[8 + j] = E::make(d * kvalues_iq4nl[q4[2 * j] >> 4], d * kvalues_iq4nl[q4[2 * j + 1] >> 4]);
+        }
     }
-}
+};
 
-// one 32-value sub-block of iq2_s: grid bytes qs[0..3] with two high bits each from qh, sign bytes signs[0..3],
-// the scale byte's low nibble for values 0..15 and its high nibble for 16..31
-template <typename E>
-static __dpct_inline__ void fg_decode_iq2_s(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ signs,
-                                            const uint8_t qh, const uint8_t sc, const float dall, typename E::pair * a) {
+template <> struct fg_a<block_iq3_xxs> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L               = ggml_sycl_layout<block_iq3_xxs>;
+        const uint8_t * q3    = p.template f<L::QS>(8 * ib);
+        const uint32_t  aux32 = fg_u32(p.template f<L::QS>(QK_K / 4 + 4 * ib));
+        const float     d     = fg_f16(p.template f<L::D>()) * (0.5f + (aux32 >> 28)) * 0.5f;
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const uint8_t * grid = (const uint8_t *) (iq2s_grid + (qs[il] | ((qh << (8 - 2 * il)) & 0x300)));
-        const float     d    = dall * (0.5f + ((sc >> (4 * (il / 2))) & 0xf)) * 0.25f;
-        fg_decode_iq2_grid<E>(grid, signs[il], d, a, il);
-    }
-}
-
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_iq2_s * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_iq2_s * blk = xrow + kb / (QK_K / 32);
-    const int ib = kb % (QK_K / 32);
-    fg_decode_iq2_s<E>(blk->qs + 4 * ib, blk->qs + QK_K / 8 + 4 * ib, blk->qh[ib], blk->scales[ib], (float) blk->d, a);
-}
-
-template <typename E>
-static __dpct_inline__ void fg_decode_iq1_grid(const uint32_t grid, const float d, const float delta, typename E::pair * a, int il) {
-    uint32_t       grid32[2];
-    const int8_t * q = (const int8_t *) grid32;
-    grid32[0] = grid;
-    grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
-    grid32[0] &= 0x0f0f0f0f;
-    float t[8];
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid1 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 0]);
+            const uint8_t * grid2 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 1]);
+            const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+            float           t[8];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        t[j] = d * (q[j] + delta);
+            for (int j = 0; j < 4; ++j) {
+                t[j + 0] = d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                t[j + 4] = d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
     }
-    fg_pack_quarter<E>(t, a, il);
-}
+};
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_iq1_s * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_iq1_s * blk = xrow + kb / (QK_K / 32);
-    const int ib = kb % (QK_K / 32);
-    const float delta = blk->qh[ib] & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA;
-    const float d     = (float) blk->d * (2 * ((blk->qh[ib] >> 12) & 7) + 1);
+template <> struct fg_a<block_iq2_xxs> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L               = ggml_sycl_layout<block_iq2_xxs>;
+        const uint8_t * aux8  = p.template f<L::QS>(8 * ib);
+        const uint32_t  aux32 = fg_u32(aux8 + 4);
+        const float     d     = fg_f16(p.template f<L::D>()) * (0.5f + (aux32 >> 28)) * 0.25f;
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const int index = blk->qs[4 * ib + il] | (((blk->qh[ib] >> (3 * il)) & 7) << 8);
-        fg_decode_iq1_grid<E>(iq1s_grid_gpu[index], d, delta, a, il);
-    }
-}
-
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_iq1_m * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_iq1_m * blk = xrow + kb / (QK_K / 32);
-    const int ib = kb % (QK_K / 32);
-    const uint16_t * sc = (const uint16_t *) blk->scales;
-    iq1m_scale_t     scale;
-    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid  = (const uint8_t *) (iq2xxs_grid + aux8[il]);
+            const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+            float           t[8];
 #pragma unroll
-    for (int il = 0; il < 4; ++il) {
-        const int   ib16  = 2 * ib + il / 2;
-        const float d     = (float) scale.f16 * (2 * ((sc[ib16 / 4] >> (3 * (ib16 % 4))) & 0x7) + 1);
-        const float delta = blk->qh[2 * ib + il / 2] & (0x08 << (4 * (il % 2))) ? -1 - IQ1M_DELTA : -1 + IQ1M_DELTA;
-        const int index = blk->qs[4 * ib + il] | (((blk->qh[2 * ib + il / 2] >> (4 * (il % 2))) & 7) << 8);
-        fg_decode_iq1_grid<E>(iq1s_grid_gpu[index], d, delta, a, il);
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+template <> struct fg_a<block_iq2_xs> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_iq2_xs>;
+        const uint8_t * q2 = p.template f<L::QS>(8 * ib);
+        const float     db = fg_f16(p.template f<L::D>());
+        const int       sc = *p.template f<L::SC>(ib);
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint16_t  q     = fg_u16(q2 + 2 * il);
+            const uint8_t * grid  = (const uint8_t *) (iq2xs_grid + (q & 511));
+            const float     d     = db * (0.5f + ((sc >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t   signs = ksigns_iq2xs[q >> 9];
+            float           t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+template <> struct fg_a<block_iq2_s> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_iq2_s>;
+        const uint8_t * qs = p.template f<L::QS>();
+        const int       qh = *p.template f<L::QH>(ib);
+        const int       sc = *p.template f<L::SC>(ib);
+        const float     db = fg_f16(p.template f<L::D>());
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid  = (const uint8_t *) (iq2s_grid + (qs[4 * ib + il] | ((qh << (8 - 2 * il)) & 0x300)));
+            const float     d     = db * (0.5f + ((sc >> (4 * (il / 2))) & 0xf)) * 0.25f;
+            const uint8_t   signs = qs[QK_K / 8 + 4 * ib + il];
+            float           t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+template <> struct fg_a<block_iq1_s> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L               = ggml_sycl_layout<block_iq1_s>;
+        const uint8_t * qs    = p.template f<L::QS>(4 * ib);
+        const uint16_t  qh    = fg_u16(p.template f<L::QH>(2 * ib));
+        const float     delta = qh & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA;
+        const float     d     = fg_f16(p.template f<L::D>()) * (2 * ((qh >> 12) & 7) + 1);
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            uint32_t       grid32[2];
+            const int8_t * q = (const int8_t *) grid32;
+            grid32[0]        = iq1s_grid_gpu[qs[il] | (((qh >> (3 * il)) & 7) << 8)];
+            grid32[1]        = (grid32[0] >> 4) & 0x0f0f0f0f;
+            grid32[0] &= 0x0f0f0f0f;
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * (q[j] + delta);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+template <> struct fg_a<block_iq1_m> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_iq1_m>;
+        const uint8_t * qs = p.template f<L::QS>(4 * ib);
+        const uint8_t * qh = p.template f<L::QH>(2 * ib);
+        uint16_t        sc[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sc[i] = fg_u16(p.template f<L::SC>(2 * i));
+        }
+        iq1m_scale_t scale;
+        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const int      ib16  = 2 * ib + il / 2;
+            const float    d     = (float) scale.f16 * (2 * ((sc[ib16 / 4] >> (3 * (ib16 % 4))) & 0x7) + 1);
+            const float    delta = qh[il / 2] & (0x08 << (4 * (il % 2))) ? -1 - IQ1M_DELTA : -1 + IQ1M_DELTA;
+            uint32_t       grid32[2];
+            const int8_t * q = (const int8_t *) grid32;
+            grid32[0]        = iq1s_grid_gpu[qs[il] | (((qh[il / 2] >> (4 * (il % 2))) & 7) << 8)];
+            grid32[1]        = (grid32[0] >> 4) & 0x0f0f0f0f;
+            grid32[0] &= 0x0f0f0f0f;
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = d * (q[j] + delta);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+// q8_0 and the k-quants: each decode takes the fields of one 32-value sub-block, as in dequantize.hpp
+template <typename E>
+static __dpct_inline__ void fg_decode_q8_0(const int8_t * __restrict__ qs, const float d, typename E::pair * a) {
+#pragma unroll
+    for (int j = 0; j < QK8_0 / 2; ++j) {
+        a[j] = E::make(d * qs[2 * j], d * qs[2 * j + 1]);
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// k-quant A stages (q2_K through q6_K). QK_K == 256, so a superblock is 8 k steps of 32 values.
-// The decode of one sub-block is factored out of the canonical and the SoA overload, exactly as
-// dequantize.hpp shares dequantize_q4_K_common(): the two layouts differ only in where the
-// fields live, never in what they mean.
-// ---------------------------------------------------------------------------------------------
+// same unpack as get_scale_min_k4() in dequantize.hpp
+static __dpct_inline__ void fg_scale_min_k4(const int j, const uint8_t * __restrict__ q, uint8_t & d, uint8_t & m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
+    }
+}
 
 template <typename E>
 static __dpct_inline__ void fg_decode_q2_K(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ scales,
@@ -690,15 +418,22 @@ static __dpct_inline__ void fg_decode_q2_K(const uint8_t * __restrict__ qs, cons
     const uint8_t * q = qs + 32 * (ib / 4);
     const int shift = 2 * (ib % 4);
 #pragma unroll
-    for (int g = 0; g < 2; ++g) {
-        const uint8_t sc = scales[2 * ib + g];
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t sc = scales[2 * ib + j / 8];
         const float dl = d * (sc & 0xF);
         const float ml = dmin * (sc >> 4);
+        a[j] = E::make(dl * ((q[2 * j] >> shift) & 3) - ml,
+                       dl * ((q[2 * j + 1] >> shift) & 3) - ml);
+    }
+}
+
+// scales of the two 16-value halves of sub-block ib
+static __dpct_inline__ void fg_q3_K_dl(const uint8_t * __restrict__ scales, const float d, const int ib, float * dl) {
 #pragma unroll
-        for (int j = 8 * g; j < 8 * g + 8; ++j) {
-            a[j] = E::make(dl * ((q[2 * j] >> shift) & 3) - ml,
-                           dl * ((q[2 * j + 1] >> shift) & 3) - ml);
-        }
+    for (int i = 0; i < 2; ++i) {
+        const int s  = 2 * ib + i;
+        const int sc = ((scales[s % 8] >> (4 * (s / 8))) & 0xF) | (((scales[8 + s % 4] >> (2 * (s / 4))) & 3) << 4);
+        dl[i] = d * (sc - 32);
     }
 }
 
@@ -706,111 +441,132 @@ template <typename E>
 static __dpct_inline__ void fg_decode_q3_K(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ hmask,
                                            const uint8_t * __restrict__ scales, const float d, const int ib,
                                            typename E::pair * a) {
-    const uint8_t * q = qs + 32 * (ib / 4);
+    // block_q3_K is 110 bytes, so qs and hmask are only 2-byte aligned
+    const uint16_t * q = (const uint16_t *) (qs + 32 * (ib / 4));
+    const uint16_t * h = (const uint16_t *) hmask;
     const int shift = 2 * (ib % 4);
-#pragma unroll
-    for (int g = 0; g < 2; ++g) {
-        const int s = 2 * ib + g;
-        const int sc = ((scales[s % 8] >> (4 * (s / 8))) & 0xF) |
-                       (((scales[8 + s % 4] >> (2 * (s / 4))) & 3) << 4);
-        const float dl = d * (sc - 32);
-#pragma unroll
-        for (int j = 8 * g; j < 8 * g + 8; ++j) {
-            const int q0 = ((q[2 * j] >> shift) & 3) - ((hmask[2 * j] & (1 << ib)) ? 0 : 4);
-            const int q1 = ((q[2 * j + 1] >> shift) & 3) - ((hmask[2 * j + 1] & (1 << ib)) ? 0 : 4);
-            a[j] = E::make(dl * q0, dl * q1);
-        }
-    }
-}
-
-// Q4_K and Q5_K share one nibble per value. Q5_K adds bit ib32 of each high-bit byte.
-template <typename E, bool High>
-static __dpct_inline__ void fg_decode_q45_k(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ qh,
-                                            const uint8_t * __restrict__ scales, const float dall, const float dmin,
-                                            const int ib32, typename E::pair * a) {
-    uint8_t sc, mb;
-    get_scale_min_k4(ib32, scales, sc, mb);
-    const float d = dall * sc;
-    const float m = dmin * mb;
-    const uint8_t * q = qs + 32 * (ib32 / 2);
-    const int shift = 4 * (ib32 & 1);
-    const auto value = [&](int i) {
-        int code = (q[i] >> shift) & 15;
-        if constexpr (High) {
-            code |= (qh[i] & (1 << ib32)) ? 16 : 0;
-        }
-        return d * code - m;
-    };
+    float dl[2];
+    fg_q3_K_dl(scales, d, ib, dl);
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        a[j] = E::make(value(2 * j), value(2 * j + 1));
+        // per byte: 2 low bits, plus 4 if the hmask bit is set, minus 4
+        const uint32_t v = ((q[j] >> shift) & 0x0303u) | (((h[j] >> ib) & 0x0101u) << 2);
+        a[j] = E::make(dl[j / 8] * ((int) (v & 0xFF) - 4), dl[j / 8] * ((int) (v >> 8) - 4));
     }
 }
 
-// q6_K has 8-bit signed scales and no min. dequantize_row_q6_K walks 128 values at a time:
-// half h = ib32 / 4 selects ql + 64h, qh + 32h and scales + 8h, and quarter r = ib32 % 4 selects
-// ql offset 32*(r&1), ql nibble 4*(r>>1), qh shift 2r and scale offset 2r. Within a sub-block the
-// scale still changes at value 16 (is = l/16), so it is indexed per half of the 32 values.
+// q4_K sub-block ib (0..7) uses scale/min pair ib and the low (even ib) or high (odd ib) nibbles of
+// qs[32 * (ib / 2) ...], as in dequantize_row_q4_K
 template <typename E>
-static __dpct_inline__ void fg_decode_q6_k(const uint8_t * __restrict__ ql_sb, const uint8_t * __restrict__ qh_sb,
-                                           const int8_t * __restrict__ sc, const float d, const int r,
+static __dpct_inline__ void fg_decode_q4_K(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ scales,
+                                           const sycl::half2 dm, const int ib, typename E::pair * a) {
+    uint8_t sc, mb;
+    fg_scale_min_k4(ib, scales, sc, mb);
+    const float     d     = (float) dm[0] * sc;
+    const float     m     = (float) dm[1] * mb;
+    const uint8_t * q     = qs + 32 * (ib / 2);
+    const int       shift = 4 * (ib % 2);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        a[j] = E::make(d * ((q[2 * j] >> shift) & 0xF) - m, d * ((q[2 * j + 1] >> shift) & 0xF) - m);
+    }
+}
+
+// q5_K: q4_K plus one high bit per value, bit ib of qh[l]
+template <typename E>
+static __dpct_inline__ void fg_decode_q5_K(const uint8_t * __restrict__ qs, const uint8_t * __restrict__ qh,
+                                           const uint8_t * __restrict__ scales, const sycl::half2 dm, const int ib,
                                            typename E::pair * a) {
-    const uint8_t * ql      = ql_sb + 32 * (r & 1);
-    const int       shift_l = 4 * (r >> 1);
-    const int       shift_h = 2 * r;
+    uint8_t sc, mb;
+    fg_scale_min_k4(ib, scales, sc, mb);
+    const float     d     = (float) dm[0] * sc;
+    const float     m     = (float) dm[1] * mb;
+    const uint8_t * q     = qs + 32 * (ib / 2);
+    const int       shift = 4 * (ib % 2);
 #pragma unroll
-    for (int g = 0; g < 2; ++g) {
-        const float dl = d * (float) sc[g];
-#pragma unroll
-        for (int j = 8 * g; j < 8 * g + 8; ++j) {
-            const int   l0 = 2 * j;
-            const int   l1 = 2 * j + 1;
-            const int   q0 = (int) (((ql[l0] >> shift_l) & 0xF) | (((qh_sb[l0] >> shift_h) & 3) << 4)) - 32;
-            const int   q1 = (int) (((ql[l1] >> shift_l) & 0xF) | (((qh_sb[l1] >> shift_h) & 3) << 4)) - 32;
-            a[j] = E::make(dl * q0, dl * q1);
-        }
+    for (int j = 0; j < 16; ++j) {
+        const int l = 2 * j;
+        a[j] = E::make(d * (((q[l] >> shift) & 0xF) | (((qh[l] >> ib) & 1) << 4)) - m,
+                       d * (((q[l + 1] >> shift) & 0xF) | (((qh[l + 1] >> ib) & 1) << 4)) - m);
     }
 }
 
+// q6_K: sub-block ib is quarter r = ib % 4 of half h = ib / 4. The half selects ql + 64h, qh + 32h
+// and scales + 8h; the quarter selects ql + 32(r & 1), the ql nibble r / 2, the qh bit pair r and
+// scales + 2r, as in dequantize_row_q6_K. The scale changes at value 16 of the sub-block.
 template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q2_K * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_q2_K * blk = xrow + kb / (QK_K / 32);
-    fg_decode_q2_K<E>(blk->qs, blk->scales, (float) blk->dm[0], (float) blk->dm[1], kb % (QK_K / 32), a);
+static __dpct_inline__ void fg_decode_q6_K(const uint8_t * __restrict__ ql, const uint8_t * __restrict__ qh,
+                                           const int8_t * __restrict__ scales, const float d, const int ib,
+                                           typename E::pair * a) {
+    const int       h  = ib / 4;
+    const int       r  = ib % 4;
+    const uint8_t * q  = ql + 64 * h + 32 * (r & 1);
+    const uint8_t * hb = qh + 32 * h;
+    const int8_t *  sc = scales + 8 * h + 2 * r;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int   l  = 2 * j;
+        const float dl = d * sc[j / 8];
+        const int   q0 = (((q[l] >> (4 * (r / 2))) & 0xF) | (((hb[l] >> (2 * r)) & 3) << 4)) - 32;
+        const int   q1 = (((q[l + 1] >> (4 * (r / 2))) & 0xF) | (((hb[l + 1] >> (2 * r)) & 3) << 4)) - 32;
+        a[j] = E::make(dl * q0, dl * q1);
+    }
 }
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q3_K * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_q3_K * blk = xrow + kb / (QK_K / 32);
-    fg_decode_q3_K<E>(blk->qs, blk->hmask, blk->scales, (float) blk->d, kb % (QK_K / 32), a);
-}
+template <> struct fg_a<block_q8_0> {
+    template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
+        using L = ggml_sycl_layout<block_q8_0>;
+        fg_decode_q8_0<E>((const int8_t *) p.template f<L::QS>(), fg_f16(p.template f<L::D>()), a);
+    }
+};
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q4_K * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_q4_K * blk  = xrow + kb / (QK_K / 32);
-    const int          ib32 = kb % (QK_K / 32);
-    const sycl::half2  dm   = blk->dm;
-    fg_decode_q45_k<E, false>(blk->qs, nullptr, blk->scales, (float) dm[0], (float) dm[1], ib32, a);
-}
+template <> struct fg_a<block_q2_K> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L = ggml_sycl_layout<block_q2_K>;
+        fg_decode_q2_K<E>(p.template f<L::QS>(), p.template f<L::SC>(), fg_f16(p.template f<L::DM>()),
+                          fg_f16(p.template f<L::DM>(2)), ib, a);
+    }
+};
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q5_K * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_q5_K * blk  = xrow + kb / (QK_K / 32);
-    const int          ib32 = kb % (QK_K / 32);
-    const sycl::half2  dm   = blk->dm;
-    fg_decode_q45_k<E, true>(blk->qs, blk->qh, blk->scales, (float) dm[0], (float) dm[1], ib32, a);
-}
+template <> struct fg_a<block_q3_K> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L = ggml_sycl_layout<block_q3_K>;
+        fg_decode_q3_K<E>(p.template f<L::QS>(), p.template f<L::HM>(), p.template f<L::SC>(),
+                          fg_f16(p.template f<L::D>()), ib, a);
+    }
+};
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q6_K * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_q6_K * blk  = xrow + kb / (QK_K / 32);
-    const int          ib32 = kb % (QK_K / 32);
-    const int          h    = ib32 / 4;
-    const int          r    = ib32 % 4;
-    fg_decode_q6_k<E>(blk->ql + 64 * h, blk->qh + 32 * h, blk->scales + 8 * h + 2 * r, (float) blk->d, r, a);
-}
+template <> struct fg_a<block_q4_K> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L = ggml_sycl_layout<block_q4_K>;
+        fg_decode_q4_K<E>(p.template f<L::QS>(), p.template f<L::SC>(), *(const sycl::half2 *) p.template f<L::DM>(),
+                          ib, a);
+    }
+};
 
-// The MoE-only formats below are one value lambda each: a[i] = (v(2 i), v(2 i + 1)) for k in
-// [0, 32) of the k step.
+template <> struct fg_a<block_q5_K> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L = ggml_sycl_layout<block_q5_K>;
+        fg_decode_q5_K<E>(p.template f<L::QS>(), p.template f<L::QH>(), p.template f<L::SC>(),
+                          *(const sycl::half2 *) p.template f<L::DM>(), ib, a);
+    }
+};
+
+template <> struct fg_a<block_q6_K> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int ib, typename E::pair * a) {
+        using L = ggml_sycl_layout<block_q6_K>;
+        fg_decode_q6_K<E>(p.template f<L::QL>(), p.template f<L::QH>(), (const int8_t *) p.template f<L::SC>(),
+                          fg_f16(p.template f<L::D>()), ib, a);
+    }
+};
+
+// The formats below are one value lambda each: a[i] = (v(2 i), v(2 i + 1)) for k in [0, 32) of the k step.
+// The formats below are one value lambda each: a[i] = (v(2 i), v(2 i + 1)) for k in [0, 32) of the k step.
 template <typename E, typename V> static __dpct_inline__ void fg_stage_values(V && v, typename E::pair * a) {
 #pragma unroll
     for (int i = 0; i < FG_BK / 2; ++i) {
@@ -823,1238 +579,276 @@ static __dpct_inline__ int fg_nibble(const uint8_t * qs, const int k) {
     return (k < 16 ? qs[k] : qs[k - 16] >> 4) & 0xf;
 }
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q4_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
-    static_assert(QK4_0 == FG_BK, "the q4_0 A stage assumes one block per k step");
-    const block_q4_0 blk = xrow[kb];
-    const float      d   = (float) blk.d;
-    fg_stage_values<E>([&](int k) { return d * (fg_nibble(blk.qs, k) - 8); }, a);
+// q5_0 / q5_1: bit k of qh is the fifth bit of value k
+static __dpct_inline__ int fg_q5_code(const uint8_t * qs, const uint32_t qh, const int k) {
+    return fg_nibble(qs, k) | (int) (((qh >> k) & 1) << 4);
 }
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q4_1 * __restrict__ xrow, const int kb, typename E::pair * a) {
-    static_assert(QK4_1 == FG_BK, "the q4_1 A stage assumes one block per k step");
-    const block_q4_1 blk = xrow[kb];
-    const float      d = (float) blk.dm[0], m = (float) blk.dm[1];
-    fg_stage_values<E>([&](int k) { return d * fg_nibble(blk.qs, k) + m; }, a);
-}
+template <> struct fg_a<block_q4_0> {
+    template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_q4_0>;
+        const auto      qb = fg_load<16>(p.template f<L::QS>());
+        const uint8_t * qs = qb.b;
+        const float     d  = fg_f16(p.template f<L::D>());
+        fg_stage_values<E>([&](int k) { return d * (fg_nibble(qs, k) - 8); }, a);
+    }
+};
 
-// q5_1: bit k of qh is the fifth bit of value k
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q5_1 * __restrict__ xrow, const int kb, typename E::pair * a) {
-    static_assert(QK5_1 == FG_BK, "the q5_1 A stage assumes one block per k step");
-    const block_q5_1 blk = xrow[kb];
-    const float      d = (float) blk.dm[0], m = (float) blk.dm[1];
-    uint32_t         qh;
-    memcpy(&qh, blk.qh, sizeof(qh));
-    fg_stage_values<E>([&](int k) { return d * (fg_nibble(blk.qs, k) | (int) (((qh >> k) & 1) << 4)) + m; }, a);
-}
+template <> struct fg_a<block_q4_1> {
+    template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_q4_1>;
+        const auto      qb = fg_load<16>(p.template f<L::QS>());
+        const uint8_t * qs = qb.b;
+        const float     d = fg_f16(p.template f<L::DM>()), m = fg_f16(p.template f<L::DM>(2));
+        fg_stage_values<E>([&](int k) { return d * fg_nibble(qs, k) + m; }, a);
+    }
+};
 
-// mxfp4: kvalues_mxfp4 holds the e2m1 values doubled, hence the 0.5
+template <> struct fg_a<block_q5_0> {
+    template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_q5_0>;
+        const auto      qb = fg_load<16>(p.template f<L::QS>());
+        const uint8_t * qs = qb.b;
+        const uint32_t  qh = fg_u32(p.template f<L::QH>());
+        const float     d  = fg_f16(p.template f<L::D>());
+        fg_stage_values<E>([&](int k) { return d * (fg_q5_code(qs, qh, k) - 16); }, a);
+    }
+};
+
+template <> struct fg_a<block_q5_1> {
+    template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_q5_1>;
+        const auto      qb = fg_load<16>(p.template f<L::QS>());
+        const uint8_t * qs = qb.b;
+        const uint32_t  qh = fg_u32(p.template f<L::QH>());
+        const float     d = fg_f16(p.template f<L::DM>()), m = fg_f16(p.template f<L::DM>(2));
+        fg_stage_values<E>([&](int k) { return d * fg_q5_code(qs, qh, k) + m; }, a);
+    }
+};
+
 template <typename E>
 static __dpct_inline__ void fg_decode_mxfp4(const uint8_t * __restrict__ qs, const uint8_t e, typename E::pair * a) {
     const float d = 0.5f * ggml_sycl_e8m0_to_fp32(e);
-    fg_decode_lut4<E, QK_MXFP4>(qs, d, kvalues_mxfp4, a);
+    fg_stage_values<E>([&](int k) { return d * kvalues_mxfp4[fg_nibble(qs, k)]; }, a);
 }
 
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_mxfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
-    static_assert(QK_MXFP4 == FG_BK, "the mxfp4 A stage assumes one block per k step");
-    fg_decode_mxfp4<E>(xrow[kb].qs, xrow[kb].e, a);
-}
+template <> struct fg_a<block_mxfp4> {
+    template <typename E, typename P> static __dpct_inline__ void stage(const P & p, const int, typename E::pair * a) {
+        using L = ggml_sycl_layout<block_mxfp4>;
+        fg_decode_mxfp4<E>(p.template f<L::QS>(), *p.template f<L::E>(), a);
+    }
+};
 
-// q1_0: 128 values per block, four k steps; bit j % 8 of byte j / 8 picks +d or -d
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_q1_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_q1_0 * blk = xrow + kb / (QK1_0 / FG_BK);
-    const uint8_t *    qs  = blk->qs + (kb % (QK1_0 / FG_BK)) * (FG_BK / 8);
-    const float        d   = (float) blk->d;
-    fg_stage_values<E>([&](int k) { return (qs[k / 8] >> (k % 8)) & 1 ? d : -d; }, a);
-}
+// q1_0: 128 values per block, four k steps; bit k % 8 of byte k / 8 of the step picks +d or -d
+template <> struct fg_a<block_q1_0> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int j, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_q1_0>;
+        const uint8_t * qs = p.template f<L::QS>(j * (FG_BK / 8));
+        const float     d  = fg_f16(p.template f<L::D>());
+        fg_stage_values<E>([&](int k) { return (qs[k / 8] >> (k % 8)) & 1 ? d : -d; }, a);
+    }
+};
+
+// q2_0: 64 values per block, two k steps; two bits per value, (q - 1) * d
+template <> struct fg_a<block_q2_0> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int j, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_q2_0>;
+        const uint8_t * qs = p.template f<L::QS>(j * (FG_BK / 4));
+        const float     d  = fg_f16(p.template f<L::D>());
+        fg_stage_values<E>([&](int k) { return d * (((qs[k / 4] >> (2 * (k % 4))) & 3) - 1); }, a);
+    }
+};
 
 // nvfp4: 64 values per block, two k steps of two 16-value sub-blocks with a UE4M3 scale each; byte j of
-// a sub-block holds its value j (low nibble) and j + 8 (high nibble). ggml_sycl_ue4m3_to_fp32() already
-// carries the 0.5 of the doubled kvalues_mxfp4.
-template <typename E>
-static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
-    const block_nvfp4 * blk = xrow + kb / (QK_NVFP4 / FG_BK);
-    const int           s0  = (kb % (QK_NVFP4 / FG_BK)) * (FG_BK / QK_NVFP4_SUB);
-#pragma unroll
-    for (int i = 0; i < FG_BK / QK_NVFP4_SUB; ++i) {
-        const float d = ggml_sycl_ue4m3_to_fp32(blk->d[s0 + i]);
-        fg_decode_lut4<E, QK_NVFP4_SUB>(blk->qs + (s0 + i) * (QK_NVFP4_SUB / 2), d, kvalues_mxfp4, a + i * (QK_NVFP4_SUB / 2));
+// a sub-block holds its value j (low nibble) and j + 8 (high nibble)
+template <> struct fg_a<block_nvfp4> {
+    template <typename E, typename P>
+    static __dpct_inline__ void stage(const P & p, const int j, typename E::pair * a) {
+        using L            = ggml_sycl_layout<block_nvfp4>;
+        const int       s0 = j * (FG_BK / QK_NVFP4_SUB);
+        const uint8_t * qs = p.template f<L::QS>(s0 * (QK_NVFP4_SUB / 2));
+        const float     d0 = ggml_sycl_ue4m3_to_fp32(*p.template f<L::D>(s0));
+        const float     d1 = ggml_sycl_ue4m3_to_fp32(*p.template f<L::D>(s0 + 1));
+        fg_stage_values<E>(
+            [&](int k) {
+                const uint8_t q = qs[(k / QK_NVFP4_SUB) * (QK_NVFP4_SUB / 2) + k % (QK_NVFP4_SUB / 2)];
+                return (k < QK_NVFP4_SUB ? d0 : d1) *
+                       kvalues_mxfp4[(k % QK_NVFP4_SUB) < QK_NVFP4_SUB / 2 ? q & 0xf : q >> 4];
+            },
+            a);
     }
-}
+};
 
-// f16 / bf16 weights: nothing to decode, one k step is 32 consecutive values
+// f16 / bf16 weights: nothing to decode, one k step is 32 consecutive values; no reorder layout
 template <typename E>
-static __dpct_inline__ void fg_stage_a(const sycl::half * __restrict__ xrow, const int kb, typename E::pair * a) {
+static __dpct_inline__ void fg_stage_plain(const sycl::half * __restrict__ xrow, const int kb, typename E::pair * a) {
     fg_stage_values<E>([&](int k) { return (float) xrow[kb * FG_BK + k]; }, a);
 }
 
 template <typename E>
-static __dpct_inline__ void fg_stage_a(const sycl::ext::oneapi::bfloat16 * __restrict__ xrow, const int kb,
-                                       typename E::pair * a) {
+static __dpct_inline__ void fg_stage_plain(const sycl::ext::oneapi::bfloat16 * __restrict__ xrow,
+                                           const int          kb,
+                                           typename E::pair * a) {
     fg_stage_values<E>([&](int k) { return (float) xrow[kb * FG_BK + k]; }, a);
 }
 
-// Copy N bytes of one stored block into a private array. The weight base of a MoE slice is not
-// dword aligned for every format, so the copy stays byte wide and the compiler widens what it can,
-// exactly as the A stages already read these fields byte by byte.
-template <int N> static __dpct_inline__ void fg_load_bytes(uint8_t * dst, const uint8_t * __restrict__ src) {
-#pragma unroll
-    for (int i = 0; i < N; ++i) {
-        dst[i] = src[i];
-    }
+// a plain f16 / bf16 matrix rather than a format with a layout table
+template <typename T> static constexpr bool fg_plain_type() {
+    return std::is_same_v<T, sycl::half> || std::is_same_v<T, sycl::ext::oneapi::bfloat16>;
 }
 
-// stage() reads one sub-block straight from memory, which is what a k step needs. load() and
-// decode() split the same work in two, for MMID_SCHED_REGS_A: load() takes the whole stored block
-// into registers once and decode() takes one sub-block out of those registers, so the KPB k steps
-// of a block cost one set of global reads instead of KPB. The decode is shared, so the two entry
-// points cannot drift apart.
-//
-// load_lite() and decode_lite() are the same split with only part of the block held, for
-// MMID_SCHED_REGS_LITE_A. Every stream of a block is re-read once per k step whatever its width,
-// so a stream of a few bytes removes as many re-reads as the widest one does and costs almost no
-// registers. Keep metadata and the high bits reused by every k step of IQ3_S and Q5_K.
-template <typename block_q_t> struct fg_reorder_a;
-
-// One k step consumes both streams [qs][d]. The streaming path reads qs in place.
-template <typename Block> struct fg_reorder_qs_d {
-    using quant = std::remove_extent_t<decltype(Block::qs)>;
-    static constexpr int bytes = sizeof(Block::qs);
-    static_assert(fg_block_traits<Block>::qk == FG_BK && sizeof(Block) == bytes + sizeof(ggml_half));
-
-    struct regs {
-        decltype(Block::qs) qs;
-        float               d;
-    };
-
-    static __dpct_inline__ float scale(const uint8_t * xb, const int ib, const int nblocks) {
-        return (float) ((const ggml_half *) (xb + (size_t) nblocks * bytes))[ib];
-    }
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<bytes>((uint8_t *) r.qs, xb + (size_t) ib * bytes);
-        r.d = scale(xb, ib, nblocks);
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int, typename E::pair * a) {
-        fg_decode_qs<E>(fg_block_traits<Block>{}, r.qs, r.d, a);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib = ib_row + kb;
-        const quant * qs = (const quant *) (xb + (size_t) ib * bytes);
-        fg_decode_qs<E>(fg_block_traits<Block>{}, qs, scale(xb, ib, nblocks), a);
-    }
-};
-
-template <> struct fg_reorder_a<block_iq4_nl> : fg_reorder_qs_d<block_iq4_nl> {};
-template <> struct fg_reorder_a<block_q8_0>   : fg_reorder_qs_d<block_q8_0> {};
-
-template <> struct fg_reorder_a<block_q5_0> {
-    // streams [qs 16][qh 4][d 2], each contiguous over the nblocks of the slice
-    struct regs {
-        uint8_t  qs[QK5_0 / 2];
-        uint32_t qh;
-        float    d;
-    };
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<QK5_0 / 2>(r.qs, xb + (size_t) ib * (QK5_0 / 2));
-        r.qh = *(const uint32_t *) (xb + (size_t) nblocks * (QK5_0 / 2) + (size_t) ib * sizeof(uint32_t));
-        r.d  = (float) *(const ggml_half *) (xb + (size_t) nblocks * (QK5_0 / 2 + sizeof(uint32_t)) +
-                                            (size_t) ib * sizeof(ggml_half));
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int, typename E::pair * a) {
-        fg_decode_q5_0<E>(r.qs, r.qh, r.d, a);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        decode<E>(load(xb, ib_row + kb, nblocks), 0, a);
-    }
-};
-
-template <> struct fg_reorder_a<block_iq2_s> {
-    // streams [qs 64][qh 8][scales 8][d 2]; qs holds the grid bytes of the 8 sub-blocks, then their signs
-    static constexpr int QH = QK_K / 4, SC = QK_K / 4 + QK_K / 32, D = QK_K / 4 + QK_K / 16;
-
-    struct regs_lite {
-        float d;
-    };
-
-    static __dpct_inline__ regs_lite load_lite(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        return { (float) *(const ggml_half *) (xb + (size_t) nblocks * D + (size_t) ib * sizeof(ggml_half)) };
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode_lite(const regs_lite & r, const uint8_t * __restrict__ xb, const int ib,
-                                            const int nblocks, const int ib8, typename E::pair * a) {
-        const uint8_t * qs = xb + (size_t) ib * (QK_K / 4);
-        fg_decode_iq2_s<E>(qs + 4 * ib8, qs + QK_K / 8 + 4 * ib8,
-                           xb[(size_t) nblocks * QH + (size_t) ib * (QK_K / 32) + ib8],
-                           xb[(size_t) nblocks * SC + (size_t) ib * (QK_K / 32) + ib8], r.d, a);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib = ib_row + kb / (QK_K / 32);
-        decode_lite<E>(load_lite(xb, ib, nblocks), xb, ib, nblocks, kb % (QK_K / 32), a);
-    }
-
-    struct regs {
-        uint8_t qs[QK_K / 4];
-        uint8_t qh[QK_K / 32];
-        uint8_t sc[QK_K / 32];
-        float   d;
-    };
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<QK_K / 4>(r.qs, xb + (size_t) ib * (QK_K / 4));
-        fg_load_bytes<QK_K / 32>(r.qh, xb + (size_t) nblocks * QH + (size_t) ib * (QK_K / 32));
-        fg_load_bytes<QK_K / 32>(r.sc, xb + (size_t) nblocks * SC + (size_t) ib * (QK_K / 32));
-        r.d = load_lite(xb, ib, nblocks).d;
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int ib8, typename E::pair * a) {
-        fg_decode_iq2_s<E>(r.qs + 4 * ib8, r.qs + QK_K / 8 + 4 * ib8, r.qh[ib8], r.sc[ib8], r.d, a);
-    }
-};
-
-template <> struct fg_reorder_a<block_iq3_s> {
-    // ib is the block index inside the slice, nblocks the slice block count. The streams are
-    // [qs][qh][signs][{d, scales}], each contiguous over the nblocks.
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a, const uint32_t * __restrict__ grid = iq3s_grid) {
-        static_assert(QK_K == 256, "the iq3_s A stage assumes 8 sub-blocks per superblock");
-        const int ib  = ib_row + kb / (QK_K / 32);
-        const int ib8 = kb % (QK_K / 32);
-
-        const uint8_t * qs       = xb + (size_t) ib * (QK_K / 4) + 8 * ib8;
-        const uint8_t * qh       = xb + (size_t) nblocks * (QK_K / 4) + (size_t) ib * (QK_K / 32);
-        const uint8_t * signs    = xb + (size_t) nblocks * (QK_K / 4 + QK_K / 32) + (size_t) ib * (QK_K / 8) + 4 * ib8;
-        const uint8_t * metadata = xb + (size_t) nblocks * (QK_K / 4 + QK_K / 32 + QK_K / 8) +
-                                   (size_t) ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
-
-        const uint8_t * scales = metadata + sizeof(ggml_half);
-        const float     d      = (float) *(const ggml_half *) metadata *
-                                 (1 + 2 * ((scales[ib8 / 2] >> (4 * (ib8 % 2))) & 0xf));
-        fg_decode_iq3_s<E>(qs, qh[ib8], signs, d, a, grid);
-    }
-
-    // decode() and decode_lite() keep reading iq3s_grid where it lives: the SLM copy
-    // (GGML_SYCL_MMID_SCHED_GRID_SLM) is not offered next to the register A stages.
-    struct regs {
-        uint8_t qs[QK_K / 4];
-        uint8_t qh[QK_K / 32];
-        uint8_t signs[QK_K / 8];
-        uint8_t scales[IQ3S_N_SCALE];
-        float   d;
-    };
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<QK_K / 4>(r.qs, xb + (size_t) ib * (QK_K / 4));
-        fg_load_bytes<QK_K / 32>(r.qh, xb + (size_t) nblocks * (QK_K / 4) + (size_t) ib * (QK_K / 32));
-        fg_load_bytes<QK_K / 8>(r.signs,
-                                xb + (size_t) nblocks * (QK_K / 4 + QK_K / 32) + (size_t) ib * (QK_K / 8));
-        const uint8_t * metadata = xb + (size_t) nblocks * (QK_K / 4 + QK_K / 32 + QK_K / 8) +
-                                   (size_t) ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
-        r.d = (float) *(const ggml_half *) metadata;
-        fg_load_bytes<IQ3S_N_SCALE>(r.scales, metadata + sizeof(ggml_half));
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int ib8, typename E::pair * a) {
-        const float d = r.d * (1 + 2 * ((r.scales[ib8 / 2] >> (4 * (ib8 % 2))) & 0xf));
-        fg_decode_iq3_s<E>(r.qs + 8 * ib8, r.qh[ib8], r.signs + 4 * ib8, d, a, iq3s_grid);
-    }
-
-    // 14 of the 110 bytes: the metadata, and qh, which is one byte per k step but a whole stream
-    // read per k step today. qs (64 B) and signs (32 B) keep streaming.
-    struct regs_lite {
-        uint8_t qh[QK_K / 32];
-        uint8_t scales[IQ3S_N_SCALE];
-        float   d;
-    };
-
-    static __dpct_inline__ regs_lite load_lite(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs_lite r;
-        fg_load_bytes<QK_K / 32>(r.qh, xb + (size_t) nblocks * (QK_K / 4) + (size_t) ib * (QK_K / 32));
-        const uint8_t * metadata = xb + (size_t) nblocks * (QK_K / 4 + QK_K / 32 + QK_K / 8) +
-                                   (size_t) ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
-        r.d = (float) *(const ggml_half *) metadata;
-        fg_load_bytes<IQ3S_N_SCALE>(r.scales, metadata + sizeof(ggml_half));
-        return r;
-    }
-
-    // the qs and signs addresses are the ones stage() computes, so the streamed half cannot drift
-    template <typename E>
-    static __dpct_inline__ void decode_lite(const regs_lite & r, const uint8_t * __restrict__ xb, const int ib,
-                                            const int nblocks, const int ib8, typename E::pair * a) {
-        const uint8_t * qs    = xb + (size_t) ib * (QK_K / 4) + 8 * ib8;
-        const uint8_t * signs = xb + (size_t) nblocks * (QK_K / 4 + QK_K / 32) + (size_t) ib * (QK_K / 8) + 4 * ib8;
-        const float     d     = r.d * (1 + 2 * ((r.scales[ib8 / 2] >> (4 * (ib8 % 2))) & 0xf));
-        fg_decode_iq3_s<E>(qs, r.qh[ib8], signs, d, a, iq3s_grid);
-    }
-};
-
-template <> struct fg_reorder_a<block_iq3_xxs> {
-    struct regs_lite {
-        float d;
-    };
-
-    static __dpct_inline__ regs_lite load_lite(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        return {(float) *(const ggml_half *) (xb + (size_t) nblocks * (3 * QK_K / 8) + (size_t) ib * sizeof(ggml_half))};
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode_lite(const regs_lite & r, const uint8_t * __restrict__ xb, const int ib,
-                                            const int, const int ib8, typename E::pair * a) {
-        fg_decode_iq3_xxs<E>(xb + (size_t) ib * (3 * QK_K / 8), r.d, ib8, a);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib = ib_row + kb / (QK_K / 32);
-        decode_lite<E>(load_lite(xb, ib, nblocks), xb, ib, nblocks, kb % (QK_K / 32), a);
-    }
-
-    struct regs {
-        // The payload also contains the sign and sub-scale bytes.
-        alignas(uint16_t) uint8_t qs[3 * QK_K / 8];
-        float d;
-    };
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<3 * QK_K / 8>(r.qs, xb + (size_t) ib * (3 * QK_K / 8));
-        r.d = load_lite(xb, ib, nblocks).d;
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int ib8, typename E::pair * a) {
-        fg_decode_iq3_xxs<E>(r.qs, r.d, ib8, a);
-    }
-};
-
-template <> struct fg_reorder_a<block_iq4_xs> {
-    struct regs_lite {
-        float d;
-        uint16_t scales_h;
-        uint8_t scales_l[4];
-    };
-
-    static __dpct_inline__ regs_lite load_lite(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs_lite r;
-        r.d = (float) *(const ggml_half *) (xb + (size_t) nblocks * 128 + (size_t) ib * 2);
-        r.scales_h = *(const uint16_t *) (xb + (size_t) nblocks * 130 + (size_t) ib * 2);
-        fg_load_bytes<4>(r.scales_l, xb + (size_t) nblocks * 132 + (size_t) ib * 4);
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode_lite(const regs_lite & r, const uint8_t * __restrict__ xb, const int ib,
-                                            const int, const int ib8, typename E::pair * a) {
-        fg_decode_iq4_xs<E>(xb + (size_t) ib * (QK_K / 2), r.scales_l, r.scales_h, r.d, ib8, a);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib = ib_row + kb / (QK_K / 32);
-        decode_lite<E>(load_lite(xb, ib, nblocks), xb, ib, nblocks, kb % (QK_K / 32), a);
-    }
-
-    struct regs {
-        uint8_t   qs[QK_K / 2];
-        regs_lite meta;
-    };
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<QK_K / 2>(r.qs, xb + (size_t) ib * (QK_K / 2));
-        r.meta = load_lite(xb, ib, nblocks);
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int ib8, typename E::pair * a) {
-        fg_decode_iq4_xs<E>(r.qs, r.meta.scales_l, r.meta.scales_h, r.meta.d, ib8, a);
-    }
-};
-
-template <> struct fg_reorder_a<block_mxfp4> {
-    // a reordered expert slice is [qs][e]: 16 nibble bytes per block, then
-    // one E8M0 byte per block, each contiguous over the nblocks of the slice
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib = ib_row + kb;
-        fg_decode_mxfp4<E>(xb + (size_t) ib * (QK_MXFP4 / 2), xb[(size_t) nblocks * (QK_MXFP4 / 2) + ib], a);
-    }
-
-    struct regs {
-        uint8_t qs[QK_MXFP4 / 2];
-        uint8_t e;
-    };
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<QK_MXFP4 / 2>(r.qs, xb + (size_t) ib * (QK_MXFP4 / 2));
-        r.e = xb[(size_t) nblocks * (QK_MXFP4 / 2) + ib];
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int, typename E::pair * a) {
-        fg_decode_mxfp4<E>(r.qs, r.e, a);
-    }
-};
-
-template <> struct fg_reorder_a<block_q2_K> {
-    using regs = block_q2_K;
-
-    // [qs][scales][dm]
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib = ib_row + kb / (QK_K / 32);
-        const uint8_t * scales = xb + (size_t) nblocks * (QK_K / 4);
-        const sycl::half2 dm = ((const sycl::half2 *) (scales + (size_t) nblocks * (QK_K / 16)))[ib];
-        fg_decode_q2_K<E>(xb + (size_t) ib * (QK_K / 4), scales + (size_t) ib * (QK_K / 16),
-                          (float) dm[0], (float) dm[1], kb % (QK_K / 32), a);
-    }
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<QK_K / 4>(r.qs, xb + (size_t) ib * (QK_K / 4));
-        const uint8_t * scales = xb + (size_t) nblocks * (QK_K / 4);
-        fg_load_bytes<QK_K / 16>(r.scales, scales + (size_t) ib * (QK_K / 16));
-        r.dm = ((const sycl::half2 *) (scales + (size_t) nblocks * (QK_K / 16)))[ib];
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int ib32, typename E::pair * a) {
-        fg_stage_a<E>(&r, ib32, a);
-    }
-};
-
-template <> struct fg_reorder_a<block_q3_K> {
-    using regs = block_q3_K;
-
-    // [qs][hmask][scales][d]
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib = ib_row + kb / (QK_K / 32);
-        const uint8_t * hmask = xb + (size_t) nblocks * (QK_K / 4);
-        const uint8_t * scales = hmask + (size_t) nblocks * (QK_K / 8);
-        const float d = (float) ((const sycl::half *) (scales + (size_t) nblocks * 12))[ib];
-        fg_decode_q3_K<E>(xb + (size_t) ib * (QK_K / 4), hmask + (size_t) ib * (QK_K / 8),
-                          scales + (size_t) ib * 12, d, kb % (QK_K / 32), a);
-    }
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<QK_K / 4>(r.qs, xb + (size_t) ib * (QK_K / 4));
-        const uint8_t * hmask = xb + (size_t) nblocks * (QK_K / 4);
-        fg_load_bytes<QK_K / 8>(r.hmask, hmask + (size_t) ib * (QK_K / 8));
-        const uint8_t * scales = hmask + (size_t) nblocks * (QK_K / 8);
-        fg_load_bytes<12>(r.scales, scales + (size_t) ib * 12);
-        r.d = ((const sycl::half *) (scales + (size_t) nblocks * 12))[ib];
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int ib32, typename E::pair * a) {
-        fg_stage_a<E>(&r, ib32, a);
-    }
-};
-
-// The optional high-bit plane sits between qs and the shared scales and dm planes.
-template <typename Block> struct fg_reorder_q45_k {
-    using layout = fg_soa_layout<Block>;
-    static constexpr bool high_bits = layout::nstreams == 4;
-    static constexpr int low_bytes = layout::stream[0];
-    static constexpr int high_bytes = high_bits ? layout::stream[1] : 0;
-    static constexpr int quant_bytes = low_bytes + high_bytes;
-
-    static __dpct_inline__ const uint8_t * high(const uint8_t * xb, int ib, int nblocks) {
-        return high_bits ? xb + (size_t) nblocks * low_bytes + (size_t) ib * high_bytes : nullptr;
-    }
-
-    static __dpct_inline__ const uint8_t * scales(const uint8_t * xb, int ib, int nblocks) {
-        return xb + (size_t) nblocks * quant_bytes + (size_t) ib * K_SCALE_SIZE;
-    }
-
-    static __dpct_inline__ sycl::half2 dm(const uint8_t * xb, int ib, int nblocks) {
-        return ((const sycl::half2 *) (xb + (size_t) nblocks * (quant_bytes + K_SCALE_SIZE)))[ib];
-    }
-
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib = ib_row + kb / (QK_K / 32);
-        const sycl::half2 scale = dm(xb, ib, nblocks);
-        fg_decode_q45_k<E, high_bits>(xb + (size_t) ib * low_bytes, high(xb, ib, nblocks), scales(xb, ib, nblocks),
-                                 (float) scale[0], (float) scale[1], kb % (QK_K / 32), a);
-    }
-
-    struct regs_lite {
-        uint8_t data[K_SCALE_SIZE + high_bytes];  // scales followed by the optional high bits
-        float   dall;
-        float   dmin;
-    };
-
-    static __dpct_inline__ regs_lite load_lite(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs_lite r;
-        fg_load_bytes<K_SCALE_SIZE>(r.data, scales(xb, ib, nblocks));
-        const sycl::half2 scale = dm(xb, ib, nblocks);
-        if constexpr (high_bits) {
-            fg_load_bytes<high_bytes>(r.data + K_SCALE_SIZE, high(xb, ib, nblocks));
-        }
-        r.dall = (float) scale[0];
-        r.dmin = (float) scale[1];
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode_qs(const regs_lite & r, const uint8_t * qs, int ib32, typename E::pair * a) {
-        fg_decode_q45_k<E, high_bits>(qs, high_bits ? r.data + K_SCALE_SIZE : nullptr, r.data, r.dall, r.dmin, ib32, a);
-    }
-
-    struct regs {
-        uint8_t   qs[low_bytes];
-        regs_lite meta;
-    };
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<low_bytes>(r.qs, xb + (size_t) ib * low_bytes);
-        r.meta = load_lite(xb, ib, nblocks);
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int ib32, typename E::pair * a) {
-        decode_qs<E>(r.meta, r.qs, ib32, a);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode_lite(const regs_lite & r, const uint8_t * __restrict__ xb, const int ib,
-                                            const int, const int ib32, typename E::pair * a) {
-        decode_qs<E>(r, xb + (size_t) ib * low_bytes, ib32, a);
-    }
-};
-
-template <> struct fg_reorder_a<block_q4_K> : fg_reorder_q45_k<block_q4_K> {};
-template <> struct fg_reorder_a<block_q5_K> : fg_reorder_q45_k<block_q5_K> {};
-
-template <> struct fg_reorder_a<block_q6_K> {
-    // Streams are [ql][qh][scales][d]; see ggml_sycl_reorder_planes() and
-    // block_q_t<GGML_TYPE_Q6_K>::get_block_offset()/get_d_offset(). The scales are stored
-    // through a uint8_t pointer but are signed, so they are read back as int8_t.
-    template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * __restrict__ xb, const int ib_row, const int nblocks,
-                                      const int kb, typename E::pair * a) {
-        const int ib   = ib_row + kb / (QK_K / 32);
-        const int ib32 = kb % (QK_K / 32);
-        const int h    = ib32 / 4;
-        const int r    = ib32 % 4;
-
-        const uint8_t * ql     = xb + (size_t) ib * (QK_K / 2);
-        const uint8_t * qh     = xb + (size_t) nblocks * (QK_K / 2) + (size_t) ib * (QK_K / 4);
-        const int8_t *  scales = (const int8_t *) (xb + (size_t) nblocks * (QK_K / 2 + QK_K / 4) +
-                                                   (size_t) ib * (QK_K / 16));
-        const float d = (float) *(const ggml_half *) (xb +
-                            (size_t) nblocks * (QK_K / 2 + QK_K / 4 + QK_K / 16) +
-                            (size_t) ib * sizeof(ggml_half));
-        fg_decode_q6_k<E>(ql + 64 * h, qh + 32 * h, scales + 8 * h + 2 * r, d, r, a);
-    }
-
-    // 18 of the 212 bytes: scales and d. ql (128 B) and qh (64 B) keep streaming.
-    struct regs_lite {
-        int8_t scales[QK_K / 16];
-        float  d;
-    };
-
-    static __dpct_inline__ regs_lite load_lite(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs_lite r;
-        fg_load_bytes<QK_K / 16>((uint8_t *) r.scales,
-                                 xb + (size_t) nblocks * (QK_K / 2 + QK_K / 4) + (size_t) ib * (QK_K / 16));
-        r.d = (float) *(const ggml_half *) (xb + (size_t) nblocks * (QK_K / 2 + QK_K / 4 + QK_K / 16) +
-                                            (size_t) ib * sizeof(ggml_half));
-        return r;
-    }
-
-    struct regs {
-        uint8_t   ql[QK_K / 2];
-        uint8_t   qh[QK_K / 4];
-        regs_lite meta;
-    };
-
-    static __dpct_inline__ regs load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        regs r;
-        fg_load_bytes<QK_K / 2>(r.ql, xb + (size_t) ib * (QK_K / 2));
-        fg_load_bytes<QK_K / 4>(r.qh, xb + (size_t) nblocks * (QK_K / 2) + (size_t) ib * (QK_K / 4));
-        r.meta = load_lite(xb, ib, nblocks);
-        return r;
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const regs & r, const int ib32, typename E::pair * a) {
-        const int h = ib32 / 4;
-        const int q = ib32 % 4;
-        fg_decode_q6_k<E>(r.ql + 64 * h, r.qh + 32 * h, r.meta.scales + 8 * h + 2 * q, r.meta.d, q, a);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode_lite(const regs_lite & r, const uint8_t * __restrict__ xb, const int ib,
-                                            const int nblocks, const int ib32, typename E::pair * a) {
-        const int       h  = ib32 / 4;
-        const int       q  = ib32 % 4;
-        const uint8_t * ql = xb + (size_t) ib * (QK_K / 2);
-        const uint8_t * qh = xb + (size_t) nblocks * (QK_K / 2) + (size_t) ib * (QK_K / 4);
-        fg_decode_q6_k<E>(ql + 64 * h, qh + 32 * h, r.scales + 8 * h + 2 * q, r.d, q, a);
-    }
-};
-
-template <typename T, typename = void> constexpr bool fg_has_regs_lite = false;
-template <typename T> constexpr bool fg_has_regs_lite<T, std::void_t<typename fg_reorder_a<T>::regs_lite>> = true;
-
-// The A-stage arms that work on whole stored blocks (the SLM staged image, the register-held block)
-// need a block to cover at least one k step. f16 and bf16 store single values, so they keep the
-// plain A stage.
-template <typename block_q_t> static constexpr bool fg_block_arms_ok() {
-    return fg_block_traits<block_q_t>::qk >= FG_BK;
+// The formats whose backend reorder (reorder_qw) writes the streams of their layout table. A reordered
+// weight of another format is declined: its reorder, if it has one (iq3_s, iq3_xxs for the mat-vec),
+// is laid out for another kernel.
+template <typename T> static constexpr bool fg_reorder_layout() {
+    return std::is_same_v<T, block_q8_0> || std::is_same_v<T, block_q2_K> || std::is_same_v<T, block_q3_K> ||
+           std::is_same_v<T, block_q4_K> || std::is_same_v<T, block_q5_K> || std::is_same_v<T, block_q6_K> ||
+           std::is_same_v<T, block_iq3_xxs> || std::is_same_v<T, block_iq3_s> || std::is_same_v<T, block_iq2_xxs> ||
+           std::is_same_v<T, block_iq2_xs> || std::is_same_v<T, block_iq2_s> || std::is_same_v<T, block_iq4_nl> ||
+           std::is_same_v<T, block_iq4_xs> || std::is_same_v<T, block_mxfp4> || std::is_same_v<T, block_q4_0> ||
+           std::is_same_v<T, block_q4_1> || std::is_same_v<T, block_q5_0> || std::is_same_v<T, block_q5_1>;
 }
-
-// Which half of a stored block the register k loop holds: the whole block (MMID_SCHED_REGS_A) or
-// only its cheap streams (MMID_SCHED_REGS_LITE_A). The walk over stored blocks is the same either
-// way, so the loop is written once and only these two calls change. decode() of the full variant
-// needs no weight pointer; it takes and ignores one so both policies read the same.
-template <typename block_q_t, bool LITE> struct fg_regs_policy;
-
-template <typename block_q_t> struct fg_regs_policy<block_q_t, false> {
-    using held = typename fg_reorder_a<block_q_t>::regs;
-
-    static __dpct_inline__ held load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        return fg_reorder_a<block_q_t>::load(xb, ib, nblocks);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const held & r, const uint8_t * __restrict__, const int, const int,
-                                       const int ib8, typename E::pair * a) {
-        fg_reorder_a<block_q_t>::template decode<E>(r, ib8, a);
-    }
-};
-
-template <typename block_q_t> struct fg_regs_policy<block_q_t, true> {
-    using held = typename fg_reorder_a<block_q_t>::regs_lite;
-
-    static __dpct_inline__ held load(const uint8_t * __restrict__ xb, const int ib, const int nblocks) {
-        return fg_reorder_a<block_q_t>::load_lite(xb, ib, nblocks);
-    }
-
-    template <typename E>
-    static __dpct_inline__ void decode(const held & r, const uint8_t * __restrict__ xb, const int ib,
-                                       const int nblocks, const int ib8, typename E::pair * a) {
-        fg_reorder_a<block_q_t>::template decode_lite<E>(r, xb, ib, nblocks, ib8, a);
-    }
-};
-
-// ---------------------------------------------------------------------------------------------
-// SLM A staging (GGML_SYCL_MMID_SCHED_SLM_A). The A gather is the L3 read this kernel is bound
-// on: a lane owns one row, so the lane-to-lane stride of every weight field is
-// blocks_per_row * field_stride, which is far wider than a cache line -- each of a format's
-// streams touches one line per lane to deliver a handful of bytes. The same line then serves the
-// 8 k steps of its superblock, but ~32 KiB of packed B streams past in between and evicts it.
-//
-// So: copy the RAW QUANTIZED bytes of one stored block of every row of the M tile into SLM,
-// cooperatively, and decode out of SLM. The lanes then cooperate on contiguous runs (one line per
-// run instead of one line per lane) and the block stays resident for all of its k steps.
-//
-// The image is laid out so the A stages above decode it UNCHANGED: the SoA image is the same
-// stream layout with the slice's block count replaced by SG_ROWS and the block index by the local
-// row, and the canonical image is simply SG_ROWS consecutive blocks. Only the base pointer and
-// its address space change, so all 13 fg_stage_a() overloads and all fg_reorder_a<>
-// specializations stay exactly as they are.
-// ---------------------------------------------------------------------------------------------
-
-// SLM one sub-group's staged image takes, padded to a dword so the next sub-group's image starts
-// dword aligned as well.
-template <typename block_q_t, int SG_ROWS> static constexpr int fg_slm_x_region() {
-    return (SG_ROWS * (int) sizeof(block_q_t) + 3) & ~3;
-}
-
-// One contiguous run, moved cooperatively by the lanes of a sub-group. This is the whole point of
-// the staging: the run is contiguous, so the lanes coalesce onto the one or two lines it spans
-// instead of taking a line each.
-template <typename T>
-static __dpct_inline__ void fg_copy_run_as(uint8_t * __restrict__ dst, const uint8_t * __restrict__ src, const int n,
-                                           const int lane) {
-    T *       d = (T *) dst;
-    const T * s = (const T *) src;
-    for (int i = lane; i < n / (int) sizeof(T); i += WARP_SIZE) {
-        d[i] = s[i];
-    }
-}
-
-// `al` is how wide an element the run may be moved in: 1, 2 or 4 bytes.
-static __dpct_inline__ void fg_copy_run(uint8_t * __restrict__ dst, const uint8_t * __restrict__ src, const int n,
-                                        const int al, const int lane) {
-    if (al >= 4) {
-        fg_copy_run_as<uint32_t>(dst, src, n, lane);
-    } else if (al >= 2) {
-        fg_copy_run_as<uint16_t>(dst, src, n, lane);
-    } else {
-        fg_copy_run_as<uint8_t>(dst, src, n, lane);
-    }
-}
-
-// Stage stored block `ib_blk` of every row of the M tile into this sub-group's SLM image.
-// `base_al` is the runtime alignment of the weight base (1, 2 or 4); every stream offset is a
-// compile-time multiple of the stream size, so that is the only runtime part of the alignment.
-// Rows past M are skipped: the decode below never reads them, exactly as it never decodes them
-// today, so their image bytes stay untouched.
-template <typename block_q_t, bool reordered, int SG_ROWS>
-static __dpct_inline__ void fg_stage_block_slm(const uint8_t * __restrict__ xb, uint8_t * __restrict__ slm,
-                                               const int blocks_per_row, const int nblocks, const int m0, const int M,
-                                               const int ib_blk, const int lane, const int base_al) {
-    if constexpr (reordered) {
-        int prefix = 0;
-#pragma unroll
-        for (int f = 0; f < fg_soa_layout<block_q_t>::nstreams; ++f) {
-            const int S = fg_soa_layout<block_q_t>::stream[f];
-            // source is xb + nblocks*prefix + ib*S, destination slm + SG_ROWS*prefix + r*S. Both
-            // stream bases are multiples of 4 whenever prefix is (SG_ROWS is at least 16), so the
-            // alignment of the run is decided by S, prefix and the weight base.
-            const int al_ct = ((S | prefix) & 3) == 0 ? 4 : (((S | prefix) & 1) == 0 ? 2 : 1);
-            const int al    = al_ct < base_al ? al_ct : base_al;
-
-            const uint8_t * gs = xb + (size_t) nblocks * prefix;
-            uint8_t *       ls = slm + SG_ROWS * prefix;
-            for (int r = 0; r < SG_ROWS; ++r) {
-                if (m0 + r >= M) {
-                    break;
-                }
-                const int ib = (m0 + r) * blocks_per_row + ib_blk;
-                fg_copy_run(ls + r * S, gs + (size_t) ib * S, S, al, lane);
-            }
-            prefix += S;
-        }
-    } else {
-        constexpr int S     = (int) sizeof(block_q_t);
-        const int     al_ct = (S & 3) == 0 ? 4 : ((S & 1) == 0 ? 2 : 1);
-        const int     al    = al_ct < base_al ? al_ct : base_al;
-        for (int r = 0; r < SG_ROWS; ++r) {
-            if (m0 + r >= M) {
-                break;
-            }
-            const int ib = (m0 + r) * blocks_per_row + ib_blk;
-            fg_copy_run(slm + r * S, xb + (size_t) ib * S, S, al, lane);
-        }
-    }
-}
-
-// Elements one image of the staged A tile takes. The kernel holds one, or two when the A stage is
-// software pipelined.
-template <int SG_ROWS> static constexpr int fg_a_image() {
-    return FG_KSPLIT * SG_ROWS * FG_BK;
-}
-
-// Where row `lrow` of a sub-group's A image starts, and where the (mt, kt) TM x TK A tile starts,
-// both in elements. Two layouts of the same elements; the image size is the same either way.
-//
-// BLK_A off: the image is row major with a row stride of FG_BK, and the matrix load of a tile is
-// given that stride. Only TK of every FG_BK elements belong to the tile, so the load is not one
-// contiguous run and IGC emits one scalar message per row: 8 a tile, 32 a k step (f16 8x16x16).
-// BLK_A on: the image holds whole tiles instead, TM * TK elements each, so an f16 8x16 tile is 256
-// contiguous bytes and loads in one message. A row is then FG_BK / TK runs of TK elements,
-// TM * TK apart, and the lane that owns the row writes it as that many runs.
-template <typename S, bool BLK_A> static constexpr int fg_a_row_off(const int lrow) {
-    if constexpr (BLK_A) {
-        return (lrow / S::TM) * (S::TM * FG_BK) + (lrow % S::TM) * S::TK;
-    }
-    return lrow * FG_BK;
-}
-
-template <typename S, bool BLK_A> static constexpr int fg_a_tile_off(const int mt, const int kt) {
-    if constexpr (BLK_A) {
-        return (mt * (FG_BK / S::TK) + kt) * (S::TM * S::TK);
-    }
-    return (mt * S::TM) * FG_BK + kt * S::TK;
-}
-
-// Rows of C a work-group holds K-split partials for at one time. The joint_matrix store and the
-// K-split reduction walk this many rows per pass, so it sets tile_c; the M tile does not, because a
-// wider M tile just runs more passes (PASSES below).
-//
-// SPLIT_C off: S::SG_ROWS = 16 rows (f16 8x16x16), so tile_c is FG_KSPLIT * 16 * 32 floats = 8 KiB,
-// two thirds of the 12 KiB a 16-row work-group asks for.
-// SPLIT_C on (GGML_SYCL_MMID_SCHED_SPLIT_C): one accumulator tile's worth of rows, TM = 8, so
-// tile_c is 4 KiB and the 16-row work-group asks for 8. The epilogue then runs twice as many of
-// exactly the passes it already runs for the wide M tiles, and each pass still sums the four K
-// splits in ascending sub-group order, so the result is bit for bit the off path's.
-template <typename S, bool SPLIT_C> static constexpr int fg_c_rows() {
-    return SPLIT_C ? S::TM : S::SG_ROWS;
-}
-
-// floats the C region of tile_c holds. The staged A image and the staged lookup table, when there
-// are any, are carved out of the tail past it, so a work-group with both off asks for exactly this.
-template <typename S, bool SPLIT_C> static constexpr int fg_tile_c_floats() {
-    return FG_KSPLIT * fg_c_rows<S, SPLIT_C>() * S::BN;
-}
-
-// ---------------------------------------------------------------------------------------------
-// SLM lookup table (GGML_SYCL_MMID_SCHED_GRID_SLM). The iq3_s decode takes 8 iq3s_grid entries per
-// k step per lane, at data-dependent indices, so the lanes diverge and IGC emits 8 stateless
-// load.ugm.d32.a64 messages and 8 64-bit address builds per step. The table is 2 KiB, so a
-// work-group can hold the whole thing in SLM: one cooperative copy at kernel entry, one barrier,
-// and the 8 gathers become load.slm.d32.a32 on a copy that stays resident.
-//
-// The cost is 2 KiB of SLM per work-group, and SLM is what limits residency here: 12 KiB today
-// (tile_a 4 KiB + tile_c 8 KiB at 16 rows) gives floor(128/12) = 10 resident work-groups, 14 KiB
-// gives 9. So this trades one tenth of the occupancy for the gather.
-//
-// Only iq3_s is wired up. The other formats with a table are iq3_xxs (iq3xxs_grid, 1 KiB),
-// iq2_xxs (iq2xxs_grid, 2 KiB), iq2_xs (iq2xs_grid, 4 KiB), iq2_s (iq2s_grid, 8 KiB) and
-// iq1_s/iq1_m (iq1s_grid_gpu, 8 KiB); the first two would take the same mechanism at the same or
-// lower SLM cost.
-// ---------------------------------------------------------------------------------------------
-
-template <typename block_q_t> struct fg_grid_traits {
-    static constexpr int dwords = 0;
-};
-
-template <> struct fg_grid_traits<block_iq3_s> {
-    static constexpr int dwords = 512;
-};
-
-static_assert(fg_grid_traits<block_iq3_s>::dwords == (int) (sizeof(iq3s_grid) / sizeof(iq3s_grid[0])),
-              "the staged copy must be the whole iq3s_grid");
-
-template <typename block_q_t, bool GRID_SLM> static constexpr int fg_slm_grid_dwords() {
-    return GRID_SLM ? fg_grid_traits<block_q_t>::dwords : 0;
-}
-
-// Copy the format's table into the tail of tile_c, past the C region and the A image region, and
-// give back the pointer the decode reads. With the bit off nothing is copied and the decode reads
-// the table where it reads it today.
-template <typename block_q_t, bool GRID_SLM, int TILE_C_FLOATS, int SLM_X_FLOATS>
-static __dpct_inline__ const uint32_t * fg_stage_grid_slm(sycl::local_accessor<float, 1> tile_c,
-                                                          const sycl::nd_item<2> & item) {
-    if constexpr (fg_slm_grid_dwords<block_q_t, GRID_SLM>() > 0) {
-        constexpr int N   = fg_grid_traits<block_q_t>::dwords;
-        uint32_t *    slm = (uint32_t *) &tile_c[TILE_C_FLOATS + SLM_X_FLOATS];
-        for (int i = item.get_local_linear_id(); i < N; i += (int) item.get_local_range(1)) {
-            slm[i] = iq3s_grid[i];
-        }
-        // written by the whole work-group, read by every lane for the rest of the kernel
-        sycl::group_barrier(item.get_group());
-        return slm;
-    } else {
-        return iq3s_grid;
-    }
-}
-
-// The A stage with the table handed in. Only iq3_s reads one, so for every other format this is
-// the call it makes today and the pointer is dropped.
-template <typename E, typename block_q_t>
-static __dpct_inline__ void fg_stage_a_grid(const block_q_t * __restrict__ xrow, const int kb, typename E::pair * a,
-                                            const uint32_t * __restrict__ grid) {
-    if constexpr (fg_grid_traits<block_q_t>::dwords > 0) {
-        fg_stage_a<E>(xrow, kb, a, grid);
-    } else {
-        (void) grid;
-        fg_stage_a<E>(xrow, kb, a);
-    }
-}
-
-template <typename E, typename block_q_t>
-static __dpct_inline__ void fg_reorder_stage_grid(const uint8_t * __restrict__ xb, const int ib_row,
-                                                  const int nblocks, const int kb, typename E::pair * a,
-                                                  const uint32_t * __restrict__ grid) {
-    if constexpr (fg_grid_traits<block_q_t>::dwords > 0) {
-        fg_reorder_a<block_q_t>::template stage<E>(xb, ib_row, nblocks, kb, a, grid);
-    } else {
-        (void) grid;
-        fg_reorder_a<block_q_t>::template stage<E>(xb, ib_row, nblocks, kb, a);
-    }
-}
-
 
 // one SG_ROWS x BN output tile: B columns [b0, b0 + BN) of packed_b go to dst columns [n0, n1),
 // n1 - n0 <= BN
-template <typename S, typename block_q_t, bool reordered, int SG_ROWS, bool STAGE_A, bool PIPELINE_A, bool REGS_A,
-          bool REGS_LITE, bool BLK_A, bool GRID_SLM, bool SPLIT_C>
+template <typename S, typename block_q_t, bool reordered>
 static void fused_dequant_gemm_tile(
     const block_q_t * __restrict__ x,
     const typename S::tsb * __restrict__ packed_b,
     float * __restrict__ dst,
     const int M, const int Npad, const int K, const int ldd,
     const int b0, const int n0, const int n1,
-    const ggml_sycl_gg_rows dst_rows,
-    const bool diag_no_a, const bool diag_no_mad,
     sycl::local_accessor<typename S::tsa, 1> tile_a,
     sycl::local_accessor<float, 1> tile_c,
-    const sycl::nd_item<2> & item) {
-    static_assert(!reordered || fg_block_traits<block_q_t>::reorder,
-                  "no reorder A stage for this weight format; the canonical decode would read garbage");
-    static_assert(SG_ROWS % S::SG == 0 && SG_ROWS % S::SG_ROWS == 0,
-                  "rows must split over the lanes, and over the S::SG_ROWS the K-split buffer holds");
-    static_assert(fg_is_tuned<S>() || (SG_ROWS == S::SG_ROWS && !STAGE_A && !PIPELINE_A && !REGS_A && !REGS_LITE &&
-                                       !BLK_A && !GRID_SLM && !SPLIT_C),
-                  "the GGML_SYCL_MMID_SCHED variants are built for the tuned combination only");
-    static_assert(!STAGE_A || S::SG == WARP_SIZE, "the SLM A staging copies in WARP_SIZE strides");
-    static_assert(!(PIPELINE_A && STAGE_A),
-                  "the pipeline wants two A images; it is not offered together with the SLM A staging");
-    static_assert(!(REGS_A && (STAGE_A || PIPELINE_A)),
-                  "the register A stage restructures the k loop itself; it is offered on its own");
-    static_assert(!REGS_A || reordered,
-                  "the register A stage is built on the reorder (SoA) load/decode split only");
-    static_assert(!(REGS_LITE && (STAGE_A || PIPELINE_A || REGS_A)),
-                  "the partial register A stage walks stored blocks itself; it is offered on its own");
-    static_assert(!REGS_LITE || (reordered && fg_has_regs_lite<block_q_t>),
-                  "the partial register A stage needs the reorder (SoA) load_lite/decode_lite split");
-    static_assert(!(BLK_A && (REGS_A || REGS_LITE)),
-                  "the register A stages already hold a block; the tiled A image is not offered with them");
-    static_assert(!GRID_SLM || fg_grid_traits<block_q_t>::dwords > 0,
-                  "this weight format reads no lookup table, so there is nothing to stage for it");
-    static_assert(!(GRID_SLM && (REGS_A || REGS_LITE)),
-                  "the register A stages decode through their own path, which still reads the global table");
-    if constexpr (fg_built<S::SG>()) {
+    const sycl::nd_item<2> & item, ggml_sycl_grouped_gemm_rows dst_rows = {}) {
+    if constexpr (xmx_built<S::SG>()) {
         using EA = typename S::EA;
         using TA = typename S::ta;
         using TB = typename S::tb;
-        using pair_t = typename EA::pair;
-        // M tiles kept in registers, rows one lane stages, and store passes through tile_c
-        constexpr int MT            = SG_ROWS / S::TM;
-        constexpr int NT            = S::NT;
-        constexpr int RPL           = SG_ROWS / S::SG;
-        constexpr int C_ROWS        = fg_c_rows<S, SPLIT_C>();
-        constexpr int MT_PASS       = C_ROWS / S::TM;
-        constexpr int PASSES        = SG_ROWS / C_ROWS;
-        constexpr int TILE_C_FLOATS = fg_tile_c_floats<S, SPLIT_C>();
-        static_assert(C_ROWS % S::TM == 0 && SG_ROWS % C_ROWS == 0,
-                      "a C pass must be a whole number of accumulator tiles, and the M tile a whole number of C passes");
-        static_assert(MT_PASS * PASSES == MT, "every accumulator tile must be stored by exactly one pass");
-
         const auto sg     = ggml_sycl_xmx::sub_group_of<S::SG>(item);
         const int  sg_id  = sg.get_group_id()[0];
         const int  lane   = sg.get_local_id()[0];
-        const int  m0     = item.get_group(1) * SG_ROWS;
+        const int  m0     = item.get_group(1) * S::SG_ROWS;
         const int  nstep  = K / FG_BK;
-        const int  a_base = sg_id * SG_ROWS * FG_BK;
-        const int  c_base = sg_id * C_ROWS * S::BN;
+        const int  a_base = sg_id * S::SG_ROWS * FG_BK;
+        const int  c_base = sg_id * S::SG_ROWS * S::BN;
 
-        mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, S::TM, S::TN> acc[MT][NT];
+        mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, S::TM, S::TN> acc[S::MT][S::NT];
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
+        for (int mt = 0; mt < S::MT; ++mt) {
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
+            for (int nt = 0; nt < S::NT; ++nt) {
                 mx::joint_matrix_fill(sg, acc[mt][nt], 0.0f);
             }
         }
 
-        // reorder offsets are relative to the slice, so nblocks counts this slice only
-        const int blocks_per_row = K / fg_block_traits<block_q_t>::qk;
-        const int nblocks        = M * blocks_per_row;
-
-        // a lane owns rows lane, lane + SG, ... of the tile; tile_a row r is global row m0 + r.
-        // With the pipeline on tile_a holds two images of the tile and a[b] points into image b.
-        bool              row_ok[RPL];
-        const block_q_t * xrow[RPL];
-        int               ib_row[RPL];
-        pair_t *          a[2][RPL];
+        // lane decodes rows lane, lane + SG, ... of the sub-group's SG_ROWS
+        constexpr int KPB =
+            fg_plain_type<block_q_t>() ? 1 : fg_block_traits<block_q_t>::qk / FG_BK;  // k steps per block
+        const size_t          bpr     = K / fg_block_traits<block_q_t>::qk;
+        const size_t          nblocks = (size_t) M * bpr;
+        size_t                row_blk[S::RPL];
+        bool                  row_ok[S::RPL];
+        typename EA::pair *   a[S::RPL];
 #pragma unroll
-        for (int rr = 0; rr < RPL; ++rr) {
-            const int lrow  = rr * S::SG + lane;
-            const int row   = m0 + lrow;
-            const int row_a = row < M ? row : 0;
-            row_ok[rr]      = row < M;
-            xrow[rr]        = x + (size_t) row_a * blocks_per_row;
-            ib_row[rr]      = row_a * blocks_per_row;
-            a[0][rr]        = (pair_t *) &tile_a[a_base + fg_a_row_off<S, BLK_A>(lrow)];
-            if constexpr (PIPELINE_A) {
-                a[1][rr] = (pair_t *) &tile_a[fg_a_image<SG_ROWS>() + a_base + fg_a_row_off<S, BLK_A>(lrow)];
-            }
+        for (int r = 0; r < S::RPL; ++r) {
+            const int row = m0 + r * S::SG + lane;
+            row_ok[r]  = row < M;
+            row_blk[r] = (size_t) (row_ok[r] ? row : 0) * bpr;
+            a[r]       = (typename EA::pair *) &tile_a[a_base + (r * S::SG + lane) * FG_BK];
         }
 
         const auto b_ptr = sycl::address_space_cast<sycl::access::address_space::global_space,
                                                     sycl::access::decorated::no>(packed_b);
         const int b_stride = Npad * S::VNNI;
 
-        // SLM A staging. The image lives in the tail of tile_c, past the TILE_C_FLOATS floats the
-        // epilogue uses: a second local_accessor would be a second SLM allocation, and this way the
-        // work-group asks for exactly today's SLM whenever STAGE_A is off. tile_c is float typed, so
-        // the image base is dword aligned, and the epilogue never reaches past TILE_C_FLOATS.
-        constexpr int KPB          = (STAGE_A || REGS_A || REGS_LITE) ? fg_block_traits<block_q_t>::qk / FG_BK : 1;  // k steps per stored block
-        constexpr int SLM_X_REGION = fg_slm_x_region<block_q_t, SG_ROWS>();
-        static_assert(!STAGE_A || alignof(block_q_t) <= 4,
-                      "the staged image is dword aligned, so a block of this format must not need more");
-        uint8_t * slm_x   = nullptr;
-        int       base_al = 0;
-        if constexpr (STAGE_A) {
-            slm_x = (uint8_t *) &tile_c[TILE_C_FLOATS + sg_id * (SLM_X_REGION / 4)];
-            // the weight base is the only runtime part of the run alignment: every stream offset is a
-            // compile-time multiple of its stream size
-            base_al = (((uintptr_t) x) & 3) == 0 ? 4 : ((((uintptr_t) x) & 1) == 0 ? 2 : 1);
-        }
-        (void) slm_x;
-        (void) base_al;
-
-        // The format's lookup table, copied into SLM once per work-group and read by every k step of
-        // every lane after it. It sits past the staged A image, which is itself past the C region, so
-        // with both bits off the work-group's SLM request is exactly today's.
-        constexpr int    SLM_X_FLOATS = STAGE_A ? FG_KSPLIT * (SLM_X_REGION / 4) : 0;
-        const uint32_t * grid = fg_stage_grid_slm<block_q_t, GRID_SLM, TILE_C_FLOATS, SLM_X_FLOATS>(tile_c, item);
-        (void) grid;
-
-        // The two halves of a k step. Split so the pipelined loop below can put the MADs of one step
-        // between the staging of the next step and the barrier that publishes it.
-        auto stage_a = [&](pair_t * const * ad, const int kb) {
-            if (diag_no_a) { return; }
+        const int kb_begin = (sg_id * nstep) / FG_KSPLIT;
+        const int kb_end   = ((sg_id + 1) * nstep) / FG_KSPLIT;
+        for (int kb = kb_begin; kb < kb_end; ++kb) {
 #pragma unroll
-            for (int rr = 0; rr < RPL; ++rr) {
-                // With the tiled image a row is not one run of tile_a, so the decode writes a private
-                // buffer (FG_BK elements, one row live at a time) and the runs are stored below. The
-                // decode itself is untouched, and with BLK_A off `out` is ad[rr] as before.
-                pair_t   priv[BLK_A ? FG_BK / 2 : 1];
-                pair_t * out = BLK_A ? priv : ad[rr];
-                if (row_ok[rr]) {
-                    if constexpr (STAGE_A) {
-                        // the image is a slice of SG_ROWS blocks, one per row of the M tile, so the
-                        // A stage reads it with the local row as its block index and the step inside
-                        // the stored block as its k step
-                        const int lrow = rr * S::SG + lane;
-                        if constexpr (reordered) {
-                            fg_reorder_stage_grid<EA, block_q_t>(slm_x, lrow, SG_ROWS, kb % KPB, out, grid);
-                        } else {
-                            fg_stage_a_grid<EA, block_q_t>((const block_q_t *) slm_x + lrow, kb % KPB, out, grid);
-                        }
+            for (int r = 0; r < S::RPL; ++r) {
+                if (row_ok[r]) {
+                    if constexpr (fg_plain_type<block_q_t>()) {
+                        fg_stage_plain<EA>(x + row_blk[r], kb, a[r]);
                     } else if constexpr (reordered) {
-                        fg_reorder_stage_grid<EA, block_q_t>((const uint8_t *) x, ib_row[rr], nblocks, kb, out, grid);
+                        fg_a<block_q_t>::template stage<EA>(
+                            fg_at<block_q_t, true>{ (const uint8_t *) x, nblocks, row_blk[r] + kb / KPB }, kb % KPB,
+                            a[r]);
                     } else {
-                        fg_stage_a_grid<EA, block_q_t>(xrow[rr], kb, out, grid);
+                        fg_a<block_q_t>::template stage<EA>(
+                            fg_at<block_q_t, false>{ (const uint8_t *) (x + row_blk[r] + kb / KPB) }, kb % KPB, a[r]);
                     }
                 } else {
 #pragma unroll
                     for (int j = 0; j < FG_BK / 2; ++j) {
-                        out[j] = EA::make(0.0f, 0.0f);
-                    }
-                }
-                if constexpr (BLK_A) {
-#pragma unroll
-                    for (int kt = 0; kt < FG_BK / S::TK; ++kt) {
-#pragma unroll
-                        for (int j = 0; j < S::TK / 2; ++j) {
-                            ad[rr][kt * (S::TM * S::TK / 2) + j] = priv[kt * (S::TK / 2) + j];
-                        }
+                        a[r][j] = EA::make(0.0f, 0.0f);
                     }
                 }
             }
-        };
+            ggml_sycl_xmx::group_barrier(sg);
 
-        auto mad_a = [&](const int abase, const int kb) {
-            if (diag_no_mad) { return; }
 #pragma unroll
             for (int kt = 0; kt < FG_BK / S::TK; ++kt) {
                 const int kq0 = (kb * FG_BK + kt * S::TK) / S::VNNI;
-                mx::joint_matrix<sycl::sub_group, TB, mx::use::b, S::TK, S::TN, S::b_layout> sub_b[NT];
+                mx::joint_matrix<sycl::sub_group, TB, mx::use::b, S::TK, S::TN, S::b_layout> sub_b[S::NT];
 #pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
+                for (int nt = 0; nt < S::NT; ++nt) {
                     mx::joint_matrix_load(sg, sub_b[nt], b_ptr + (size_t) kq0 * b_stride + (b0 + nt * S::TN) * S::VNNI, b_stride);
                 }
 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
+                for (int mt = 0; mt < S::MT; ++mt) {
                     mx::joint_matrix<sycl::sub_group, TA, mx::use::a, S::TM, S::TK, mx::layout::row_major> sub_a;
                     mx::joint_matrix_load(sg, sub_a,
-                        tile_a.template get_multi_ptr<sycl::access::decorated::no>() + abase + fg_a_tile_off<S, BLK_A>(mt, kt),
-                        BLK_A ? S::TK : FG_BK);
+                        tile_a.template get_multi_ptr<sycl::access::decorated::no>() + a_base + (mt * S::TM) * FG_BK + kt * S::TK,
+                        FG_BK);
 #pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) {
+                    for (int nt = 0; nt < S::NT; ++nt) {
                         mx::joint_matrix_mad(sg, acc[mt][nt], sub_a, sub_b[nt], acc[mt][nt]);
                     }
                 }
             }
-        };
-
-        const int kb_begin = (sg_id * nstep) / FG_KSPLIT;
-        const int kb_end   = ((sg_id + 1) * nstep) / FG_KSPLIT;
-        if constexpr (REGS_A || REGS_LITE) {
-            // One stored block serves KPB k steps, so walk stored blocks and hold the block in
-            // registers over its sub-blocks: the format's streams are read once per block instead of
-            // once per k step, and nothing else about a k step changes. tile_a still holds one k step.
-            // REGS_LITE holds only the cheap streams and lets decode() re-read the wide ones from
-            // global memory, so the two differ in what load() takes, not in the walk.
-            //
-            // kb_begin and kb_end come from sg_id alone, so the whole walk is sub-group uniform, but
-            // they are not multiples of KPB -- with nstep 80 and FG_KSPLIT 4 they are 20, 40 and 60.
-            // The first and the last stored block of a range are therefore partial, which is why the
-            // sub-block loop is a full unroll over the block with the k steps outside the range
-            // masked off rather than a loop from a runtime first to a runtime last sub-block. The
-            // unroll is also what keeps the sub-block index a constant, so the block stays in
-            // registers instead of being addressed indirectly.
-            using pol = fg_regs_policy<block_q_t, REGS_LITE>;
-            typename pol::held blk[RPL];
-            const int ib_begin = kb_begin / KPB;
-            const int ib_end   = kb_begin < kb_end ? (kb_end + KPB - 1) / KPB : ib_begin;
-            for (int ib = ib_begin; ib < ib_end; ++ib) {
-#pragma unroll
-                for (int rr = 0; rr < RPL; ++rr) {
-                    if (row_ok[rr]) {
-                        blk[rr] = pol::load((const uint8_t *) x, ib_row[rr] + ib, nblocks);
-                    }
-                }
-#pragma unroll
-                for (int ib8 = 0; ib8 < KPB; ++ib8) {
-                    const int kb = ib * KPB + ib8;
-                    if (kb >= kb_begin && kb < kb_end) {
-#pragma unroll
-                        for (int rr = 0; rr < RPL; ++rr) {
-                            if (row_ok[rr]) {
-                                pol::template decode<EA>(blk[rr], (const uint8_t *) x, ib_row[rr] + ib, nblocks, ib8, a[0][rr]);
-                            } else {
-#pragma unroll
-                                for (int j = 0; j < FG_BK / 2; ++j) {
-                                    a[0][rr][j] = EA::make(0.0f, 0.0f);
-                                }
-                            }
-                        }
-                        ggml_sycl_xmx::group_barrier(sg);
-                        mad_a(a_base, kb);
-                        // the next k step overwrites tile_a
-                        ggml_sycl_xmx::group_barrier(sg);
-                    }
-                }
-            }
-        } else if constexpr (PIPELINE_A) {
-            // The A of step kb + 1 is staged into the other image while the MADs of step kb read the
-            // current one, so a staging load is no longer followed by a barrier that the matrix load
-            // waiting on it must cross. One barrier per step instead of two: the barrier before the
-            // MADs of a step both publishes the image the previous step staged, and holds the staging
-            // of the next step off the image the previous step's MADs read. kb_begin and kb_end come
-            // from sg_id alone, so every branch here is sub-group uniform.
-            // Unrolled by two, which keeps the two image bases a compile-time distance apart.
-            if (kb_begin < kb_end) {
-                stage_a(a[0], kb_begin);
-            }
-            int kb = kb_begin;
-            for (; kb + 1 < kb_end; kb += 2) {
-                ggml_sycl_xmx::group_barrier(sg);
-                stage_a(a[1], kb + 1);
-                mad_a(a_base, kb);
-                ggml_sycl_xmx::group_barrier(sg);
-                if (kb + 2 < kb_end) {
-                    stage_a(a[0], kb + 2);
-                }
-                mad_a(a_base + fg_a_image<SG_ROWS>(), kb + 1);
-            }
-            if (kb < kb_end) {
-                ggml_sycl_xmx::group_barrier(sg);
-                mad_a(a_base, kb);
-            }
-        } else {
-            for (int kb = kb_begin; kb < kb_end; ++kb) {
-                if constexpr (STAGE_A) {
-                    // kb is sub-group uniform, so either every lane of the sub-group reaches the
-                    // barrier below or none does. The image this overwrites was last read before the
-                    // barrier that closes the previous k step, so the copy cannot outrun a decode
-                    // still reading it.
-                    if (kb == kb_begin || kb % KPB == 0) {
-                        fg_stage_block_slm<block_q_t, reordered, SG_ROWS>((const uint8_t *) x, slm_x, blocks_per_row,
-                                                                          nblocks, m0, M, kb / KPB, lane, base_al);
-                        // written by the whole sub-group, read below by every lane
-                        ggml_sycl_xmx::group_barrier(sg);
-                    }
-                }
-                stage_a(a[0], kb);
-                ggml_sycl_xmx::group_barrier(sg);
-                mad_a(a_base, kb);
-                // the next step overwrites tile_a
-                ggml_sycl_xmx::group_barrier(sg);
-            }
+            // the next step overwrites tile_a
+            ggml_sycl_xmx::group_barrier(sg);
         }
 
-        // tile_c holds C_ROWS rows per sub-group, so a wider M tile -- or, under SPLIT_C, a narrower
-        // C region -- stores and reduces in passes. Every pass reduces the FG_KSPLIT partials of its
-        // own rows in ascending sub-group (ascending K) order, which is the order regardless of how the
-        // rows are split over passes, so PASSES does not change the arithmetic.
 #pragma unroll
-        for (int p = 0; p < PASSES; ++p) {
-            if (p > 0) {
-                // the previous pass still reads tile_c
-                sycl::group_barrier(item.get_group());
+        for (int mt = 0; mt < S::MT; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < S::NT; ++nt) {
+                mx::joint_matrix_store(sg, acc[mt][nt],
+                    tile_c.template get_multi_ptr<sycl::access::decorated::no>() + c_base + (mt * S::TM) * S::BN + nt * S::TN,
+                    S::BN, mx::layout::row_major);
             }
-#pragma unroll
-            for (int mt = 0; mt < MT_PASS; ++mt) {
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
-                    mx::joint_matrix_store(sg, acc[p * MT_PASS + mt][nt],
-                        tile_c.template get_multi_ptr<sycl::access::decorated::no>() + c_base + (mt * S::TM) * S::BN + nt * S::TN,
-                        S::BN, mx::layout::row_major);
-                }
-            }
-            sycl::group_barrier(item.get_group());
+        }
+        sycl::group_barrier(item.get_group());
 
-            // sum the K splits; consecutive lanes write consecutive rows of one dst column
-            for (int idx = item.get_local_linear_id(); idx < C_ROWS * S::BN; idx += S::WG_SIZE) {
-                const int r = idx % C_ROWS;
-                const int c = idx / C_ROWS;
-                const int m = m0 + p * C_ROWS + r;
-                const int n = n0 + c;
-                if (m < M && n < n1) {
-                    float sum = 0.0f;
+        // sum the K splits; consecutive lanes write consecutive rows of one dst column
+        for (int idx = item.get_local_linear_id(); idx < S::SG_ROWS * S::BN; idx += S::WG_SIZE) {
+            const int r = idx % S::SG_ROWS;
+            const int c = idx / S::SG_ROWS;
+            const int m = m0 + r;
+            const int n = n0 + c;
+            if (m < M && n < n1) {
+                float sum = 0.0f;
 #pragma unroll
-                    for (int s = 0; s < FG_KSPLIT; ++s) {
-                        sum += tile_c[s * C_ROWS * S::BN + r * S::BN + c];
-                    }
-                    if (dst_rows.map && dst_rows.w) {
-                        // grouped and reduced: the routing weight times the row, summed over the slots
-                        const mmid_row_mapping rm = dst_rows.map[n];
-                        const float wt = *(const float *) (dst_rows.w + rm.i1 * dst_rows.w_nb1 + rm.i2 * dst_rows.w_nb2);
-                        sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                         sycl::access::address_space::global_space>
-                            acc(((float *) (dst_rows.base + rm.i2 * dst_rows.nb2))[m]);
-                        acc.fetch_add(sum * wt);
-                    } else if (dst_rows.map) {
-                        // grouped: routed row n goes straight to its place in the MUL_MAT_ID dst
-                        const mmid_row_mapping rm = dst_rows.map[n];
-                        ((float *) (dst_rows.base + (rm.i1 % dst_rows.ne1) * dst_rows.nb1 + rm.i2 * dst_rows.nb2))[m] = sum;
-                    } else {
-                        dst[(size_t) n * ldd + m] = sum;
-                    }
+                for (int s = 0; s < FG_KSPLIT; ++s) {
+                    sum += tile_c[s * S::SG_ROWS * S::BN + r * S::BN + c];
+                }
+                if (dst_rows.map) {
+                    const mmid_row_mapping row = dst_rows.map[n];
+                    float * out = (float *) (dst_rows.base + (row.i1 % dst_rows.ne1) * dst_rows.nb1 + row.i2 * dst_rows.nb2);
+                    out[m] = sum;
+                } else {
+                    dst[(size_t) n * ldd + m] = sum;
                 }
             }
         }
     }
 }
 
-template <typename S, typename block_q_t, bool reordered>
+template <typename S, typename block_q_t, bool reordered = false>
 static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb * packed, float * dst, const int M,
                                       const int N, const int Npad, const int K, const int ldd,
                                       const int64_t groups_n, const int64_t groups_m, dpct::queue_ptr stream) {
@@ -2065,233 +859,70 @@ static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb *
             sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * S::WG_SIZE), sycl::range<2>(1, S::WG_SIZE)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(ggml_sycl_xmx::hw_sub_group_size(S::SG))]] {
                 const int n0 = item.get_group(0) * S::BN;
-                // the plain path has at most two column groups, so its B re-read is already small: it keeps
-                // the narrow M tile and the tuned variants are instantiated for the grouped path only
-                fused_dequant_gemm_tile<S, block_q_t, reordered, S::SG_ROWS, false, false, false, false, false, false,
-                                        false>((const block_q_t *) src0, packed, dst, M, Npad, K, ldd, n0, n0, N,
-                                               ggml_sycl_gg_rows{}, false, false, tile_a, tile_c, item);
+                fused_dequant_gemm_tile<S, block_q_t, reordered>((const block_q_t *) src0, packed, dst, M, Npad, K,
+                                                      ldd, n0, n0, N, tile_a, tile_c, item);
             });
     });
 }
 
-// A kernel functor instead of a lambda, so the GRF size can ride along as a kernel property:
-// get(properties_tag) is the way to attach one that handler::parallel_for does not deprecate.
-// With GRF256 clear the list is empty, which is the same kernel the lambda produced.
-// grouped: work-group (t, mt) is tile t of the schedule. Its B columns sit at t * BN in the
-// slotted packed-B layout, or at the tile's own first row in the tight one.
-template <typename S, typename block_q_t, bool reordered, int SG_ROWS, bool GRF256, bool STAGE_A, bool PIPELINE_A,
-          bool REGS_A, bool REGS_LITE, bool BLK_A, bool GRID_SLM, bool SPLIT_C>
-struct grouped_dequant_gemm_kernel {
-    const char *                             src0_dd;
-    size_t                                   expert_stride;
-    const ggml_sycl_gg_tile *                tiles;
-    const typename S::tsb *                  packed;
-    float *                                  dst;
-    int                                      M;
-    int                                      Npad;
-    int                                      K;
-    bool                                     tight;
-    ggml_sycl_gg_rows                        dst_rows;
-    bool                                     diag_no_a;
-    bool                                     diag_no_mad;
-    sycl::local_accessor<typename S::tsa, 1> tile_a;
-    sycl::local_accessor<float, 1>           tile_c;
-
-    [[sycl::reqd_sub_group_size(ggml_sycl_xmx::hw_sub_group_size(S::SG))]]
-    void operator()(sycl::nd_item<2> item) const {
-        const int               t    = item.get_group(0);
-        const ggml_sycl_gg_tile tile = tiles[t];
-        // a device-built schedule is launched on its upper bound, so the tail tiles are empty.
-        // The whole work-group reads the same tile, so this returns before any barrier.
-        if (tile.n1 <= tile.n0) {
+// grouped: work-group (t, mt) is tile t of the schedule; its B columns sit at t * BN
+template <typename S, typename block_q_t, bool reordered>
+static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t expert_stride,
+                                        const ggml_sycl_grouped_gemm_tile * tiles_ptr, const typename S::tsb * packed,
+                                        float * dst, const int M, const int Npad, const int K, const int64_t n_tiles,
+                                        const int64_t groups_m, dpct::queue_ptr stream,
+                                        ggml_sycl_grouped_gemm_rows dst_rows = {}) {
+    if constexpr (fg_esimd_combo<S>() && ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+        // the register-operand ESIMD kernel, either weight layout: no SLM A image (GGML_SYCL_MMID_ESIMD)
+        if (ggml_sycl_grouped_gemm_esimd_enabled() &&
+            ggml_sycl_grouped_gemm_esimd<block_q_t, typename S::tsb, S::SG>(src0_dd, expert_stride, tiles_ptr, packed,
+                                                                            dst, M, Npad, K, dst_rows, reordered,
+                                                                            n_tiles, stream)) {
             return;
         }
-        // group-uniform: every work-item of the group takes the same branch
-        const int         b0 = tight ? tile.n0 : t * S::BN;
-        const block_q_t * x  = (const block_q_t *) (src0_dd + (size_t) tile.expert * expert_stride);
-        fused_dequant_gemm_tile<S, block_q_t, reordered, SG_ROWS, STAGE_A, PIPELINE_A, REGS_A, REGS_LITE, BLK_A,
-                                GRID_SLM, SPLIT_C>(x, packed, dst, M, Npad, K, M, b0, tile.n0, tile.n1, dst_rows,
-                                                   diag_no_a, diag_no_mad, tile_a, tile_c, item);
     }
-
-    auto get(syclexp::properties_tag) const {
-        if constexpr (GRF256) {
-            return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
-        } else {
-            return syclexp::properties{};
-        }
-    }
-};
-
-// tile_a grows with the M tile; tile_c does not, because the store and the K-split reduction
-// walk fg_c_rows<S, SPLIT_C>() rows at a time. For the tuned f16 combination tile_a is
-// FG_KSPLIT * SG_ROWS * FG_BK halves and tile_c is fg_tile_c_floats<S, SPLIT_C>() floats, so with
-// SPLIT_C off: 16 rows: 4 + 8 KiB. 32 rows: 8 + 8 KiB. 64 rows: 16 + 8 = 24 KiB, still well inside
-// the 128 KiB a work-group may ask for. With SPLIT_C on tile_c is 4 KiB throughout: 8, 12 and 20 KiB.
-//
-// STAGE_A adds one staged block per row per sub-group to the tail of tile_c, which is
-// FG_KSPLIT * SG_ROWS * sizeof(block_q_t) bytes: for iq3_s (110 B a superblock) that is 6.9 KiB
-// at 16 rows and 13.8 KiB at 32, taking the work-group to 18.9 and 29.8 KiB. With the bit off the
-// expression below is the C region exactly, so the off path's SLM request does not move at all.
-//
-// PIPELINE_A asks for a second image of tile_a instead: 16 KiB at 16 rows and 24 KiB at 32, which
-// is what the 32-row and the 64-row tile already ask for today.
-//
-// REGS_A asks for no shared local memory at all: it keeps the stored block in registers, so the
-// work-group's request is today's and the cost is register pressure instead. REGS_LITE is the
-// same trade for a few of the block's bytes instead of all of them.
-//
-// GRID_SLM adds the format's lookup table, once per work-group, to the same tail: 2 KiB for
-// iq3_s, which takes the 16-row tile from 12 to 14 KiB and its resident work-groups from
-// floor(128/12) = 10 to floor(128/14) = 9. Not free, and not per row or per sub-group.
-//
-// SPLIT_C goes the other way and is why it matters: with the A-tile load reblocked (BLK_A) the MAD
-// phase is no longer message bound, and what limits this kernel is how many work-groups fit on an
-// Xe-core, which SLM sets. The work-group is 64 work-items at SIMD16, so it is 4 of an Xe-core's 64
-// thread slots and 16 resident work-groups is full occupancy. 12 KiB gives floor(128/12) = 10
-// work-groups, 40 threads; halving tile_c to 4 KiB gives 8 KiB total, 16 work-groups and all 64.
-template <typename S, typename block_q_t, bool reordered, int SG_ROWS, bool GRF256, bool STAGE_A, bool PIPELINE_A,
-          bool REGS_A, bool REGS_LITE, bool BLK_A, bool GRID_SLM, bool SPLIT_C>
-static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t expert_stride,
-                                        const ggml_sycl_gg_tile * tiles_ptr, const typename S::tsb * packed, float * dst,
-                                        const int M, const int Npad, const int K, const bool tight,
-                                        const ggml_sycl_gg_rows dst_rows,
-                                        const bool diag_no_a, const bool diag_no_mad,
-                                        const int64_t n_tiles, const int64_t groups_m, dpct::queue_ptr stream) {
-    constexpr int slm_x_floats = STAGE_A ? FG_KSPLIT * (fg_slm_x_region<block_q_t, SG_ROWS>() / 4) : 0;
-    constexpr int grid_floats  = fg_slm_grid_dwords<block_q_t, GRID_SLM>();
-    constexpr int a_images     = PIPELINE_A ? 2 : 1;
     stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<typename S::tsa, 1> tile_a(a_images * fg_a_image<SG_ROWS>(), cgh);
-        sycl::local_accessor<float, 1> tile_c(fg_tile_c_floats<S, SPLIT_C>() + slm_x_floats + grid_floats, cgh);
+        sycl::local_accessor<typename S::tsa, 1> tile_a(FG_KSPLIT * S::SG_ROWS * FG_BK, cgh);
+        sycl::local_accessor<float, 1>          tile_c(FG_KSPLIT * S::SG_ROWS * S::BN, cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(n_tiles, groups_m * S::WG_SIZE), sycl::range<2>(1, S::WG_SIZE)),
-            grouped_dequant_gemm_kernel<S, block_q_t, reordered, SG_ROWS, GRF256, STAGE_A, PIPELINE_A, REGS_A,
-                                        REGS_LITE, BLK_A, GRID_SLM, SPLIT_C>{
-                src0_dd, expert_stride, tiles_ptr, packed, dst, M, Npad, K, tight, dst_rows, diag_no_a, diag_no_mad,
-                tile_a, tile_c });
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(ggml_sycl_xmx::hw_sub_group_size(S::SG))]] {
+                const int                         t    = item.get_group(0);
+                const ggml_sycl_grouped_gemm_tile tile = tiles_ptr[t];
+                if (tile.n0 == tile.n1) {
+                    return;
+                }
+                const block_q_t *       x    = (const block_q_t *) (src0_dd + (size_t) tile.expert * expert_stride);
+                fused_dequant_gemm_tile<S, block_q_t, reordered>(x, packed, dst, M, Npad, K, M, t * S::BN, tile.n0,
+                                                                 tile.n1, tile_a, tile_c, item, dst_rows);
+            });
     });
 }
 
-// k values one work-item of the wide B pack moves: one 64 B line of f32
-static constexpr int FG_PACK_K = 16;
-
-// src1 f32 rows -> packed [K/V][Npad][V]. The column runs fastest so a sub-group writes one
-// contiguous run. Row n of B is read through y: in place through the route map when y.map is set,
-// else at y.base + r * y.nb1 (a gathered copy).
-//
-// Two layouts, selected by `tight`:
-//  - slotted (the original): tile t owns columns [t*BN, (t+1)*BN) and holds its rows [n0, n1)
-//    there, zero past n1. Every tile base is BN-aligned, but a tile with one routed row still costs
-//    a full BN-wide slot.
-//  - tight: column n is simply row n. Tiles cover disjoint row ranges, so a tile can read its BN
-//    columns from its own first row; the columns it reads past n1 belong to the next expert and are
-//    real data, which is harmless because the GEMM masks its store by n1. Costs one column per
-//    routed row instead of one per tile slot, at the price of an unaligned B base.
-//
-// Two widths: the narrow pack moves V values per work-item, the wide one FG_PACK_K values of one
-// row, read as two aligned 32 B vectors, so the tile and route lookups and the index math run once
-// per 64 B instead of once per 8 B. The wide one needs every row 32 B aligned. Same packed values.
-// Slotted layout: the columns of an empty tile are not written by the wide pack. The GEMM returns
-// before it reads them, and only the device schedule has empty tiles (its launch bound).
-template <typename E, int BN, bool SWIGLU = false>
-static void grouped_gemm_pack_b(const ggml_sycl_gg_rows & y, typename E::store * packed, const ggml_sycl_gg_tile * tiles,
-                                int Npad, int K, int total_rows, bool tight, dpct::queue_ptr stream) {
-    using tsb = typename E::store;
-
-    constexpr int            V    = fg_vnni<tsb>;
-    const char *             base = y.base;
-    const mmid_row_mapping * map  = y.map;
-    // slots are int32 and not negative, so inside the exact range of fastmodulo
-    const sycl::uint3        ne1  = map ? init_fastdiv_values(y.ne1) : sycl::uint3(0, 0, 1);
-    const size_t             nb1  = y.nb1;
-    const size_t             nb2  = y.nb2;
-    // which B row column n holds, and whether it holds one; false also for an empty tile
-    auto col_row = [=](const int n, int & row) {
-        if (tight) {
-            row = n;
-            return n < total_rows;
-        }
-        const ggml_sycl_gg_tile tile = tiles[n / BN];
-        row = tile.n0 + n % BN;
-        return row < tile.n1;
-    };
-    auto row_ptr = [=](const int row) {
-        if (map) {
-            const mmid_row_mapping rm = map[row];
-            return (const float *) (base + (size_t) fastmodulo(rm.i1, ne1) * nb1 + rm.i2 * nb2);
-        }
-        return (const float *) (base + (size_t) row * nb1);
-    };
-    // Each row must start on a 32-byte boundary for the two vector loads.
-    const bool wide = !(g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_PACKB_NARROW) &&
-                      K % FG_PACK_K == 0 && ((uintptr_t) base | nb1 | nb2) % (8 * sizeof(float)) == 0;
-    if (wide) {
-        const int kgroups = K / FG_PACK_K;
-        const int wg_k    = kgroups % 4 == 0 ? 4 : (kgroups % 2 == 0 ? 2 : 1);
-        GGML_ASSERT(Npad % BN == 0);
-        using vec8 = sycl::vec<float, 8>;
-        stream->parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(kgroups, Npad), sycl::range<2>(wg_k, BN)), [=](sycl::nd_item<2> it) {
-                const int kg = it.get_global_id(0);
-                const int n  = it.get_global_id(1);
-                if (!tight && tiles[n / BN].n1 <= tiles[n / BN].n0) {
-                    return;
-                }
-                int        row;
-                const bool in = col_row(n, row);
-                vec8       lo(0.0f);
-                vec8       hi(0.0f);
-                if (in) {
-                    const vec8 * src = (const vec8 *) (row_ptr(row) + kg * FG_PACK_K);
-                    lo = src[0];
-                    hi = src[1];
-                    if constexpr (SWIGLU) {
-                        const vec8 * up = (const vec8 *) (row_ptr(row) + K + kg * FG_PACK_K);
-                        const vec8 up_lo = up[0];
-                        const vec8 up_hi = up[1];
-#pragma unroll
-                        for (int j = 0; j < FG_PACK_K / 2; ++j) {
-                            lo[j] = (lo[j] / (1.0f + sycl::exp(-lo[j]))) * up_lo[j];
-                            hi[j] = (hi[j] / (1.0f + sycl::exp(-hi[j]))) * up_hi[j];
-                        }
-                    }
-                }
-                tsb * out = packed + ((size_t) kg * (FG_PACK_K / V) * Npad + n) * V;
-#pragma unroll
-                for (int j = 0; j < FG_PACK_K / 2; ++j) {
-                    const float v = lo[j];
-                    out[(size_t) (j / V) * Npad * V + j % V] = E::cvt(v);
-                }
-#pragma unroll
-                for (int j = 0; j < FG_PACK_K / 2; ++j) {
-                    const float v = hi[j];
-                    const int   k = FG_PACK_K / 2 + j;
-                    out[(size_t) (k / V) * Npad * V + k % V] = E::cvt(v);
-                }
-            });
-        return;
-    }
-    const int kqs = K / V;
+// src1 f32 rows -> packed [K/V][n_tiles*BN][V], tile t holds its rows [n0, n1) at columns t*BN..,
+// zero past n1. The column runs fastest so a sub-group writes one contiguous run.
+template <typename S>
+static void grouped_gemm_pack_b(const float * y, typename S::tsb * packed, const ggml_sycl_grouped_gemm_tile * tiles,
+                                int Npad, int K, dpct::queue_ptr stream) {
+    using E        = typename S::EB;
+    constexpr int V = S::VNNI;
+    const int kqs   = K / V;
     stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
-        const size_t idx = id[0];
-        const int    kq  = idx / Npad;
-        const int    n   = idx - (size_t) kq * Npad;
-        int          row;
+        const size_t                      idx  = id[0];
+        const int                         kq   = idx / Npad;
+        const int                         n    = idx - (size_t) kq * Npad;
+        const ggml_sycl_grouped_gemm_tile tile = tiles[n / S::BN];
+        const int                         row  = tile.n0 + n % S::BN;
         // one guarded load run per work-item, as a per-element select costs ~1.5% prefill
-        tsb vals[V] = {};
-        if (col_row(n, row)) {
-            const float * src = row_ptr(row) + V * kq;
+        typename S::tsb vals[V] = {};
+        if (row < tile.n1) {
+            const float * src = y + (size_t) row * K + V * kq;
 #pragma unroll
             for (int v = 0; v < V; ++v) {
-                float value = src[v];
-                if constexpr (SWIGLU) {
-                    value = (value / (1.0f + sycl::exp(-value))) * src[K + v];
-                }
-                vals[v] = E::cvt(value);
+                vals[v] = E::cvt(src[v]);
             }
         }
-        tsb * out = packed + ((size_t) kq * Npad + n) * V;
+        typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
 #pragma unroll
         for (int v = 0; v < V; ++v) {
             out[v] = vals[v];
@@ -2299,12 +930,62 @@ static void grouped_gemm_pack_b(const ggml_sycl_gg_rows & y, typename E::store *
     });
 }
 
-static bool fg_esimd_covers(ggml_type type, bool reordered) {
-    bool covered = false;
-    fg_visit_type(type, reordered, [&](auto tag) {
-        covered = ggml_sycl_grouped_gemm_esimd_has<typename decltype(tag)::type>;
-    });
-    return covered;
+// Only the iq formats take the plain path; the others take only the grouped path. The plain kernel decodes
+// A again for every BN columns of a dense batch, and for those formats that costs more than the one
+// dequantization of the library GEMM.
+template <typename T> static constexpr bool fg_plain_ok() {
+    return std::is_same_v<T, block_iq4_nl> || std::is_same_v<T, block_iq3_s> || std::is_same_v<T, block_iq4_xs> ||
+           std::is_same_v<T, block_iq3_xxs> || std::is_same_v<T, block_iq2_xxs> || std::is_same_v<T, block_iq2_xs> ||
+           std::is_same_v<T, block_iq2_s> || std::is_same_v<T, block_iq1_s> || std::is_same_v<T, block_iq1_m>;
+}
+
+template <typename T, bool R> struct fg_tag {
+    using type                     = T;
+    static constexpr bool reordered = R;
+};
+
+// calls f(fg_tag<block_q_t, reordered>{}) for the weight format and layout; false if it has no A stage
+template <typename T, typename F> static bool fg_visit_layout(bool reordered, F && f) {
+    if (!reordered) {
+        f(fg_tag<T, false>{});
+        return true;
+    }
+    if constexpr (fg_reorder_layout<T>()) {
+        f(fg_tag<T, true>{});
+        return true;
+    }
+    return false;
+}
+
+template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, F && f) {
+    switch (type) {
+        case GGML_TYPE_IQ4_NL:  return fg_visit_layout<block_iq4_nl>(reordered, f);
+        case GGML_TYPE_IQ3_S:   return fg_visit_layout<block_iq3_s>(reordered, f);
+        case GGML_TYPE_IQ4_XS:  return fg_visit_layout<block_iq4_xs>(reordered, f);
+        case GGML_TYPE_IQ3_XXS: return fg_visit_layout<block_iq3_xxs>(reordered, f);
+        case GGML_TYPE_IQ2_XXS: return fg_visit_layout<block_iq2_xxs>(reordered, f);
+        case GGML_TYPE_IQ2_XS:  return fg_visit_layout<block_iq2_xs>(reordered, f);
+        case GGML_TYPE_IQ2_S:   return fg_visit_layout<block_iq2_s>(reordered, f);
+        case GGML_TYPE_IQ1_S:   return fg_visit_layout<block_iq1_s>(reordered, f);
+        case GGML_TYPE_IQ1_M:   return fg_visit_layout<block_iq1_m>(reordered, f);
+        case GGML_TYPE_Q8_0:    return fg_visit_layout<block_q8_0>(reordered, f);
+        case GGML_TYPE_Q2_K:    return fg_visit_layout<block_q2_K>(reordered, f);
+        case GGML_TYPE_Q3_K:    return fg_visit_layout<block_q3_K>(reordered, f);
+        case GGML_TYPE_Q4_K:    return fg_visit_layout<block_q4_K>(reordered, f);
+        case GGML_TYPE_Q5_K:    return fg_visit_layout<block_q5_K>(reordered, f);
+        case GGML_TYPE_Q6_K:    return fg_visit_layout<block_q6_K>(reordered, f);
+        case GGML_TYPE_Q4_0:    return fg_visit_layout<block_q4_0>(reordered, f);
+        case GGML_TYPE_Q4_1:    return fg_visit_layout<block_q4_1>(reordered, f);
+        case GGML_TYPE_Q5_0:    return fg_visit_layout<block_q5_0>(reordered, f);
+        case GGML_TYPE_Q5_1:    return fg_visit_layout<block_q5_1>(reordered, f);
+        case GGML_TYPE_Q1_0:    return fg_visit_layout<block_q1_0>(reordered, f);
+        case GGML_TYPE_Q2_0:    return fg_visit_layout<block_q2_0>(reordered, f);
+        case GGML_TYPE_MXFP4:   return fg_visit_layout<block_mxfp4>(reordered, f);
+        case GGML_TYPE_NVFP4:   return fg_visit_layout<block_nvfp4>(reordered, f);
+        case GGML_TYPE_F16:     return fg_visit_layout<sycl::half>(reordered, f);
+        case GGML_TYPE_BF16:    return fg_visit_layout<sycl::ext::oneapi::bfloat16>(reordered, f);
+        default:                return false;
+    }
 }
 
 // The ESIMD grouped GEMM loads A straight into its dpas operands, so the joint_matrix tile shape
@@ -2314,20 +995,23 @@ static bool fg_esimd_covers(ggml_type type, bool reordered) {
 // among joint_matrix tiles.
 // A call the ESIMD kernel then declines (a shape it does not take) runs that combination's joint_matrix
 // kernel.
-static int fg_esimd_remap(dpct::queue_ptr stream, int combo, std::initializer_list<std::pair<ggml_type, bool>> weights) {
+static int fg_esimd_remap(dpct::queue_ptr stream, int combo, ggml_type src0_type, bool reordered) {
     if (combo < 0 || !ggml_sycl_grouped_gemm_esimd_enabled()) {
         return combo;
     }
-    for (const auto & [type, reordered] : weights) {
-        if (!fg_esimd_covers(type, reordered)) {
-            return combo;
-        }
+    bool covered = false;
+    fg_visit_type(src0_type, reordered, [&](auto tag) {
+        using T = decltype(tag);
+        covered = ggml_sycl_grouped_gemm_esimd_has<typename T::type>;
+    });
+    if (!covered) {
+        return combo;
     }
     int target = -1;
     fg_visit_combo(combo, [&](auto s) {
         using S = decltype(s);
         if constexpr (std::is_same_v<typename S::ta, typename S::tb>) {
-            for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
+            for (int idx = 0; idx < XMX_N_COMBOS; ++idx) {
                 fg_visit_combo(idx, [&](auto t) {
                     using U = decltype(t);
                     if constexpr (fg_esimd_combo<U>() && U::SG == S::SG && std::is_same_v<typename U::ta, typename S::ta>) {
@@ -2337,347 +1021,54 @@ static int fg_esimd_remap(dpct::queue_ptr stream, int combo, std::initializer_li
             }
         }
     });
-    if (target < 0 || target == combo || !(fg_device_combos(stream->get_device()) & (1 << target))) {
+    if (target < 0 || target == combo || !(xmx_device_combos(stream->get_device()) & (1 << target))) {
         return combo;
     }
     return target;
 }
 
-// Rows of one work-group's M tile. A work-group streams the whole B tile of its column group,
-// so a wider M tile means fewer row-groups and proportionally less packed-B traffic.
-// The 32-row tile (bit 64) and the 64-row tile (bit 256) of the tuned combination.
-static constexpr int FG_WIDE_ROWS = 2 * fg_tuned_combo::SG_ROWS;
-static constexpr int FG_HUGE_ROWS = 2 * FG_WIDE_ROWS;
-
-// The GGML_SYCL_MMID_SCHED tile and A-stage variants of one grouped launch. Only the tuned
-// combination reads them; any other combination runs the plain tile.
-struct fg_arms {
-    int  mrows;        // fg_tuned_combo::SG_ROWS, FG_WIDE_ROWS or FG_HUGE_ROWS
-    bool grf256;
-    bool slm_a;        // stage the quantized A bytes through SLM; never on the 64-row tile
-    bool pipeline_a;   // second tile_a image; never with slm_a, never on the 64-row tile
-    bool regs_a;       // hold a stored block in registers; SoA only, never on the 64-row tile
-    bool regs_lite_a;  // hold only the block's cheap streams; same exclusions as regs_a
-    bool blk_a;        // tiled A image in SLM; never with the two regs arms
-    bool grid_slm;     // the format's lookup table in SLM; iq3_s only, never with the regs arms
-    bool split_c;      // half-height tile_c, reduced in twice the passes; no exclusions
-    bool diag_no_a;    // DIAGNOSTIC: skip the A decode. Wrong output by construction.
-    bool diag_no_mad;  // DIAGNOSTIC: skip the XMX MADs. Wrong output by construction.
-
-    bool uses_regs() const { return regs_a || regs_lite_a; }
-};
-
-static fg_arms fg_pick_arms(bool reordered) {
-    const int flags = g_ggml_sycl_mmid_sched;
-    fg_arms r{};
-    r.mrows = (flags & GGML_SYCL_MMID_SCHED_MTILE32) ? FG_WIDE_ROWS : fg_tuned_combo::SG_ROWS;
-
-    // The 64-row tile skips extra A staging. Otherwise the first applicable mode wins.
-    if (flags & GGML_SYCL_MMID_SCHED_MTILE64) {
-        r.mrows = FG_HUGE_ROWS;
-    } else if (flags & GGML_SYCL_MMID_SCHED_SLM_A) {
-        r.slm_a = true;
-    } else if (reordered && (flags & GGML_SYCL_MMID_SCHED_REGS_A)) {
-        r.regs_a = true;
-    } else if (reordered && (flags & GGML_SYCL_MMID_SCHED_REGS_LITE_A)) {
-        r.regs_lite_a = true;
-    } else {
-        r.pipeline_a = (flags & GGML_SYCL_MMID_SCHED_PIPELINE_A) != 0;
-    }
-    r.grf256      = (flags & GGML_SYCL_MMID_SCHED_GRF256) != 0;
-    r.blk_a       = !r.uses_regs() && (flags & GGML_SYCL_MMID_SCHED_BLK_A);
-    r.grid_slm    = !r.uses_regs() && (flags & GGML_SYCL_MMID_SCHED_GRID_SLM);
-    r.split_c     = (flags & GGML_SYCL_MMID_SCHED_SPLIT_C) != 0;
-    r.diag_no_a   = (flags & GGML_SYCL_MMID_SCHED_DIAG_NO_A) != 0;
-    r.diag_no_mad = (flags & GGML_SYCL_MMID_SCHED_DIAG_NO_MAD) != 0;
-    return r;
-}
-
-// The joint_matrix arms of one weight format and layout (grouped_gemm_launcher::jm_tile). Declared here,
-// defined only in the fused-gemm-part-N.cpp translation units (GGML_SYCL_FG_PART): with the default
-// per-source device code split every translation unit is its own set of device images, so the ~3000
-// grouped kernels compile as GGML_SYCL_FG_PARTS images in parallel instead of as a few huge ones that
-// ocloc takes ~20 minutes each on. fg_part_of() assigns a format to its part.
-template <typename S> struct grouped_gemm_launcher;
-template <typename S, typename block_q_t, bool reordered> void fg_grouped_jm_launch(const grouped_gemm_launcher<S> & l);
-
-static constexpr int GGML_SYCL_FG_PARTS = 8;
-
-// position of the format in GGML_SYCL_FG_TYPES, round robin over the parts
-template <typename B> constexpr int fg_part_of() {
-    int i = 0, r = -1;
-#define FG_PART_INDEX(name, block, ...) \
-    if (std::is_same_v<B, block> && r < 0) { r = i; }      \
-    ++i;
-    GGML_SYCL_FG_TYPES(FG_PART_INDEX)
-#undef FG_PART_INDEX
-    return r % GGML_SYCL_FG_PARTS;
-}
-
-template <typename S> struct grouped_gemm_launcher {
-    const char *              src0_dd;
-    size_t                    expert_stride;
-    const ggml_sycl_gg_tile * tiles;
-    const typename S::tsb *   packed;
-    float *                   dst;
-    int                       M;
-    int                       Npad;
-    int                       K;
-    bool                      tight;
-    ggml_sycl_gg_rows         dst_rows;  // map null: dst is expert-major and contiguous
-    fg_arms                   arms;
-    int64_t                   n_tiles;
-    int64_t                   groups_m;
-    dpct::queue_ptr           stream;
-
-    template <typename block_q_t, bool reordered, int SG_ROWS, bool GRF256, bool STAGE_A, bool PIPELINE_A,
-              bool REGS_A, bool REGS_LITE, bool BLK_A, bool GRID_SLM, bool SPLIT_C>
-    void launch_c() const {
-        grouped_dequant_gemm_launch<S, block_q_t, reordered, SG_ROWS, GRF256, STAGE_A, PIPELINE_A, REGS_A,
-                                    REGS_LITE, BLK_A, GRID_SLM, SPLIT_C>(
-            src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, tight, dst_rows, arms.diag_no_a, arms.diag_no_mad,
-            n_tiles, groups_m, stream);
-    }
-
-    // The height of the K-split buffer. It sits innermost, below every arm above it, because it is
-    // orthogonal to all of them: no arm reads tile_c's C region and no arm changes the pass loop.
-    template <typename block_q_t, bool reordered, int SG_ROWS, bool GRF256, bool STAGE_A, bool PIPELINE_A,
-              bool REGS_A, bool REGS_LITE, bool BLK_A, bool GRID_SLM>
-    void launch() const {
-        if (arms.split_c) {
-            launch_c<block_q_t, reordered, SG_ROWS, GRF256, STAGE_A, PIPELINE_A, REGS_A, REGS_LITE, BLK_A,
-                     GRID_SLM, true>();
-        } else {
-            launch_c<block_q_t, reordered, SG_ROWS, GRF256, STAGE_A, PIPELINE_A, REGS_A, REGS_LITE, BLK_A,
-                     GRID_SLM, false>();
-        }
-    }
-
-    // Where the decoded A halves sit in tile_a. Orthogonal to the three arms below, so it rides
-    // along as a second parameter instead of adding an arm of its own.
-    template <typename block_q_t, bool reordered, int SG_ROWS, bool GRF256, bool BLK_A, bool GRID_SLM>
-    void launch_a_blk() const {
-        if constexpr (SG_ROWS != FG_HUGE_ROWS) {
-            if constexpr (fg_block_arms_ok<block_q_t>()) {
-                if (arms.slm_a) {
-                    launch<block_q_t, reordered, SG_ROWS, GRF256, true, false, false, false, BLK_A, GRID_SLM>();
-                    return;
-                }
-            }
-            if (arms.pipeline_a) {
-                launch<block_q_t, reordered, SG_ROWS, GRF256, false, true, false, false, BLK_A, GRID_SLM>();
-                return;
-            }
-        }
-        launch<block_q_t, reordered, SG_ROWS, GRF256, false, false, false, false, BLK_A, GRID_SLM>();
-    }
-
-    // Whether the format's lookup table is staged. A format without one never instantiates the
-    // second kernel, so only iq3_s pays the extra compile.
-    template <typename block_q_t, bool reordered, int SG_ROWS, bool GRF256, bool BLK_A>
-    void launch_a_grid() const {
-        if constexpr (fg_grid_traits<block_q_t>::dwords > 0) {
-            if (arms.grid_slm) {
-                launch_a_blk<block_q_t, reordered, SG_ROWS, GRF256, BLK_A, true>();
-                return;
-            }
-        }
-        launch_a_blk<block_q_t, reordered, SG_ROWS, GRF256, BLK_A, false>();
-    }
-
-    // Keep both GRF sizes: forcing 256 prevented spills but reduced occupancy and ran 10.5% slower.
-    template <typename block_q_t, int SG_ROWS, bool GRF256> void launch_regs() const {
-        if (arms.regs_a) {
-            launch<block_q_t, true, SG_ROWS, GRF256, false, false, true, false, false, false>();
-        } else if constexpr (fg_has_regs_lite<block_q_t>) {
-            launch<block_q_t, true, SG_ROWS, GRF256, false, false, false, true, false, false>();
-        } else {
-            // A format without a partial register stage keeps the plain tile and the selected GRF size.
-            launch<block_q_t, true, SG_ROWS, GRF256, false, false, false, false, false, false>();
-        }
-    }
-
-    template <typename block_q_t, bool reordered, int SG_ROWS, bool GRF256> void launch_a() const {
-        if constexpr (reordered && SG_ROWS != FG_HUGE_ROWS) {
-            if (arms.uses_regs()) {
-                launch_regs<block_q_t, SG_ROWS, GRF256>();
-                return;
-            }
-        }
-        if (arms.blk_a) {
-            launch_a_grid<block_q_t, reordered, SG_ROWS, GRF256, true>();
-        } else {
-            launch_a_grid<block_q_t, reordered, SG_ROWS, GRF256, false>();
-        }
-    }
-
-    bool run(ggml_type type, bool reordered) const {
-        bool launched = false;
-        fg_visit_type(type, reordered, [&](auto tag) {
-            using T = decltype(tag);
-            if constexpr (fg_mode_holds_src0(S::EA::mode, T::src)) {
-                run_tile<typename T::type, T::reordered>();
-                launched = true;
-            }
-        });
-        return launched;
-    }
-
-    template <typename block_q_t, bool reordered> void run_tile() const {
-        if constexpr (fg_esimd_combo<S>() && ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
-            // the register-operand ESIMD kernel, either weight layout: no SLM A image (GGML_SYCL_MMID_ESIMD)
-            if (ggml_sycl_grouped_gemm_esimd_enabled() && !arms.diag_no_a && !arms.diag_no_mad &&
-                ggml_sycl_grouped_gemm_esimd<block_q_t, typename S::tsb, S::SG>(src0_dd, expert_stride, tiles, packed, dst, M,
-                                                                         Npad, K, tight, dst_rows, reordered, n_tiles,
-                                                                         stream)) {
-                return;
-            }
-        }
-        fg_grouped_jm_launch<S, block_q_t, reordered>(*this);
-    }
-
-    // the joint_matrix kernel of the format, by arm; instantiated in the format's part (fg_part_of)
-    template <typename block_q_t, bool reordered> void jm_tile() const {
-        if constexpr (!fg_is_tuned<S>()) {
-            launch_c<block_q_t, reordered, S::SG_ROWS, false, false, false, false, false, false, false, false>();
-        } else if (arms.mrows == FG_HUGE_ROWS) {
-            // The 64-row tile needs 256 GRF for its 16 accumulator tiles.
-            launch_a<block_q_t, reordered, FG_HUGE_ROWS, true>();
-        } else if (arms.mrows == S::SG_ROWS) {
-            if constexpr (reordered) {
-                if (arms.grf256 && arms.uses_regs()) {
-                    launch_regs<block_q_t, S::SG_ROWS, true>();
-                    return;
-                }
-            }
-            launch_a<block_q_t, reordered, S::SG_ROWS, false>();
-        } else if (arms.grf256) {
-            launch_a<block_q_t, reordered, FG_WIDE_ROWS, true>();
-        } else {
-            launch_a<block_q_t, reordered, FG_WIDE_ROWS, false>();
-        }
-    }
-};
-
-#if defined(GGML_SYCL_FG_PART)
-template <typename S, typename block_q_t, bool reordered> void fg_grouped_jm_launch(const grouped_gemm_launcher<S> & l) {
-    l.template jm_tile<block_q_t, reordered>();
-}
-
-// The instances run() can ask for (every combination, both layouts, the operand types the format holds),
-// for the formats of this part. The stores to a volatile keep them: never called.
-#define FG_PART_FN2(n) ggml_sycl_fg_part_instances_##n
-#define FG_PART_FN(n)  FG_PART_FN2(n)
-void FG_PART_FN(GGML_SYCL_FG_PART)();
-void FG_PART_FN(GGML_SYCL_FG_PART)() {
-    static void * volatile keep;
-    for (int idx = 0; idx < FG_N_COMBOS; ++idx) {
-        fg_visit_combo(idx, [&](auto s) {
-            using S = decltype(s);
-            auto add = [&](auto tag) {
-                using T = decltype(tag);
-                if constexpr (fg_part_of<typename T::type>() == GGML_SYCL_FG_PART &&
-                              fg_mode_holds_src0(S::EA::mode, T::src)) {
-                    keep = (void *) &fg_grouped_jm_launch<S, typename T::type, T::reordered>;
-                }
-            };
-#define FG_PART_ADD(name, block, ...)            \
-            fg_visit_layout<block>(false, add);  \
-            fg_visit_layout<block>(true, add);
-            GGML_SYCL_FG_TYPES(FG_PART_ADD)
-#undef FG_PART_ADD
-        });
-    }
-}
-#else // the main translation unit
-
 template <typename S>
-static bool fg_fused_run(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
-                         float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd, bool reordered,
-                         ggml_sycl_pool & pool, dpct::queue_ptr stream, bool esimd = false) {
+static bool fg_fused_run(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
+                         float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd, ggml_sycl_pool & pool,
+                         dpct::queue_ptr stream) {
     const int64_t groups_n = (N + S::BN - 1) / S::BN;
     const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
     const int     Npad     = (int) (groups_n * S::BN);
-
-    if (esimd) {
-        // decline unsupported shapes before packing B
-        bool supported = false;
-        fg_visit_type(src0_type, reordered, [&](auto tag) {
-            using T = decltype(tag);
-            if constexpr (fg_dense_esimd_supported<S>() && ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
-                supported = ggml_sycl_dense_gemm_esimd_supported<typename T::type>((const char *) src0, (int) M, (int) K, reordered);
-            }
-        });
-        if (!supported) {
-            return false;
-        }
-    }
 
     // src1 is read in its own type: one pass, converted in registers only if B differs
     ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
     if (src1_type == GGML_TYPE_F16) {
         fused_gemm_pack_b<typename S::EB>((const sycl::half *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
     } else if (src1_type == GGML_TYPE_BF16) {
-        fused_gemm_pack_b<typename S::EB>((const fg_bf16 *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+        fused_gemm_pack_b<typename S::EB>((const xmx_bf16 *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
     } else {
         fused_gemm_pack_b<typename S::EB>((const float *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
     }
 
     const typename S::tsb * packed = packed_b.get();
-    bool launched = false;
-    fg_visit_type(src0_type, reordered, [&](auto tag) {
-        using T = decltype(tag);
-        if (esimd) {
-            if constexpr (fg_dense_esimd_supported<S>() && ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
-                launched = ggml_sycl_dense_gemm_esimd<typename T::type, typename S::tsb>(
-                    (const char *) src0, packed, dst, (int) M, (int) N, Npad, (int) K, reordered, stream);
-            }
-            return;
-        }
-        if constexpr (T::plain) {
-            fused_dequant_gemm_launch<S, typename T::type, T::reordered>(src0, packed, dst, (int) M, (int) N, Npad,
-                                                                         (int) K, (int) ldd, groups_n, groups_m, stream);
-            launched = true;
+    return fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+        using block_q_t = typename decltype(tag)::type;
+        if constexpr (fg_plain_ok<block_q_t>()) {
+            fused_dequant_gemm_launch<S, block_q_t, decltype(tag)::reordered>(src0, packed, dst, (int) M, (int) N,
+                                                                              Npad, (int) K, (int) ldd, groups_n,
+                                                                              groups_m, stream);
         }
     });
-    return launched;
 }
 
-bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, const float * src1,
-                                       int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K,
-                                       bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 || !ggml_sycl_grouped_gemm_esimd_enabled() ||
-        !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
-        !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) ||
-        N <= 0 || N > INT32_MAX / 4 - GGML_SYCL_FG_BN ||
-        M > INT32_MAX / K || ((N + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN) > INT32_MAX / M ||
-        ((N + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN) * GGML_SYCL_FG_BN > INT32_MAX / K) {
-        return false;
-    }
-    if (!fg_esimd_covers(src0_type, reordered)) {
-        return false;
-    }
-    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), { {src0_type, reordered} });
-    if (combo < 0) {
-        return false;
-    }
-    bool launched = false;
-    fg_visit_combo(combo, [&](auto s) {
-        if constexpr (fg_dense_esimd_supported<decltype(s)>()) {
-            launched = fg_fused_run<decltype(s)>(src0_type, src0, src1, GGML_TYPE_F32, dst, M, N, K, M,
-                                                 reordered, pool, stream, true);
-        }
-    });
-    return launched;
-}
-
-bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const void * src1, ggml_type src1_type,
+bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
-                                  bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    // every BN columns dequantize A again, so wide N is left to the library GEMM. q8_0 and the
-    // k-quants take this path too: Qwen3-30B-A3B Q4_K_M on B60 measured pp16 +5%, pp32 +5.5%, pp64 flat
-    const auto format = fg_get_format(src0_type);
-    if (!ggml_sycl_xmx_gather_type_enabled(src0_type) || !format.plain || (reordered && !format.reorder)) {
+                                  ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    // every BN columns dequantize A again, so wide N is left to the library GEMM.
+    // src0_reordered: the persistent weight reorder may have been installed on this
+    // tensor by an earlier small-batch mul_mat; the A stage then has to decode the
+    // SoA layout. Types whose reorder is not their layout table (fg_reorder_layout)
+    // decline via fg_visit_layout and the caller falls through to the
+    // reorder-aware conversion route.
+    bool plain_ok = false;
+    fg_visit_type(src0_type, src0_reordered, [&](auto tag) { plain_ok = fg_plain_ok<typename decltype(tag)::type>(); });
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !plain_ok) {
         return false;
     }
     if (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) {
@@ -2692,276 +1083,83 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, const void * src0, const 
     }
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
-        launched = fg_fused_run<decltype(s)>(src0_type, src0, src1, src1_type, dst, M, N, K, ldd, reordered, pool,
-                                             stream);
+        launched = fg_fused_run<decltype(s)>(src0_type, src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
     });
     return launched;
 }
 
-// int8 B of GGML_SYCL_MMID_INT8: value v of a block with scale d (id = 1 / d) as q_hi = round(v / d) and, with the
-// two-part split (=3), the remainder as q_lo = round((v - d q_hi) * 254 / d), |q_lo| <= 127. The int8 GEMMs then sum
-// 254 p_hi + p_lo and the stored scale is d / 254: about 15 bits a block instead of 8.
-static constexpr float FG_Q8_SPLIT = 254.0f;
-
-static inline void fg_q8_bytes(const float * v, float d, float id, bool split, uint32_t & hi, uint32_t & lo) {
-    hi = 0;
-    lo = 0;
-#pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        const float qh = sycl::round(v[b] * id);
-        hi |= (uint32_t) (uint8_t) (int8_t) (int) qh << (8 * b);
-        if (split) {
-            const float ql = sycl::fmin(127.0f, sycl::fmax(-127.0f, sycl::round((v[b] - d * qh) * id * FG_Q8_SPLIT)));
-            lo |= (uint32_t) (uint8_t) (int8_t) (int) ql << (8 * b);
-        }
-    }
-}
-
-// B for the int8 grouped GEMM (ggml_sycl_grouped_gemm_int8): each column's SPAN values (32 or 256) quantized with
-// one scale (amax / 127, round to nearest), [K/4][Npad] dwords of 4 int8 along k and [K/SPAN][Npad] f32 scales.
-// Columns that hold no row are zero. One work-item per (span, column), fully unrolled: a 32-value chunk is read into
-// registers once (two 8-float vector loads where the rows allow, WIDE, as grouped_gemm_pack_b does), and a 256 span
-// reads its chunks a second time to quantize them, from cache.
-template <int BN, int SPAN, bool WIDE, bool SWIGLU = false>
-static void grouped_gemm_pack_b_q8_impl(const ggml_sycl_gg_rows & y, uint32_t * bq, float * bd,
-                                        const ggml_sycl_gg_tile * tiles, int Npad, int K, int total_rows, bool tight,
-                                        dpct::queue_ptr stream) {
-    const bool split = ggml_sycl_grouped_gemm_int8_split();
-    GGML_ASSERT(!split || SPAN == 32); // with split, each k step's 8 rows of the first plane, then of the second
-    static_assert(SPAN % 32 == 0, "whole 32-value chunks");
-    constexpr int            NC   = SPAN / 32; // chunks a span
-    using vec8                    = sycl::vec<float, 8>;
-    const char *             base = y.base;
-    const mmid_row_mapping * map  = y.map;
-    // slots are int32 and not negative, so inside the exact range of fastmodulo
-    const sycl::uint3        ne1  = map ? init_fastdiv_values(y.ne1) : sycl::uint3(0, 0, 1);
-    const size_t             nb1  = y.nb1;
-    const size_t             nb2  = y.nb2;
-    stream->parallel_for(
-        sycl::nd_range<2>(sycl::range<2>(K / SPAN, Npad), sycl::range<2>(1, BN)), [=](sycl::nd_item<2> it) {
-            const int sp = it.get_global_id(0);
-            const int n  = it.get_global_id(1);
-            int       row;
-            bool      in;
-            if (tight) {
-                row = n;
-                in  = n < total_rows;
-            } else {
-                const ggml_sycl_gg_tile tile = tiles[n / BN];
-                row = tile.n0 + n % BN;
-                in  = row < tile.n1;
-            }
-            const float * src = nullptr;
-            if (in) {
-                if (map) {
-                    const mmid_row_mapping rm = map[row];
-                    src = (const float *) (base + (size_t) fastmodulo(rm.i1, ne1) * nb1 + rm.i2 * nb2);
-                } else {
-                    src = (const float *) (base + (size_t) row * nb1);
-                }
-                src += (size_t) sp * SPAN;
-            }
-            // chunk c of the span into v, zeros for a column without a row
-            auto load = [&](const int c, float (&v)[32]) {
-                if (!in) {
-#pragma unroll
-                    for (int i = 0; i < 32; ++i) {
-                        v[i] = 0.0f;
-                    }
-                    return;
-                }
-                if constexpr (WIDE) {
-                    const vec8 * p = (const vec8 *) (src + 32 * c);
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const vec8 x = p[q];
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            v[8 * q + i] = x[i];
-                        }
-                    }
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 32; ++i) {
-                        v[i] = src[32 * c + i];
-                    }
-                }
-                if constexpr (SWIGLU) {
-                    // the row is [gate K][up K]: silu(gate) * up, as the f16 SwiGLU pack
-                    float u[32];
-                    if constexpr (WIDE) {
-                        const vec8 * p = (const vec8 *) (src + K + 32 * c);
-#pragma unroll
-                        for (int q = 0; q < 4; ++q) {
-                            const vec8 x = p[q];
-#pragma unroll
-                            for (int i = 0; i < 8; ++i) {
-                                u[8 * q + i] = x[i];
-                            }
-                        }
-                    } else {
-#pragma unroll
-                        for (int i = 0; i < 32; ++i) {
-                            u[i] = src[K + 32 * c + i];
-                        }
-                    }
-#pragma unroll
-                    for (int i = 0; i < 32; ++i) {
-                        v[i] = (v[i] / (1.0f + sycl::exp(-v[i]))) * u[i];
-                    }
-                }
-            };
-            float v[32];
-            float amax = 0.0f;
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                load(c, v);
-#pragma unroll
-                for (int i = 0; i < 32; ++i) {
-                    amax = sycl::fmax(amax, sycl::fabs(v[i]));
-                }
-            }
-            const float d  = amax / 127.0f;
-            const float id = d != 0.0f ? 1.0f / d : 0.0f;
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                if constexpr (NC > 1) {
-                    load(c, v); // the last chunk of a 32 span is still in v
-                }
-#pragma unroll
-                for (int w = 0; w < 8; ++w) {
-                    uint32_t hi, lo;
-                    fg_q8_bytes(v + 4 * w, d, id, split, hi, lo);
-                    const size_t row = split ? (size_t) sp * 16 + w : (size_t) sp * (SPAN / 4) + 8 * c + w;
-                    bq[row * Npad + n] = hi;
-                    if (split) {
-                        bq[(row + 8) * Npad + n] = lo;
-                    }
-                }
-            }
-            bd[(size_t) sp * Npad + n] = split ? d / FG_Q8_SPLIT : d;
-        });
-}
-
-template <int BN>
-static void grouped_gemm_pack_b_q8(const ggml_sycl_gg_rows & y, uint32_t * bq, float * bd,
-                                   const ggml_sycl_gg_tile * tiles, int Npad, int K, int total_rows, bool tight, int span,
-                                   dpct::queue_ptr stream) {
-    GGML_ASSERT(Npad % BN == 0 && K % span == 0);
-    // every row and chunk starts on 32 bytes: the vector loads
-    const bool wide = ((uintptr_t) y.base | y.nb1 | y.nb2) % (8 * sizeof(float)) == 0;
-    auto go = [&](auto sc, auto wc) {
-        grouped_gemm_pack_b_q8_impl<BN, decltype(sc)::value, decltype(wc)::value>(y, bq, bd, tiles, Npad, K, total_rows,
-                                                                                tight, stream);
-    };
-    using I32  = std::integral_constant<int, 32>;
-    using I256 = std::integral_constant<int, 256>;
-    if (span == 256) {
-        wide ? go(I256{}, std::true_type{}) : go(I256{}, std::false_type{});
-    } else {
-        GGML_ASSERT(span == 32);
-        wide ? go(I32{}, std::true_type{}) : go(I32{}, std::false_type{});
-    }
-}
-
-// Each of nrows rows of x (row r at x + r * nb_row bytes) quantized once as q8 per 32 values: xq [nrows][K/4]
-// dwords of 4 int8 along k, xd [nrows][K/32] scales. A MoE routes a token to n_used experts, and quantizing the routed
-// copies (grouped_gemm_pack_b_q8) does the same work n_used times; the int8 GEMMs then read these rows directly
-// through the route map (gg_i8_b, gathered).
-// One work-item per (row, 32 values), two 8-float vector loads where the rows are on 32 bytes.
-template <bool WIDE>
-static void fg_q8_quantize_rows_impl(const char * x, size_t nb_row, int nrows, int K, uint32_t * xq, float * xd,
-                                     dpct::queue_ptr stream) {
-    const bool split = ggml_sycl_grouped_gemm_int8_split();
-    uint32_t * xq_lo = xq + (size_t) nrows * K / 4; // the lo plane, with split
-    using vec8 = sycl::vec<float, 8>;
-    using vu8  = sycl::vec<uint32_t, 8>;
-    stream->parallel_for(sycl::range<2>((size_t) nrows, K / 32), [=](sycl::id<2> id) {
-        const int     r   = id[0];
-        const int     kb  = id[1];
-        const float * src = (const float *) (x + (size_t) r * nb_row) + 32 * kb;
-        float         v[32];
-        if constexpr (WIDE) {
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const vec8 t = ((const vec8 *) src)[q];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    v[8 * q + i] = t[i];
-                }
-            }
-        } else {
-#pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                v[i] = src[i];
-            }
-        }
-        float amax = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            amax = sycl::fmax(amax, sycl::fabs(v[i]));
-        }
-        const float d  = amax / 127.0f;
-        const float id_ = d != 0.0f ? 1.0f / d : 0.0f;
-        vu8         q, ql;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            uint32_t hi, lo;
-            fg_q8_bytes(v + 4 * w, d, id_, split, hi, lo);
-            q[w]  = hi;
-            ql[w] = lo;
-        }
-        ((vu8 *) (xq + (size_t) r * (K / 4)))[kb] = q;
-        if (split) {
-            ((vu8 *) (xq_lo + (size_t) r * (K / 4)))[kb] = ql;
-        }
-        xd[(size_t) r * (K / 32) + kb] = split ? d / FG_Q8_SPLIT : d;
-    });
-}
-
-static void fg_q8_quantize_rows(const char * x, size_t nb_row, int nrows, int K, uint32_t * xq, float * xd,
-                                dpct::queue_ptr stream) {
-    GGML_ASSERT(K % 32 == 0);
-    if (((uintptr_t) x | nb_row) % 32 == 0) {
-        fg_q8_quantize_rows_impl<true>(x, nb_row, nrows, K, xq, xd, stream);
-    } else {
-        fg_q8_quantize_rows_impl<false>(x, nb_row, nrows, K, xq, xd, stream);
-    }
-}
-
-// The int8 XMX grouped GEMM (GGML_SYCL_MMID_INT8) in place of the f16 one, if it takes the call: true when launched
+// Dense MUL_MAT on the ESIMD dequant GEMM: src1 packed once as the dpas B operand, the weight decoded
+// straight into the A operand per 64 columns (ggml_sycl_dense_gemm_esimd).
 template <typename S>
-static bool fg_grouped_int8_run(ggml_type src0_type, const void * src0_base, size_t expert_stride,
-                                const ggml_sycl_gg_rows & src1, float * dst, const ggml_sycl_gg_rows & dst_rows,
-                                const ggml_sycl_gg_tile * tiles_dev, int64_t n_tiles, int64_t M, int64_t K,
-                                int64_t total_rows, int Npad, bool tight, bool reordered, ggml_sycl_pool & pool,
-                                dpct::queue_ptr stream) {
-    if constexpr (fg_esimd_combo<S>() && S::SG == 16 && S::BN == GGML_SYCL_FG_BN) {
-        if (!ggml_sycl_grouped_gemm_int8_ok(src0_type, (const char *) src0_base, expert_stride, (int) M, (int) K, Npad,
-                                            reordered)) {
+static bool fg_dense_esimd_run(ggml_type src0_type, bool reordered, const void * src0, const float * src1, float * dst,
+                               int64_t M, int64_t N, int64_t K, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if constexpr (!fg_esimd_combo<S>() || S::SG != 16) {
+        return false;
+    } else {
+        // decline unsupported shapes before packing B
+        bool supported = false;
+        fg_visit_type(src0_type, reordered, [&](auto tag) {
+            using block_q_t = typename decltype(tag)::type;
+            if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t> && !std::is_same_v<block_q_t, sycl::half> &&
+                          !std::is_same_v<block_q_t, sycl::ext::oneapi::bfloat16>) {
+                supported = ggml_sycl_dense_gemm_esimd_supported<block_q_t>((const char *) src0, (int) M, (int) K, reordered);
+            }
+        });
+        if (!supported) {
             return false;
         }
-        ggml_sycl_pool_alloc<uint32_t> bq(pool, grouped_gemm_packed_capacity((size_t) K / 4 * Npad * ggml_sycl_grouped_gemm_int8_planes()));
-        const int                      span = ggml_sycl_grouped_gemm_int8_span();
-        ggml_sycl_pool_alloc<float>    bd(pool, grouped_gemm_packed_capacity((size_t) K / span * Npad));
-        grouped_gemm_pack_b_q8<S::BN>(src1, bq.get(), bd.get(), tiles_dev, Npad, (int) K, (int) total_rows, tight, span,
-                                      stream);
-        return ggml_sycl_grouped_gemm_int8(src0_type, (const char *) src0_base, expert_stride, tiles_dev, bq.get(),
-                                           bd.get(), dst, (int) M, Npad, (int) K, tight, dst_rows, reordered, n_tiles,
-                                           stream);
-    } else {
-        (void) src0_type; (void) src0_base; (void) expert_stride; (void) src1; (void) dst; (void) dst_rows;
-        (void) tiles_dev; (void) n_tiles; (void) M; (void) K; (void) total_rows; (void) Npad; (void) tight;
-        (void) reordered; (void) pool; (void) stream;
+        const int Npad = (int) (((N + S::BN - 1) / S::BN) * S::BN);
+        ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+        fused_gemm_pack_b<typename S::EB>(src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+        const typename S::tsb * packed   = packed_b.get();
+        bool                    launched = false;
+        fg_visit_type(src0_type, reordered, [&](auto tag) {
+            using block_q_t = typename decltype(tag)::type;
+            if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t> && !std::is_same_v<block_q_t, sycl::half> &&
+                          !std::is_same_v<block_q_t, sycl::ext::oneapi::bfloat16>) {
+                launched = ggml_sycl_dense_gemm_esimd<block_q_t, typename S::tsb>(
+                    (const char *) src0, packed, dst, (int) M, (int) N, Npad, (int) K, reordered, stream);
+            }
+        });
+        return launched;
+    }
+}
+
+bool ggml_sycl_dense_dequant_gemm_esimd(ggml_type src0_type, const void * src0, const float * src1, int32_t src1_prec,
+                                        float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
+                                        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 || !ggml_sycl_grouped_gemm_esimd_enabled() ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
+        !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) || N <= 0 ||
+        N > INT32_MAX / 4 - GGML_SYCL_FG_BN || M > INT32_MAX / K ||
+        ((N + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN) * GGML_SYCL_FG_BN > INT32_MAX / K) {
         return false;
     }
+    bool covered = false;
+    fg_visit_type(src0_type, reordered, [&](auto tag) {
+        using block_q_t = typename decltype(tag)::type;
+        covered         = ggml_sycl_grouped_gemm_esimd_has<block_q_t> && !std::is_same_v<block_q_t, sycl::half> &&
+                  !std::is_same_v<block_q_t, sycl::ext::oneapi::bfloat16>;
+    });
+    if (!covered) {
+        return false;
+    }
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);
+    if (combo < 0) {
+        return false;
+    }
+    bool launched = false;
+    fg_visit_combo(combo, [&](auto s) {
+        launched = fg_dense_esimd_run<decltype(s)>(src0_type, reordered, src0, src1, dst, M, N, K, pool, stream);
+    });
+    return launched;
 }
 
 template <typename S>
 static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
                            const float * src1, float * dst, const int64_t * expert_row_offsets, int64_t n_as, int64_t M,
-                           int64_t K, int64_t total_rows, int64_t n_active, std::vector<ggml_sycl_gg_tile> & tiles,
-                           ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+                           int64_t K, std::vector<ggml_sycl_grouped_gemm_tile> & tiles, ggml_sycl_pool & pool,
+                           dpct::queue_ptr stream) {
     // the host knows every slice, so it lays out the work-groups: no search on the device
     tiles.clear();
     for (int64_t e = 0; e < n_as; ++e) {
@@ -2970,92 +1168,59 @@ static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src
             tiles.push_back({ (int32_t) e, (int32_t) n0, (int32_t) std::min<int64_t>(n0 + S::BN, end) });
         }
     }
-    int64_t n_tiles = tiles.size();
-    // the device schedule's bound and the tight layout are sized for its tile width
-    const bool fg_bn = S::BN == GGML_SYCL_FG_BN;
-    if (fg_bn && (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_HOST_TABLE)) {
-        // host schedule, but launched on the device arm's bound and its Npad: separates the cost
-        // of the wider launch from the cost of building the schedule on the device
-        const int64_t n_tiles_max = ggml_sycl_grouped_gemm_max_tiles(total_rows, n_as);
-        GGML_ASSERT(n_tiles <= n_tiles_max);
-        tiles.resize(n_tiles_max, ggml_sycl_gg_tile{ 0, 0, 0 });
-        n_tiles = n_tiles_max;
-    }
-    static std::atomic<int> gg_trace_left{getenv("GGML_SYCL_GG_TRACE") ? 6 : 0};
-    if (gg_trace_left.fetch_sub(1) > 0) {
-        fprintf(stderr, "[GG] fired type=%s reordered=%d M=%ld K=%ld rows=%ld n_active=%ld tiles=%ld\n",
-                ggml_type_name(src0_type), (int) reordered, (long) M, (long) K, (long) total_rows,
-                (long) n_active, (long) n_tiles);
-    }
-    const fg_arms arms     = fg_pick_arms(reordered);
-    const int     mrows    = fg_is_tuned<S>() ? arms.mrows : S::SG_ROWS;
-    const int64_t groups_m = (M + mrows - 1) / mrows;
-    // ONE source for the packed-B column stride: the pack below and the GEMM must agree exactly
-    const bool    tight    = fg_bn && (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_PACKB_TIGHT) != 0;
-    const int     Npad     = (int) (tight ? ggml_sycl_grouped_gemm_tight_npad(total_rows) : n_tiles * S::BN);
+    const int64_t n_tiles  = tiles.size();
+    const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
+    const int     Npad     = (int) (n_tiles * S::BN);
 
-    ggml_sycl_pool_alloc<ggml_sycl_gg_tile> tiles_dev(pool, n_tiles);
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), n_tiles * sizeof(ggml_sycl_gg_tile))));
+    const int64_t max_tiles = grouped_gemm_max_tiles(expert_row_offsets[n_as], n_as, S::BN);
+    GGML_ASSERT(n_tiles <= max_tiles);
+    ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles_dev(pool, max_tiles);
+    SYCL_CHECK(CHECK_TRY_ERROR(
+        stream->memcpy(tiles_dev.get(), tiles.data(), n_tiles * sizeof(ggml_sycl_grouped_gemm_tile))));
 
-    const ggml_sycl_gg_rows rows = { (char *) const_cast<float *>(src1), nullptr, 0, (size_t) K * sizeof(float), 0 };
-    if (fg_grouped_int8_run<S>(src0_type, src0_base, expert_stride, rows, dst, ggml_sycl_gg_rows{}, tiles_dev.get(),
-                               n_tiles, M, K, total_rows, Npad, tight, reordered, pool, stream)) {
-        return true;
-    }
-    ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, grouped_gemm_packed_capacity((size_t) K * Npad));
-    grouped_gemm_pack_b<typename S::EB, S::BN>(rows, packed_b.get(), tiles_dev.get(), Npad, (int) K, (int) total_rows, tight, stream);
+    ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * max_tiles * S::BN);
+    grouped_gemm_pack_b<S>(src1, packed_b.get(), tiles_dev.get(), Npad, (int) K, stream);
 
-    const grouped_gemm_launcher<S> launcher{ (const char *) src0_base, expert_stride, tiles_dev.get(), packed_b.get(),
-                                             dst, (int) M, Npad, (int) K, tight, ggml_sycl_gg_rows{}, arms, n_tiles,
-                                             groups_m, stream };
-    return launcher.run(src0_type, reordered);
+    const typename S::tsb *             packed    = packed_b.get();
+    const ggml_sycl_grouped_gemm_tile * tiles_ptr = tiles_dev.get();
+    const char *                        src0_dd   = (const char *) src0_base;
+    return fg_visit_type(src0_type, reordered, [&](auto tag) {
+        using T = decltype(tag);
+        grouped_dequant_gemm_launch<S, typename T::type, T::reordered>(src0_dd, expert_stride, tiles_ptr, packed, dst,
+                                                                       (int) M, Npad, (int) K, n_tiles, groups_m,
+                                                                       stream);
+    });
 }
 
-bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, const void * src0_base, size_t expert_stride,
+bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
                                     const float * src1, int32_t src1_prec, float * dst,
                                     const int64_t * expert_row_offsets, int64_t n_as, int64_t M, int64_t K,
-                                    int64_t total_rows, bool reordered, std::vector<ggml_sycl_gg_tile> & tiles,
+                                    int64_t total_rows, std::vector<ggml_sycl_grouped_gemm_tile> & tiles,
                                     ggml_sycl_pool & pool, dpct::queue_ptr stream) {
     int64_t n_active = 0;
     for (int64_t e = 0; e < n_as; ++e) {
         n_active += expert_row_offsets[e + 1] > expert_row_offsets[e];
     }
-    if (!ggml_sycl_xmx_gather_type_enabled(src0_type)) {
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type(src0_type, reordered, [](auto) {})) {
         return false;
     }
-    if (!ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows)) {
+    if (!ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows, n_active)) {
         return false;
     }
-    // HOST_TABLE makes the host arm decide exactly as the device arm does, so a whole-op A/B
-    // compares the same algorithm. Without it the two gates disagree for a slice-heavy node and
-    // the host falls back to the per-expert library GEMM, which is a different computation.
-    const int64_t n_active_gate = (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_HOST_TABLE) ?
-                                      std::min(n_as, total_rows) : n_active;
-    if (!ggml_sycl_grouped_dequant_gemm_width_ok(total_rows, n_active_gate)) {
-        return false;
-    }
-    if (reordered && !ggml_sycl_fused_dequant_gemm_reorder_ok(src0_type)) {
-        return false;
-    }
-    // the SoA offsets are derived from the slice block count, so a slice must be exactly that
-    GGML_ASSERT(!reordered ||
-                expert_stride == (size_t) M * (K / ggml_blck_size(src0_type)) * ggml_type_size(src0_type));
-    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), { { src0_type, reordered } });
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);
     if (combo < 0) {
         return false;
     }
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
         launched = fg_grouped_run<decltype(s)>(src0_type, reordered, src0_base, expert_stride, src1, dst,
-                                               expert_row_offsets, n_as, M, K, total_rows, n_active, tiles, pool,
-                                               stream);
+                                               expert_row_offsets, n_as, M, K, tiles, pool, stream);
     });
     return launched;
 }
 
-// One work-group builds the whole MUL_MAT_ID schedule: counting sort of the routed rows by
-// expert id, then the row mapping and the tile table. Single work-group so the three phases can
-// be separated by group barriers instead of by separate dispatches.
+// One work-group sorts routes by expert and builds the tile table.
 static constexpr int MMID_SCHED_WG = 256;
 
 using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
@@ -3064,12 +1229,13 @@ using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed
 
 bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
                                    int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
-                                   ggml_sycl_gg_tile * tiles, uint32_t * expert_offsets, dpct::queue_ptr stream) {
-    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0) {
+                                   ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
+                                   dpct::queue_ptr stream) {
+    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens) {
         return false;
     }
     const int64_t n_routes = n_tokens * n_ids;
-    if (n_routes > INT32_MAX || n_tiles_max <= 0) {
+    if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, GGML_SYCL_FG_BN)) {
         return false;
     }
 
@@ -3119,8 +1285,7 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                 }
                 sycl::group_barrier(grp);
 
-                // within one expert the order is atomic arrival order, not the host's stable
-                // (token, slot); the slice contents are the same set of rows either way
+                // Atomic arrival order can differ from the host sort; each expert gets the same rows.
                 for (int64_t r = tid; r < n_routes; r += MMID_SCHED_WG) {
                     const int64_t   token  = r / n_ids;
                     const int64_t   slot   = r - token * n_ids;
@@ -3167,711 +1332,114 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
     return true;
 }
 
-bool ggml_sycl_grouped_dequant_gemm_dev_ok(ggml_type src0_type, int64_t M, int64_t K, int64_t total_rows,
-                                           int64_t n_as, bool reordered, int32_t src1_prec, dpct::queue_ptr stream) {
-    if (!ggml_sycl_xmx_gather_type_enabled(src0_type)) {
+template <typename S>
+static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
+                                   ggml_sycl_grouped_gemm_rows src1, ggml_sycl_grouped_gemm_rows dst,
+                                   const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
+                                   int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool,
+                                   dpct::queue_ptr stream) {
+    if constexpr (S::BN != GGML_SYCL_FG_BN) {
         return false;
-    }
-    if (!ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows)) {
-        return false;
-    }
-    if (!(g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_UNBOUNDED)) {
-        const int64_t n_active_max = std::min(n_as, total_rows);
-        if (!ggml_sycl_grouped_dequant_gemm_width_ok(total_rows, n_active_max)) {
+    } else {
+        const int64_t total_rows = n_tokens * n_ids;
+        const int64_t max_tiles = grouped_gemm_max_tiles(total_rows, n_as, S::BN);
+        if (max_tiles > INT32_MAX / S::BN) {
             return false;
         }
-    }
-    if (reordered && !ggml_sycl_fused_dequant_gemm_reorder_ok(src0_type)) {
-        return false;
-    }
-    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS) {
-        return false;
-    }
-    // the device builds its tiles GGML_SYCL_FG_BN wide
-    return fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec, GGML_SYCL_FG_BN),
-                          { { src0_type, reordered } }) >= 0;
-}
-
-template <typename S>
-static bool fg_grouped_dev_run(ggml_type src0_type, const void * src0_base, size_t expert_stride,
-                               const ggml_sycl_gg_rows & src1, const ggml_sycl_gg_rows & dst,
-                               const ggml_sycl_gg_tile * tiles_dev, int64_t n_tiles_max, int64_t M, int64_t K,
-                               int64_t total_rows, bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    static_assert(S::BN == GGML_SYCL_FG_BN, "the device schedule builds GGML_SYCL_FG_BN-wide tiles");
-    const fg_arms arms     = fg_pick_arms(reordered);
-    const int     mrows    = fg_is_tuned<S>() ? arms.mrows : S::SG_ROWS;
-    const int64_t groups_m = (M + mrows - 1) / mrows;
-    // ONE source for the packed-B column stride: the pack below and the GEMM must agree exactly.
-    // The tight layout is what makes this buffer independent of the tile count: it is sized by the
-    // routed rows, which the host knows without the schedule.
-    const bool    tight    = (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_PACKB_TIGHT) != 0;
-    const int     Npad     = (int) (tight ? ggml_sycl_grouped_gemm_tight_npad(total_rows) : n_tiles_max * S::BN);
-
-    if (fg_grouped_int8_run<S>(src0_type, src0_base, expert_stride, src1, nullptr, dst, tiles_dev, n_tiles_max, M, K,
-                               total_rows, Npad, tight, reordered, pool, stream)) {
-        return true;
-    }
-    // Npad depends only on the routed row count here, so the exact size is as stable as the rounded one
-    const size_t packed_b_size = (g_ggml_sycl_mem_save & GGML_SYCL_MEM_SAVE_PACKB_EXACT) ?
-                                     (size_t) K * Npad : grouped_gemm_packed_capacity((size_t) K * Npad);
-    ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, packed_b_size);
-    grouped_gemm_pack_b<typename S::EB, S::BN>(src1, packed_b.get(), tiles_dev, Npad, (int) K, (int) total_rows, tight, stream);
-
-    const grouped_gemm_launcher<S> launcher{ (const char *) src0_base, expert_stride, tiles_dev, packed_b.get(),
-                                             nullptr, (int) M, Npad, (int) K, tight, dst, arms, n_tiles_max,
-                                             groups_m, stream };
-    return launcher.run(src0_type, reordered);
-}
-
-bool ggml_sycl_grouped_dequant_gemm_dev(ggml_type src0_type, const void * src0_base, size_t expert_stride,
-                                        const ggml_sycl_gg_rows & src1, int32_t src1_prec, const ggml_sycl_gg_rows & dst,
-                                        const ggml_sycl_gg_tile * tiles_dev,
-                                        int64_t n_tiles_max, int64_t M, int64_t K, int64_t total_rows,
-                                        bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    // the SoA offsets are derived from the slice block count, so a slice must be exactly that
-    GGML_ASSERT(!reordered ||
-                expert_stride == (size_t) M * (K / ggml_blck_size(src0_type)) * ggml_type_size(src0_type));
-
-    static std::atomic<int> gg_dev_trace_left{ getenv("GGML_SYCL_GG_TRACE") ? 6 : 0 };
-    if (gg_dev_trace_left.fetch_sub(1) > 0) {
-        fprintf(stderr, "[GG-DEV] fired type=%s reordered=%d M=%ld K=%ld tiles_max=%ld\n",
-                ggml_type_name(src0_type), (int) reordered, (long) M, (long) K, (long) n_tiles_max);
-    }
-
-    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec, GGML_SYCL_FG_BN),
-                                     { { src0_type, reordered } });
-    if (combo < 0) {
-        return false;
-    }
-    bool launched = false;
-    fg_visit_combo(combo, [&](auto s) {
-        using S = decltype(s);
-        if constexpr (S::BN == GGML_SYCL_FG_BN) {
-            launched = fg_grouped_dev_run<S>(src0_type, src0_base, expert_stride, src1, dst, tiles_dev, n_tiles_max,
-                                             M, K, total_rows, reordered, pool, stream);
+        const int Npad = (int) (max_tiles * S::BN);
+        ggml_sycl_pool_alloc<mmid_row_mapping> rows(pool, total_rows);
+        ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
+        ggml_sycl_pool_alloc<uint32_t> offsets(pool, n_as + 1);
+        if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles,
+                                           rows.get(), tiles.get(), offsets.get(), stream)) {
+            return false;
         }
-    });
-    return launched;
-}
-
-template <typename S, typename T, bool REORDERED, bool GRF256, bool REUSE_C>
-struct fg_gate_up_pack_kernel {
-    const char * gate;
-    const char * up;
-    size_t expert_stride;
-    const ggml_sycl_gg_tile * tiles;
-    const typename S::tsb * input;
-    typename S::tsb * output;
-    int F;
-    int K;
-    int Npad;
-    bool merged;
-    sycl::local_accessor<typename S::tsa, 1> tile_a;
-    sycl::local_accessor<float, 1> tile_c;
-
-    [[sycl::reqd_sub_group_size(ggml_sycl_xmx::hw_sub_group_size(S::SG))]]
-    void operator()(sycl::nd_item<2> item) const {
-        if constexpr (fg_built<S::SG>()) {
-            constexpr int MT = S::SG_ROWS / S::TM;
-            constexpr int CF = fg_tile_c_floats<S, true>();
-            constexpr int AI = fg_a_image<S::SG_ROWS>();
-            const int t = item.get_group(0);
-            const auto tile = tiles[t];
-            if (tile.n1 <= tile.n0) {
-                return;
-            }
-            const auto sg = ggml_sycl_xmx::sub_group_of<S::SG>(item);
-            const int split = sg.get_group_id()[0];
-            const int lane = sg.get_local_id()[0];
-            const int m0 = item.get_group(1) * S::SG_ROWS;
-            const int row = m0 + lane;
-            const int blocks = K / fg_block_traits<T>::qk;
-            const int nblocks = (merged ? 2 * F : F) * blocks;
-            const T * weights[2] = {
-                (const T *) (gate + (size_t) tile.expert * expert_stride),
-                (const T *) (up + (size_t) tile.expert * expert_stride),
-            };
-            const uint32_t * grid = fg_stage_grid_slm<T, true, (REUSE_C ? CF : 2 * CF), 0>(tile_c, item);
-            mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, S::TM, S::TN> acc[2][MT][S::NT];
+        src1.map = rows.get();
+        dst.map = rows.get();
+        ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+        const ggml_sycl_grouped_gemm_tile * tile_ptr = tiles.get();
+        typename S::tsb * packed = packed_b.get();
+        using E = typename S::EB;
+        constexpr int V = S::VNNI;
+        stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
+            const size_t idx = id[0];
+            const int kq = idx / Npad;
+            const int n = idx - (size_t) kq * Npad;
+            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
+            const int row = tile.n0 + n % S::BN;
+            typename S::tsb vals[V] = {};
+            if (row < tile.n1) {
+                const mmid_row_mapping mapping = src1.map[row];
+                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
 #pragma unroll
-            for (int q = 0; q < 2; ++q) {
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-                    for (int nt = 0; nt < S::NT; ++nt) {
-                        mx::joint_matrix_fill(sg, acc[q][mt][nt], 0.0f);
-                    }
+                for (int v = 0; v < V; ++v) {
+                    vals[v] = E::cvt(in[v]);
                 }
             }
-            const auto bptr = sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                       sycl::access::decorated::no>(input);
-            const int steps = K / FG_BK;
-            for (int kb = split * steps / FG_KSPLIT; kb < (split + 1) * steps / FG_KSPLIT; ++kb) {
+            typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
 #pragma unroll
-                for (int q = 0; q < 2; ++q) {
-                    typename S::EA::pair values[FG_BK / 2];
-                    const int wr = (row < F ? row : 0) + (merged && q == 1 ? F : 0);
-                    if (row < F) {
-                        if constexpr (REORDERED) {
-                            fg_reorder_stage_grid<typename S::EA, T>((const uint8_t *) weights[q], wr * blocks,
-                                                                     nblocks, kb, values, grid);
-                        } else {
-                            fg_stage_a_grid<typename S::EA, T>(weights[q] + (size_t) wr * blocks, kb, values, grid);
-                        }
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < FG_BK / 2; ++j) {
-                            values[j] = S::EA::make(0.0f, 0.0f);
-                        }
-                    }
-                    auto * a = (typename S::EA::pair *) &tile_a[q * AI + split * S::SG_ROWS * FG_BK +
-                                                                               fg_a_row_off<S, true>(lane)];
-#pragma unroll
-                    for (int kt = 0; kt < FG_BK / S::TK; ++kt) {
-#pragma unroll
-                        for (int j = 0; j < S::TK / 2; ++j) {
-                            a[kt * (S::TM * S::TK / 2) + j] = values[kt * (S::TK / 2) + j];
-                        }
-                    }
-                }
-                ggml_sycl_xmx::group_barrier(sg);
-#pragma unroll
-                for (int kt = 0; kt < FG_BK / S::TK; ++kt) {
-                    mx::joint_matrix<sycl::sub_group, typename S::tb, mx::use::b, S::TK, S::TN, S::b_layout> b[S::NT];
-#pragma unroll
-                    for (int nt = 0; nt < S::NT; ++nt) {
-                        mx::joint_matrix_load(sg, b[nt], bptr + (size_t) ((kb * FG_BK + kt * S::TK) / S::VNNI) *
-                            Npad * S::VNNI + (t * S::BN + nt * S::TN) * S::VNNI, Npad * S::VNNI);
-                    }
-#pragma unroll
-                    for (int q = 0; q < 2; ++q) {
-#pragma unroll
-                        for (int mt = 0; mt < MT; ++mt) {
-                            mx::joint_matrix<sycl::sub_group, typename S::ta, mx::use::a, S::TM, S::TK, mx::layout::row_major> a;
-                            mx::joint_matrix_load(sg, a, tile_a.template get_multi_ptr<sycl::access::decorated::no>() +
-                                q * AI + split * S::SG_ROWS * FG_BK + fg_a_tile_off<S, true>(mt, kt), S::TK);
-#pragma unroll
-                            for (int nt = 0; nt < S::NT; ++nt) {
-                                mx::joint_matrix_mad(sg, acc[q][mt][nt], a, b[nt], acc[q][mt][nt]);
-                            }
-                        }
-                    }
-                }
-                ggml_sycl_xmx::group_barrier(sg);
+            for (int v = 0; v < V; ++v) {
+                out[v] = vals[v];
             }
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                if (mt > 0) {
-                    sycl::group_barrier(item.get_group());
-                }
-                constexpr int OUTPUTS = S::TM * S::BN / S::WG_SIZE;
-                float gates[REUSE_C ? OUTPUTS : 1];
-#pragma unroll
-                for (int q = 0; q < 2; ++q) {
-                    if constexpr (REUSE_C) {
-                        if (q > 0) {
-                            // All gate reads must finish before the up store reuses tile_c.
-                            sycl::group_barrier(item.get_group());
-                        }
-                    }
-#pragma unroll
-                    for (int nt = 0; nt < S::NT; ++nt) {
-                        mx::joint_matrix_store(sg, acc[q][mt][nt],
-                            tile_c.template get_multi_ptr<sycl::access::decorated::no>() + (REUSE_C ? 0 : q * CF) +
-                            split * S::TM * S::BN + nt * S::TN, S::BN, mx::layout::row_major);
-                    }
-                    if constexpr (REUSE_C) {
-                        sycl::group_barrier(item.get_group());
-                        if (q == 0) {
-#pragma unroll
-                            for (int j = 0; j < OUTPUTS; ++j) {
-                                const int idx = item.get_local_linear_id() + j * S::WG_SIZE;
-                                const int r = idx / S::BN;
-                                const int c = idx % S::BN;
-                                float g = 0.0f;
-#pragma unroll
-                                for (int k = 0; k < FG_KSPLIT; ++k) {
-                                    g += tile_c[k * S::TM * S::BN + r * S::BN + c];
-                                }
-                                gates[j] = g;
-                            }
-                        }
-                    }
-                }
-                if constexpr (!REUSE_C) {
-                    sycl::group_barrier(item.get_group());
-                }
-                auto store = [&](const int idx, float g) {
-                    const int r = idx / S::BN;
-                    const int c = idx % S::BN;
-                    const int m = m0 + mt * S::TM + r;
-                    if (m < F) {
-                        float value = 0.0f;
-                        if (c < tile.n1 - tile.n0) {
-                            float u = 0.0f;
-#pragma unroll
-                            for (int k = 0; k < FG_KSPLIT; ++k) {
-                                if constexpr (!REUSE_C) {
-                                    g += tile_c[k * S::TM * S::BN + r * S::BN + c];
-                                }
-                                u += tile_c[(REUSE_C ? 0 : CF) + k * S::TM * S::BN + r * S::BN + c];
-                            }
-                            value = (g / (1.0f + sycl::exp(-g))) * u;
-                        }
-                        output[((size_t) (m / S::VNNI) * Npad + t * S::BN + c) * S::VNNI + m % S::VNNI] =
-                            S::EB::cvt(value);
-                    }
-                };
-                if constexpr (REUSE_C) {
-#pragma unroll
-                    for (int j = 0; j < OUTPUTS; ++j) {
-                        store(item.get_local_linear_id() + j * S::WG_SIZE, gates[j]);
-                    }
-                } else {
-                    for (int idx = item.get_local_linear_id(); idx < S::TM * S::BN; idx += S::WG_SIZE) {
-                        store(idx, 0.0f);
-                    }
-                }
-            }
-        }
-    }
-
-    auto get(syclexp::properties_tag) const {
-        if constexpr (GRF256) {
-            return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
-        } else {
-            return syclexp::properties{};
-        }
-    }
-};
-
-template <typename S, typename T, bool REORDERED, bool GRF256, bool REUSE_C = false>
-static void fg_gate_up_pack_launch(const ggml_tensor * wu, const ggml_tensor * wg, const ggml_sycl_gg_tile * tiles,
-                                    const typename S::tsb * input, typename S::tsb * output,
-                                    int F, int K, int Npad, int count, dpct::queue_ptr stream) {
-    if constexpr (GGML_SYCL_FG_BUILD_SG(S::SG)) {
-        stream->submit([&](sycl::handler & cgh) {
-            sycl::local_accessor<typename S::tsa, 1> a(2 * fg_a_image<S::SG_ROWS>(), cgh);
-            sycl::local_accessor<float, 1> c((REUSE_C ? 1 : 2) * fg_tile_c_floats<S, true>() + fg_grid_traits<T>::dwords, cgh);
-            cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(count, ((F + S::SG_ROWS - 1) / S::SG_ROWS) * S::WG_SIZE),
-                                              sycl::range<2>(1, S::WG_SIZE)),
-                fg_gate_up_pack_kernel<S, T, REORDERED, GRF256, REUSE_C>{ (const char *) (wg ? wg : wu)->data,
-                    (const char *) wu->data, wu->nb[2], tiles, input, output, F, K, Npad, wg == nullptr, a, c });
+        });
+        const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
+        return fg_visit_type(src0_type, reordered, [&](auto tag) {
+            using T = decltype(tag);
+            grouped_dequant_gemm_launch<S, typename T::type, T::reordered>((const char *) src0_base, expert_stride,
+                tile_ptr, packed, (float *) dst.base, (int) M, Npad, (int) K, max_tiles, groups_m, stream, dst);
         });
     }
 }
 
-template <typename S>
-static bool fg_gate_up_pack(const ggml_tensor * wu, const ggml_tensor * wg, bool reordered, bool grf256,
-                             const ggml_sycl_gg_tile * tiles, const typename S::tsb * input,
-                             typename S::tsb * output, int F, int K, int Npad, int count, dpct::queue_ptr stream) {
-    static const bool reuse_c = ggml_sycl_get_env("GGML_SYCL_MMID_GATE_UP_REDUCE_REUSE", 1) != 0;
-    auto launch = [&](auto tag) {
-        using T = decltype(tag);
-        if (ggml_sycl_grouped_gemm_esimd_enabled() &&
-            ggml_sycl_gate_up_esimd<typename T::type>((const char *) (wg ? wg : wu)->data, (const char *) wu->data,
-                                                      wu->nb[2], tiles, input, output, F, K, Npad, wg == nullptr,
-                                                      T::reordered, count, stream)) {
-            return;
-        }
-        if (grf256 && reuse_c) {
-            fg_gate_up_pack_launch<S, typename T::type, T::reordered, true, true>(wu, wg, tiles, input, output, F, K, Npad, count, stream);
-        } else if (grf256) {
-            fg_gate_up_pack_launch<S, typename T::type, T::reordered, true>(wu, wg, tiles, input, output, F, K, Npad, count, stream);
-        } else {
-            fg_gate_up_pack_launch<S, typename T::type, T::reordered, false>(wu, wg, tiles, input, output, F, K, Npad, count, stream);
-        }
-    };
-    return fg_visit_gate_up_type(wu->type, reordered, launch);
-}
-
-template <int BN>
-static void fg_moe_map_tiles(const ggml_sycl_gg_tile * tiles, const mmid_row_mapping * full_map,
-                             ggml_sycl_gg_tile * batch_tiles, mmid_row_mapping * dense, mmid_row_mapping * map,
-                             int count, dpct::queue_ptr stream) {
-    stream->parallel_for(sycl::range<1>((size_t) count * BN), [=](sycl::id<1> id) {
-        const int row = id[0], t = row / BN, col = row % BN;
-        const auto src = tiles[t];
-        if (col == 0) {
-            batch_tiles[t] = { src.expert, t * BN, t * BN + src.n1 - src.n0 };
-        }
-        dense[row] = { 0, row };
-        map[row] = col < src.n1 - src.n0 ? full_map[src.n0 + col] : mmid_row_mapping{0, 0};
-    });
-}
-
-template <int BN>
-static void fg_moe_swiglu(float * act, const ggml_sycl_gg_tile * tiles, int count, int F, dpct::queue_ptr stream) {
-    stream->parallel_for(sycl::range<1>((size_t) count * BN * F), [=](sycl::id<1> id) {
-        const size_t row = id[0] / F, f = id[0] % F;
-        const auto tile = tiles[row / BN];
-        if (row < (size_t) tile.n1) {
-            float * a = act + row * 2 * F;
-            const float gate = a[f];
-            a[f] = (gate / (1.0f + sycl::exp(-gate))) * a[F + f];
-        }
-    });
-}
-
-template <typename S>
-static void fg_tiled_moe_run(ggml_backend_sycl_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * down,
-                              int tile_batch, bool up_reordered, bool down_reordered,
-                              ggml_tensor * red_dst, const ggml_tensor * red_w) {
-    const ggml_tensor * wu = up->src[0];
-    const ggml_tensor * wd = down->src[0];
-    const ggml_tensor * wg = gate ? gate->src[0] : nullptr;
-    const bool gr = wg && static_cast<const ggml_tensor_extra_gpu *>(wg->extra) &&
-                    static_cast<const ggml_tensor_extra_gpu *>(wg->extra)->optimized_feature.is_reordered();
-    const ggml_tensor * x = up->src[1];
-    const ggml_tensor * ids = up->src[2];
-    static const bool fuse_swiglu_pack = ggml_sycl_get_env("GGML_SYCL_MMID_SWIGLU_PACK", 1) != 0;
-    const int K = wu->ne[0], F = wd->ne[0], M = wd->ne[1];
-    const int64_t routes = ids->ne[0] * ids->ne[1];
-    const int64_t n_tiles = ggml_sycl_grouped_gemm_max_tiles(routes, wu->ne[2]);
-    const int batch = std::min<int64_t>(tile_batch, n_tiles);
-    static_assert(S::BN == GGML_SYCL_FG_BN, "the MoE schedule uses fixed-width tiles");
-    const int rows = batch * S::BN;
-    auto stream = ctx.stream();
-    auto & pool = ctx.pool();
-    ggml_sycl_pool_alloc<mmid_row_mapping> route_map(pool, routes);
-    ggml_sycl_pool_alloc<ggml_sycl_gg_tile> schedule(pool, n_tiles);
-    ggml_sycl_pool_alloc<uint32_t> offsets(pool, wu->ne[2] + 1);
-    ggml_sycl_pool_alloc<mmid_row_mapping> tile_map(pool, rows);
-    ggml_sycl_pool_alloc<ggml_sycl_gg_tile> tiles(pool, batch);
-    ggml_sycl_pool_alloc<mmid_row_mapping> dense_map(pool, rows);
-    ggml_sycl_pool_alloc<float> activation(pool, (size_t) rows * 2 * F);
-    ggml_sycl_pool_alloc<typename S::tsb> packed(pool, (size_t) rows * std::max(K, F));
-    GGML_ASSERT(ggml_sycl_build_mmid_schedule((const int32_t *) ids->data, ids->nb[1], wu->ne[2],
-                    ids->ne[0], ids->ne[1], n_tiles, route_map.get(), schedule.get(), offsets.get(), stream));
-    auto * map = tile_map.get();
-    auto * tt = tiles.get();
-    auto * dense = dense_map.get();
-    auto * act = activation.get();
-    const auto * full_map = route_map.get();
-    const auto * full_tiles = schedule.get();
-    const ggml_sycl_gg_rows input = { (char *) x->data, map, x->ne[1], x->nb[1], x->nb[2] };
-    // with red_dst, the down GEMM adds weight * row into the [n_embd, n_tokens] MoE output instead
-    const ggml_sycl_gg_rows output = red_dst
-        ? ggml_sycl_gg_rows{ (char *) red_dst->data, map, 1, 0, red_dst->nb[1], (const char *) red_w->data, red_w->nb[1], red_w->nb[2] }
-        : ggml_sycl_gg_rows{ (char *) down->data, map, down->ne[1], down->nb[1], down->nb[2] };
-    const ggml_sycl_gg_rows local = { (char *) act, nullptr, 1, (size_t) 2 * F * sizeof(float), 0 };
-    const fg_arms ua = fg_pick_arms(up_reordered), da = fg_pick_arms(down_reordered);
-    const fg_arms ga = fg_pick_arms(gr);
-    const int gm = fg_is_tuned<S>() ? ga.mrows : S::SG_ROWS;
-    const int um = fg_is_tuned<S>() ? ua.mrows : S::SG_ROWS;
-    const int dm = fg_is_tuned<S>() ? da.mrows : S::SG_ROWS;
-    static const int gate_up_mode = ggml_sycl_get_env("GGML_SYCL_MMID_GATE_UP_PACK", 2);
-    bool paired = fg_is_tuned<S>() && (gate_up_mode == 1 || gate_up_mode == 2) &&
-        fg_visit_gate_up_type(wu->type, up_reordered, [](auto) {}) &&
-        (!gate || (wg->type == wu->type && gr == up_reordered));
-    static std::atomic<int> trace_left{ getenv("GGML_SYCL_MMID_MOE_TRACE") ? 6 : 0 };
-    if (paired && trace_left.fetch_sub(1) > 0) {
-        fprintf(stderr, "[MMID-GATE-UP-PACK] fired type=%s merged=%d grf256=%d\n",
-                ggml_type_name(wu->type), gate == nullptr, gate_up_mode == 2);
-    }
-    // GGML_SYCL_MMID_INT8 (span 32): the int8 GEMMs where they take the weights, in place of the f16 ones. up / gate read
-    // x quantized once per token and gathered per batch. i8_pair: gate and up in one paired int8 kernel whose epilogue
-    // writes the down GEMM's B (int8 if down is int8, else f16; GGML_SYCL_MMID_INT8_PAIR=0 runs them separately).
-    // i8_down: down on int8, reading the paired kernel's output or the SwiGLU output quantized per route.
-    bool i8_pair = false, i8_up = false, i8_down = false;
-    if constexpr (fg_esimd_combo<S>() && S::SG == 16) {
-        static const bool pair_env = ggml_sycl_get_env("GGML_SYCL_MMID_INT8_PAIR", 1) != 0;
-        const auto ok = [&](const ggml_tensor * w, bool r, int m, int k) {
-            return ggml_sycl_grouped_gemm_int8_span() == 32 &&
-                   ggml_sycl_grouped_gemm_int8_ok(w->type, (const char *) w->data, w->nb[2], m, k, rows, r);
-        };
-        const bool up_ok = ok(wu, up_reordered, gate ? F : 2 * F, K) &&
-                           (!gate || (ok(wg, gr, F, K) && wg->type == wu->type && gr == up_reordered));
-        i8_down = ok(wd, down_reordered, M, F);
-        // the f16 output feeds an f16 down GEMM only
-        i8_pair = up_ok && pair_env && F % 32 == 0 && (i8_down || std::is_same_v<typename S::tsb, sycl::half>);
-        i8_up   = up_ok && !i8_pair;
-        if (i8_pair || i8_up) {
-            paired = false;
-        }
-        if (!i8_pair && paired) {
-            i8_down = false; // the f16 paired pack writes the f16 down input
-        }
-    }
-    auto * down_packed = paired ? (typename S::tsb *) act : packed.get();
-    const int64_t n_tok = x->ne[1] * x->ne[2];
-    // only what the int8 GEMMs use: the pool refuses an empty allocation. Declared in allocation order, since the
-    // VMM pool is a stack and the destructors free in reverse declaration order.
-    const int                      planes = ggml_sycl_grouped_gemm_int8_planes(); // 2 with the two-part split
-    ggml_sycl_pool_alloc<uint32_t> bq(pool);
-    ggml_sycl_pool_alloc<float>    bd(pool);
-    ggml_sycl_pool_alloc<uint32_t> oq(pool);
-    ggml_sycl_pool_alloc<float>    od(pool);
-    ggml_sycl_pool_alloc<uint32_t> xq(pool);
-    ggml_sycl_pool_alloc<float>    xd(pool);
-    if (i8_down && !i8_pair) {
-        // the down input quantized per route (up / gate read x per token, gathered)
-        bq.alloc((size_t) rows * F / 4 * planes);
-        bd.alloc((size_t) rows * F / 32);
-    }
-    if (i8_pair && i8_down) {
-        // the paired kernel's int8 output, while bq / bd still hold its input
-        oq.alloc((size_t) rows * F / 4 * planes);
-        od.alloc((size_t) rows * F / 32);
-    }
-    if (i8_up || i8_pair) {
-        xq.alloc((size_t) n_tok * K / 4 * planes);
-        xd.alloc((size_t) n_tok * K / 32);
-        fg_q8_quantize_rows((const char *) x->data, x->nb[1], (int) n_tok, K, xq.get(), xd.get(), stream);
-    }
-    if (red_dst) {
-        // after the schedule kernels: they are the last readers of anything this may alias
-        stream->memset(red_dst->data, 0, ggml_nbytes(red_dst));
-    }
-    for (int64_t first = 0; first < n_tiles; first += batch) {
-        const int count = std::min<int64_t>(batch, n_tiles - first);
-        fg_moe_map_tiles<S::BN>(full_tiles + first, full_map, tt, dense, map, count, stream);
-        if (i8_pair) {
-            // B straight from x quantized per token: no packed copy
-            GGML_ASSERT(ggml_sycl_gate_up_int8(wu->type, (const char *) (wg ? wg : wu)->data, (const char *) wu->data,
-                                               wu->nb[2], tt, xq.get(), xd.get(),
-                                               i8_down ? (void *) oq.get() : (void *) packed.get(),
-                                               i8_down ? od.get() : nullptr, F, K, rows, wg == nullptr, up_reordered,
-                                               count, stream, map, x->ne[1], n_tok));
-            if (i8_down) {
-                GGML_ASSERT(ggml_sycl_grouped_gemm_int8(wd->type, (const char *) wd->data, wd->nb[2], tt, oq.get(),
-                                                        od.get(), nullptr, M, rows, F, false, output, down_reordered,
-                                                        count, stream));
-            } else {
-                const grouped_gemm_launcher<S> down_launch{ (const char *) wd->data, wd->nb[2], tt, packed.get(), nullptr,
-                        M, rows, F, false, output, da, count, (M + dm - 1) / dm, stream };
-                GGML_ASSERT(down_launch.run(wd->type, down_reordered));
-            }
-            continue;
-        }
-        if (i8_up) {
-            const int up_m = gate ? F : 2 * F;
-            const ggml_sycl_gg_rows up_rows = { (char *) (act + F), dense, 1, 0, (size_t) 2 * F * sizeof(float) };
-            GGML_ASSERT(ggml_sycl_grouped_gemm_int8(wu->type, (const char *) wu->data, wu->nb[2], tt, xq.get(), xd.get(),
-                                                    act, up_m, rows, K, false, gate ? up_rows : ggml_sycl_gg_rows{},
-                                                    up_reordered, count, stream, map, x->ne[1], n_tok));
-            if (gate) {
-                const ggml_sycl_gg_rows gate_rows = { (char *) act, dense, 1, 0, (size_t) 2 * F * sizeof(float) };
-                GGML_ASSERT(ggml_sycl_grouped_gemm_int8(wg->type, (const char *) wg->data, wg->nb[2], tt, xq.get(),
-                                                        xd.get(), nullptr, F, rows, K, false, gate_rows, gr, count,
-                                                        stream, map, x->ne[1], n_tok));
-            }
-        } else {
-            grouped_gemm_pack_b<typename S::EB, S::BN>(input, packed.get(), tt, rows, K, rows, false, stream);
-        }
-        if (i8_up) {
-            // up and gate are done; act holds [gate F][up F] per route
-        } else if (paired) {
-            if constexpr (fg_is_tuned<S>()) {
-                GGML_ASSERT(fg_gate_up_pack<S>(wu, wg, up_reordered, gate_up_mode == 2, tt, packed.get(),
-                                                down_packed, F, K, rows, count, stream));
-            }
-        } else {
-            const int up_m = gate ? F : 2 * F;
-            const ggml_sycl_gg_rows up_rows = { (char *) (act + F), dense, 1, 0, (size_t) 2 * F * sizeof(float) };
-            const grouped_gemm_launcher<S> up_launch{ (const char *) wu->data, wu->nb[2], tt, packed.get(), act,
-                    up_m, rows, K, false, gate ? up_rows : ggml_sycl_gg_rows{}, ua, count, (up_m + um - 1) / um, stream };
-            GGML_ASSERT(up_launch.run(wu->type, up_reordered));
-            if (gate) {
-                const ggml_sycl_gg_rows gate_rows = { (char *) act, dense, 1, 0, (size_t) 2 * F * sizeof(float) };
-                const grouped_gemm_launcher<S> gate_launch{ (const char *) wg->data, wg->nb[2], tt, packed.get(), nullptr,
-                        F, rows, K, false, gate_rows, ga, count, (F + gm - 1) / gm, stream };
-                GGML_ASSERT(gate_launch.run(wg->type, gr));
-            }
-        }
-        if (i8_down) {
-            if (((uintptr_t) local.base | local.nb1) % 32 == 0) {
-                grouped_gemm_pack_b_q8_impl<S::BN, 32, true, true>(local, bq.get(), bd.get(), tt, rows, F, rows, false,
-                                                                    stream);
-            } else {
-                grouped_gemm_pack_b_q8_impl<S::BN, 32, false, true>(local, bq.get(), bd.get(), tt, rows, F, rows, false,
-                                                                     stream);
-            }
-            GGML_ASSERT(ggml_sycl_grouped_gemm_int8(wd->type, (const char *) wd->data, wd->nb[2], tt, bq.get(), bd.get(),
-                                                    nullptr, M, rows, F, false, output, down_reordered, count, stream));
-            continue;
-        }
-        if (!paired) {
-            if (fuse_swiglu_pack) {
-                grouped_gemm_pack_b<typename S::EB, S::BN, true>(local, packed.get(), tt, rows, F, rows, false, stream);
-            } else {
-                fg_moe_swiglu<S::BN>(act, tt, count, F, stream);
-                grouped_gemm_pack_b<typename S::EB, S::BN>(local, packed.get(), tt, rows, F, rows, false, stream);
-            }
-        }
-        const grouped_gemm_launcher<S> down_launch{ (const char *) wd->data, wd->nb[2], tt, down_packed, nullptr,
-                M, rows, F, false, output, da, count, (M + dm - 1) / dm, stream };
-        GGML_ASSERT(down_launch.run(wd->type, down_reordered));
-    }
-}
-
-bool ggml_sycl_mmid_tiled_moe(ggml_backend_sycl_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
-                               const ggml_tensor * glu, ggml_tensor * down, int tile_batch,
-                               ggml_tensor * red_dst, const ggml_tensor * red_w) {
-    const ggml_tensor * wu = up->src[0];
-    const ggml_tensor * wd = down->src[0];
-    const ggml_tensor * x = up->src[1];
-    const ggml_tensor * ids = up->src[2];
-    if (tile_batch <= 0 || tile_batch > 4096 || x->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
-        glu->type != GGML_TYPE_F32 || down->type != GGML_TYPE_F32 || ids->nb[0] != sizeof(int32_t) ||
-        x->ne[2] < 32 || x->ne[3] != 1 || !ggml_is_contiguous(x) || !ggml_is_contiguous(up) ||
-        !ggml_is_contiguous(glu) || !ggml_is_contiguous(down) || !ggml_is_contiguous(wu) || !ggml_is_contiguous(wd) ||
-        wu->ne[1] != (gate ? 1 : 2) * wd->ne[0] || wu->ne[2] != wd->ne[2] || wu->ne[3] != 1 || wd->ne[3] != 1 ||
-        ids != down->src[2] || down->src[1] != glu || wu->ne[0] != x->ne[0] ||
-        x->ne[1] != 1 || up->ne[1] != ids->ne[0] || up->ne[2] != ids->ne[1] ||
-        down->ne[0] != wd->ne[1] || down->ne[1] != ids->ne[0] || down->ne[2] != ids->ne[1]) {
+bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool reordered, int32_t src1_prec,
+                                                      int64_t n_as, int64_t n_ids, int64_t n_tokens,
+                                                      int64_t M, int64_t K, dpct::queue_ptr stream) {
+    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 ||
+        n_ids > INT32_MAX / n_tokens) {
         return false;
     }
-    const auto reordered = [](const ggml_tensor * w) {
-        const auto * e = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
-        return e && e->optimized_feature.is_reordered();
-    };
-    const bool ur = reordered(wu), dr = reordered(wd);
-    const int64_t routes = ids->ne[0] * ids->ne[1];
-    for (const ggml_tensor * op : { up, gate, (const ggml_tensor *) down }) {
-        if (!op) {
-            continue;
-        }
-        const auto * w = op->src[0];
-        if (!ggml_is_contiguous(w) ||
-            !ggml_sycl_grouped_dequant_gemm_dev_ok(w->type, w->ne[1], w->ne[0], routes, w->ne[2],
-                                                   reordered(w), ggml_sycl_src1_prec(op), ctx.stream())) {
-            return false;
-        }
-    }
-    // one combination for the whole chain, moved for the ESIMD GEMMs only if they cover both weights
-    const auto pick = [&](const ggml_tensor * op) {
-        return fg_esimd_remap(ctx.stream(), fg_pick_combo(ctx.stream(), op->src[0]->type, GGML_TYPE_F32, ggml_sycl_src1_prec(op), GGML_SYCL_FG_BN),
-                              { { wu->type, ur }, { wd->type, dr } });
-    };
-    const int combo = pick(up);
-    if (combo != pick(down) ||
-        (gate && (gate->src[1] != x || gate->src[2] != ids || !ggml_are_same_shape(gate, up) ||
-            !ggml_are_same_shape(gate->src[0], wu) || combo != pick(gate)))) {
+    const int64_t total_rows = n_ids * n_tokens;
+    // The active expert count is unknown until the GPU builds the schedule.
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type(src0_type, reordered, [](auto) {}) ||
+        !ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows, std::min(n_as, total_rows),
+                                                (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_UNBOUNDED) != 0)) {
         return false;
     }
+    const sycl::device device = stream->get_device();
+    if (device.get_info<sycl::info::device::max_work_group_size>() < MMID_SCHED_WG ||
+        device.get_info<sycl::info::device::local_mem_size>() < 3 * (n_as + 1) * sizeof(uint32_t)) {
+        return false;
+    }
+    if (grouped_gemm_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN) > INT32_MAX / GGML_SYCL_FG_BN) {
+        return false;
+    }
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);
+    if (combo < 0) {
+        return false;
+    }
+    // the device schedule is built for GGML_SYCL_FG_BN-wide tiles, see fg_grouped_device_run()
+    bool bn_ok = false;
+    fg_visit_combo(combo, [&](auto s) { bn_ok = decltype(s)::BN == GGML_SYCL_FG_BN; });
+    return bn_ok;
+}
+
+bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, const void * src0_base,
+                                           size_t expert_stride, const ggml_sycl_grouped_gemm_rows & src1,
+                                           int32_t src1_prec, const ggml_sycl_grouped_gemm_rows & dst,
+                                           const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
+                                           int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool,
+                                           dpct::queue_ptr stream) {
+    if (src1.ne1 <= 0 || dst.ne1 <= 0 ||
+        !ggml_sycl_grouped_dequant_gemm_device_supported(src0_type, reordered, src1_prec, n_as, n_ids,
+                                                        n_tokens, M, K, stream)) {
+        return false;
+    }
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);
+    bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
-        using S = decltype(s);
-        if constexpr (S::BN == GGML_SYCL_FG_BN) {
-            fg_tiled_moe_run<S>(ctx, up, gate, down, tile_batch, ur, dr, red_dst, red_w);
-        }
+        launched = fg_grouped_device_run<decltype(s)>(src0_type, reordered, src0_base, expert_stride, src1, dst,
+            ids_dev, ids_token_stride, n_as, n_ids, n_tokens, M, K, pool, stream);
     });
-    return true;
+    return launched;
 }
-
-// split-K f32 GEMM for small M*N and long K: a work-item owns one output and one K slice,
-// the KSPLIT partials of an output are summed through the sub-group and SLM
-static constexpr int SK_WG_SIZE      = 256;
-static constexpr int SK_VEC          = 4;
-static constexpr int SK_WIDE_TILE_MN = 16;
-static constexpr int SK_MID_TILE_MN  = 4;
-static constexpr int SK_TINY_TILE_MN = 1;
-static constexpr int SK_MIN_GROUPS   = 32;
-
-template <int TILE_MN, int VEC>
-static void small_gemm_f32(const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ dst,
-                           const int M, const int N, const int K, const int lda, const int ldd,
-                           sycl::local_accessor<float, 1> part, const sycl::nd_item<1> & item) {
-    constexpr int KSPLIT = SK_WG_SIZE / TILE_MN;
-    static_assert(KSPLIT % WARP_SIZE == 0, "an output must own whole sub-groups");
-    constexpr int NSG = KSPLIT / WARP_SIZE;
-
-    const int  lid = item.get_local_id(0);
-    const int  t   = lid / KSPLIT;
-    const int  ks  = lid - t * KSPLIT;
-    const int  o   = item.get_group(0) * TILE_MN + t;
-    const bool ok  = o < M * N;
-    const int  m   = ok ? o % M : 0;
-    const int  n   = ok ? o / M : 0;
-
-    float acc = 0.0f;
-    if (ok) {
-        const float * arow = a + (size_t) m * lda;
-        const float * brow = b + (size_t) n * K;
-        // the k slice index runs fastest, so a sub-group reads a contiguous run of both rows
-        for (int k = ks * VEC; k < K; k += KSPLIT * VEC) {
-            if constexpr (VEC == 4) {
-                const sycl::float4 av = *(const sycl::float4 *) (arow + k);
-                const sycl::float4 bv = *(const sycl::float4 *) (brow + k);
-                acc += av.x() * bv.x() + av.y() * bv.y() + av.z() * bv.z() + av.w() * bv.w();
-            } else {
-                acc += arow[k] * brow[k];
-            }
-        }
-    }
-
-    acc = sycl::reduce_over_group(item.get_sub_group(), acc, std::plus<>());
-    if (ks % WARP_SIZE == 0) {
-        part[t * NSG + ks / WARP_SIZE] = acc;
-    }
-    sycl::group_barrier(item.get_group());
-
-    if (ok && ks == 0) {
-        float sum = 0.0f;
-#pragma unroll
-        for (int s = 0; s < NSG; ++s) {
-            sum += part[t * NSG + s];
-        }
-        dst[(size_t) n * ldd + m] = sum;
-    }
-}
-
-template <int TILE_MN, int VEC>
-static void small_gemm_f32_launch(const float * a, const float * b, float * dst, int M, int N, int K, int lda, int ldd,
-                                  dpct::queue_ptr stream) {
-    const int64_t groups = ((int64_t) M * N + TILE_MN - 1) / TILE_MN;
-    stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> part(SK_WG_SIZE / WARP_SIZE, cgh);
-        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(groups * SK_WG_SIZE), sycl::range<1>(SK_WG_SIZE)),
-                         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                             small_gemm_f32<TILE_MN, VEC>(a, b, dst, M, N, K, lda, ldd, part, item);
-                         });
-    });
-}
-
-template <int TILE_MN>
-static void small_gemm_f32_launch(const float * a, const float * b, float * dst, int M, int N, int K, int lda, int ldd,
-                                  bool vec, dpct::queue_ptr stream) {
-    if (vec) {
-        small_gemm_f32_launch<TILE_MN, SK_VEC>(a, b, dst, M, N, K, lda, ldd, stream);
-    } else {
-        small_gemm_f32_launch<TILE_MN, 1>(a, b, dst, M, N, K, lda, ldd, stream);
-    }
-}
-
-bool ggml_sycl_small_gemm_f32_device_ok(dpct::queue_ptr stream) {
-    static const bool ok =
-        stream->get_device().get_info<sycl::info::device::max_work_group_size>() >= (size_t) SK_WG_SIZE;
-    return ok;
-}
-
-bool ggml_sycl_small_gemm_f32(const float * a, const float * b, float * dst, int64_t M, int64_t N, int64_t K,
-                              int64_t lda, int64_t ldd, dpct::queue_ptr stream) {
-    if (!ggml_sycl_small_gemm_f32_shape_ok(M, N, K, lda, ldd)) {
-        return false;
-    }
-    if (!ggml_sycl_small_gemm_f32_device_ok(stream)) {
-        return false;
-    }
-
-    // one token: the ESIMD mat-vec, when enabled and the shape suits it
-    if (N == 1 && ldd >= M && ggml_sycl_f32_mat_vec_esimd(a, b, dst, M, K, lda, stream)) {
-        return true;
-    }
-
-    const int64_t mn  = M * N;
-    const bool    vec = K % SK_VEC == 0 && lda % SK_VEC == 0 &&
-                        ((uintptr_t) a | (uintptr_t) b) % (SK_VEC * sizeof(float)) == 0;
-
-    // spread the outputs over enough work-groups; when M*N is too small for that, split K deeper instead
-    if (mn >= SK_MIN_GROUPS * SK_WIDE_TILE_MN) {
-        small_gemm_f32_launch<SK_WIDE_TILE_MN>(a, b, dst, (int) M, (int) N, (int) K, (int) lda, (int) ldd, vec, stream);
-    } else if (mn >= SK_MIN_GROUPS * SK_MID_TILE_MN) {
-        small_gemm_f32_launch<SK_MID_TILE_MN>(a, b, dst, (int) M, (int) N, (int) K, (int) lda, (int) ldd, vec, stream);
-    } else {
-        small_gemm_f32_launch<SK_TINY_TILE_MN>(a, b, dst, (int) M, (int) N, (int) K, (int) lda, (int) ldd, vec, stream);
-    }
-    return true;
-}
-
-#endif // GGML_SYCL_FG_PART

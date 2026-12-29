@@ -2,9 +2,9 @@
 #include "fattn-sparse.hpp"
 #include "kq-mask-bits.hpp"
 #include "kv-soa.hpp"
-#include "gemm-decode-esimd.hpp"
 
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#define GGML_SYCL_GROUPED_GEMM_DECODERS_ONLY
+#include "fused-gemm-esimd.cpp"
 
 // spir64_gen builds for other targets cannot compile the 16-wide dpas
 #if !defined(GGML_SYCL_SUPPORT_XMX) || (defined(GGML_SYCL_XMX_AOT_SG) && GGML_SYCL_XMX_AOT_SG != 16)
@@ -27,16 +27,138 @@ constexpr int    FA_XMX_MIN_Q    = 64;              // smaller batches leave row
 constexpr int    FA_XMX_MIN_KV   = 1024;
 constexpr size_t FA_XMX_KV_BYTES = 8 * 1024 * 1024; // f16 K + V unpacked at once, must stay in L2
 
-// K/V types: the ggml type and the block its gg_esimd_a decoder takes
+// K/V types: the ggml type and the block its decoder takes
 #define FA_XMX_KV_TYPES(X)    \
     X(F32,  float)            \
     X(F16,  sycl::half)       \
-    X(BF16, fg_bf16)          \
+    X(BF16, xmx_bf16)         \
     X(Q8_0, block_q8_0)       \
     X(Q4_0, block_q4_0)       \
     X(Q4_1, block_q4_1)       \
     X(Q5_0, block_q5_0)       \
     X(Q5_1, block_q5_1)
+
+using grouped_gemm_esimd::field;
+using grouped_gemm_esimd::static_for;
+
+// W dwords of each of MR rows at the byte offsets o from x, as [row][W]; o need not be dword aligned if `aligned` is false
+template <int W, int MR> ESIMD_INLINE simd<uint32_t, MR * W> gather_rows(const uint8_t * x, const simd<uint32_t, MR> o, const bool aligned) {
+    simd<uint32_t, MR * W>   g;
+    if (aligned) {
+        g = gather<uint32_t, MR * W, W>((const uint32_t *) x, o);
+    } else {
+        // per row: sh is 16 where the run starts on 2 mod 4, else 0; hm keeps the next dword's low
+        // half only where it is needed
+        const simd<uint32_t, MR> oa = o & ~3u;
+        const simd<uint32_t, MR> sh = (o & 2u) << 3;
+        const simd<uint32_t, MR> hm = 0u - (sh >> 4);
+        simd<uint32_t, MR * W>   lo = gather<uint32_t, MR * W, W>((const uint32_t *) x, oa);
+        // the dword after the run holds its last 2 bytes where a row needs it; a row that does not
+        // reads its first dword again rather than past the field
+        const simd<uint32_t, MR> tail = gather<uint32_t, MR>((const uint32_t *) x, oa + ((4u * W) & hm));
+        auto shift = [&](auto vc) SYCL_ESIMD_FUNCTION {
+            constexpr int         v = decltype(vc)::value;
+            simd<uint32_t, MR> a = lo.template select<MR, 1>(v * MR);
+            simd<uint32_t, MR> b;
+            if constexpr (v + 1 < W) {
+                b = lo.template select<MR, 1>((v + 1) * MR);
+            } else {
+                b = tail;
+            }
+            g.template select<MR, 1>(v * MR) = (a >> sh) | ((b << 16) & hm);
+        };
+        static_for<0, W>::run(shift);
+    }
+    if constexpr (W == 1) {
+        return g;
+    } else {
+        simd<uint32_t, MR * W> t;
+        auto row = [&](auto rc) SYCL_ESIMD_FUNCTION {
+            constexpr int r = decltype(rc)::value;
+            t.template select<W, 1>(r * W) = g.template select<W, MR>(r);
+        };
+        static_for<0, MR>::run(row);
+        return t;
+    }
+}
+
+// Rows of one head of a KV cache, blocks of `bs` bytes. SPAN > 0: the fields of each SPAN blocks are stored as streams (kv-soa.hpp).
+template <int MR, int SPAN = 0> struct kv_slice {
+    const uint8_t *    x;
+    simd<uint32_t, MR> r;      // byte offset of each row
+    size_t             stride; // the offsets are multiples of it
+    int                bs;
+    int                x0;     // of row 0 from x, which is dword aligned
+
+    ESIMD_INLINE simd<uint32_t, MR> at(const field & f, const int ib, const int inner) const {
+        int b;
+        if constexpr (SPAN > 0) {
+            b = ib / SPAN * SPAN * bs + SPAN * f.pre + ib % SPAN * f.size;
+        } else {
+            b = ib * bs + f.aos;
+        }
+        return r + (uint32_t) (x0 + b + inner);
+    }
+    ESIMD_INLINE bool dword_aligned(const field & f, const int inner) const {
+        const int b = SPAN > 0 ? SPAN * f.pre + inner : f.aos + inner;
+        return stride % 4 == 0 && (x0 + b) % 4 == 0 && (SPAN > 0 ? f.size : bs) % 4 == 0;
+    }
+    ESIMD_INLINE simd<uint16_t, MR> u16(const field & f, const int ib, const int inner) const {
+        return gather<uint16_t, MR>((const uint16_t *) x, at(f, ib, inner));
+    }
+    ESIMD_INLINE simd<uint32_t, MR> u32(const field & f, const int ib, const int inner) const { return rows<1>(f, ib, inner); }
+    template <int W> ESIMD_INLINE simd<uint32_t, MR * W> rows(const field & f, const int ib, const int inner) const {
+        return gather_rows<W, MR>(x, at(f, ib, inner), dword_aligned(f, inner));
+    }
+};
+
+// dims [32 kb, 32 kb + 32) of the 16 keys of sl, as [16 dims][key][dim]
+template <typename block_t, typename Sl> ESIMD_INLINE void fa_xmx_values(simd<half, 256> * m, const Sl & sl, const int kb) {
+    if constexpr (std::is_same_v<block_t, float> || std::is_same_v<block_t, half> || std::is_same_v<block_t, xmx_bf16>) {
+        constexpr int   PER = 32 / sizeof(block_t); // values of a run of 8 dwords
+        constexpr field QS  = { 0, 32 * (int) sizeof(block_t), 0 };
+#pragma unroll
+        for (int i = 0; i < 32 / PER; ++i) {
+            simd<uint32_t, 128>   q = sl.template rows<8>(QS, kb, i * 32);
+            simd<half, 16 * PER>  t;
+            if constexpr (std::is_same_v<block_t, float>) {
+                t = q.template bit_cast_view<float>();
+            } else if constexpr (std::is_same_v<block_t, half>) {
+                t = q.template bit_cast_view<half>();
+            } else {
+                simd<uint32_t, 16 * PER> w = q.template bit_cast_view<uint16_t>();
+                w <<= 16;
+                t = w.template bit_cast_view<float>();
+            }
+            if constexpr (PER == 16) {
+                m[i] = t;
+            } else {
+                auto vm = m[i / 2].template bit_cast_view<half, 16, 16>();
+                vm.template select<16, 1, 8, 1>(0, i % 2 * 8) = t;
+            }
+        }
+    } else {
+        using F = grouped_gemm_esimd_a<block_t, FA_XMX_KT>;
+        static_assert(F::slm_bytes == 0 && F::qk == 32, "one block a step, no lookup table");
+        typename F::raw  raw;
+        typename F::sb_t sb;
+        F::load(raw, sb, sl, kb, 0);
+        if constexpr (F::whole) {
+            simd<half, 512> all = F::decode_all(raw);
+            auto            am  = all.template bit_cast_view<half, 16, 32>();
+            m[0] = am.template select<16, 1, 16, 1>(0, 0);
+            m[1] = am.template select<16, 1, 16, 1>(0, 16);
+        } else {
+            auto group = [&](auto gc) SYCL_ESIMD_FUNCTION {
+                constexpr int                g = decltype(gc)::value;
+                grouped_gemm_esimd::a_halves v = F::template decode<g>(raw);
+                m[0].template select<128, 1>(g * 128) = v.template select<128, 1>(0);
+                m[1].template select<128, 1>(g * 128) = v.template select<128, 1>(128);
+            };
+            static_for<0, 2>::run(group);
+        }
+    }
+}
 
 // N f16 from a 64-byte aligned address: the element aligned load takes a much slower message
 template <int N> ESIMD_INLINE simd<half, N> fa_xmx_load(const half * p) {
@@ -111,8 +233,7 @@ template <int D> void fa_xmx_pack_q(sycl::queue & q, const fa_xmx_params p) {
 
 // keys c0 .. c1 - 1 to f16, in the dpas B layout of Q K^T (IS_V false) or P V (IS_V true)
 template <typename block_t, int SPAN, int D, bool IS_V> void fa_xmx_unpack_kv(sycl::queue & q, const fa_xmx_params p, const int bs, const int c0, const int c1) {
-    using F = gg_esimd_a<block_t, FA_XMX_KT>;
-    static_assert(F::slm_bytes == 0 && D % F::qk == 0, "whole blocks a head, no lookup table");
+    static_assert(D % 32 == 0, "whole blocks a head");
     q.parallel_for(sycl::nd_range<2>({ (size_t) p.nkvh, (size_t) (c1 - c0 + 15) / 16 }, { 1, 1 }), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int       h    = it.get_global_id(0), g = it.get_global_id(1);
         const uintptr_t base = (uintptr_t) (IS_V ? p.V + h * p.nbv2 : p.K + h * p.nbk2);
@@ -127,19 +248,11 @@ template <typename block_t, int SPAN, int D, bool IS_V> void fa_xmx_unpack_kv(sy
             r = max<int>(row, 0);
         }
         r *= (uint32_t) nb1;
-        const gg_esimd::kv_slice<16, SPAN> sl = { (const uint8_t *) (base & ~(uintptr_t) 3), r, nb1, bs, (int) (base & 3) };
-        typename F::sb_t sb;
+        const kv_slice<16, SPAN> sl = { (const uint8_t *) (base & ~(uintptr_t) 3), r, nb1, bs, (int) (base & 3) };
 #pragma unroll
-        for (int kb = 0; kb < D / GG_QK; ++kb) {
-            typename F::raw raw;
-            gg_esimd_load<F>(raw, sb, sl, kb);
+        for (int kb = 0; kb < D / 32; ++kb) {
             simd<half, 256> m[2]; // [16 dims][key][dim]
-            auto keep = [&](auto gc, gg_esimd::a_vals<half> & v) SYCL_ESIMD_FUNCTION {
-                constexpr int rg = decltype(gc)::value;
-                m[0].template select<128, 1>(rg * 128) = v.template select<128, 1>(0);
-                m[1].template select<128, 1>(rg * 128) = v.template select<128, 1>(128);
-            };
-            gg_esimd_row_groups<F, half, 16>(raw, keep);
+            fa_xmx_values<block_t>(m, sl, kb);
 #pragma unroll
             for (int d = 0; d < 2; ++d) {
                 simd<half, 256> o;
@@ -348,7 +461,7 @@ template <int D, bool IS_V> void fa_xmx_unpack_dispatch(const ggml_tensor * t, s
     switch (t->type) {
 #define FA_XMX_CASE(name, block)                                                                                         \
         case GGML_TYPE_##name:                                                                                           \
-            fa_xmx_unpack_kv<block, 0, D, IS_V>(q, p, ggml_row_size(t->type, gg_esimd_a<block, FA_XMX_KT>::qk), c0, c1); \
+            fa_xmx_unpack_kv<block, 0, D, IS_V>(q, p, ggml_row_size(t->type, 32), c0, c1);                         \
             break;
         FA_XMX_KV_TYPES(FA_XMX_CASE)
 #undef FA_XMX_CASE
