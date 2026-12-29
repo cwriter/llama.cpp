@@ -203,6 +203,7 @@ static void soft_max_back_f32(const float *grad, const float *dstf, float *dst,
     }
 }
 
+// kernel-lint: allow narrow,single (launch_soft_max_kernels|soft_max_f32_sycl)<  # one score and one mask value per item and pass: a sub-group reads 16 consecutive ones, a whole cache line of scores; f16 masks start anywhere
 template <int... Ns, typename T>
 static void launch_soft_max_kernels(const float *           x,
                                     const T *               mask,

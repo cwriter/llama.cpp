@@ -26,6 +26,7 @@ NARROW_MIN = 2
 SINGLE_MIN = 4
 OP_JMPI, OP_WHILE, OP_CALL, OP_GOTO, OP_SEND, OP_SENDC, OP_MATH, OP_DPAS = 0x20, 0x27, 0x2c, 0x2e, 0x31, 0x32, 0x38, 0x59
 SFID_UGM = 15  # untyped global memory
+CACHE_CONST = 9  # cache control ca.cc, which the compiler gives constant memory
 
 
 def images(m):
@@ -54,7 +55,8 @@ def memory_kind(w):
     if op in (0, 4) and dtype in (0, 1, 4, 5):  # load or store of d8, d16, d8u32, d16u32
         return "narrow"
     if op == 0 and vec == 0:
-        return "single"
+        # one dword for the whole thread from constant memory: a field of a captured struct
+        return None if desc >> 15 & 1 and desc >> 16 & 15 == CACHE_CONST else "single"
     return None
 
 
