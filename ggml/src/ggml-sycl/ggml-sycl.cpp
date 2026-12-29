@@ -11324,6 +11324,9 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
                     return false;
                 }
+                if (ggml_get_src_scale(op, 1) != nullptr) { // only the scale of src0 is applied
+                    return false;
+                }
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
 
@@ -11567,11 +11570,13 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_ADD:
         case GGML_OP_ADD_ID:
         case GGML_OP_SUB:
-        case GGML_OP_COUNT_EQUAL:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
         case GGML_OP_REPEAT:
             return true;
+        case GGML_OP_COUNT_EQUAL:
+            return op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_I32 &&
+                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
         case GGML_OP_ARGMAX:
             return op->type == GGML_TYPE_I32 && ggml_sycl_float_type_supported(op->src[0]->type) && op->src[0]->ne[0] > 0;
         case GGML_OP_PAD_REFLECT_1D:
@@ -11603,7 +11608,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             {
                 const ggml_tensor * src0 = op->src[0];
                 return src0 &&
-                       op->type == GGML_TYPE_F32 &&
+                       op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 &&
                        ggml_is_contiguous(src0);
             }
         case GGML_OP_SOFT_MAX:
@@ -11646,7 +11651,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_SUM:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
-            return ggml_is_contiguous(op->src[0]);
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_ARGSORT: {
             const ggml_tensor * src0 = op->src[0];
             return src0 && op->type == GGML_TYPE_I32 &&
