@@ -168,4 +168,11 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
                                            int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool,
                                            dpct::queue_ptr stream);
 
+// the src1 rows of each tile, routed by rows.map or one after another without it -> packed [K/2][Npad][2] of T
+// (sycl::half or bfloat16). Columns past a tile's rows are 0, those of an empty tile are not written. Returns false
+// without launching unless the rows can be read as 32-byte vectors.
+template <typename T>
+bool ggml_sycl_grouped_gemm_pack_lines(const ggml_sycl_grouped_gemm_rows & rows, const ggml_sycl_grouped_gemm_tile * tiles,
+                                       T * packed, int Npad, int K, dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_FUSED_GEMM_HPP

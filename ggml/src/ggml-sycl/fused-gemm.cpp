@@ -54,6 +54,55 @@ static constexpr int64_t grouped_gemm_max_tiles(int64_t total_rows, int64_t n_as
 // BN = 16 split 17 + 17 need 2 + 2 tiles, where the ceil gives 3.
 static_assert(grouped_gemm_max_tiles(34, 2, 16) == 4);
 
+// A work-item moves one 64-byte line of one row, so the tile and route lookups run once per line
+template <typename T>
+bool ggml_sycl_grouped_gemm_pack_lines(const ggml_sycl_grouped_gemm_rows & rows, const ggml_sycl_grouped_gemm_tile * tiles,
+                                       T * packed, int Npad, int K, dpct::queue_ptr stream) {
+    constexpr int LINE = 16;
+    using vec8         = sycl::vec<float, 8>;
+    if (K % LINE != 0 || Npad % GGML_SYCL_FG_BN != 0 || ((uintptr_t) rows.base | rows.nb1 | rows.nb2) % sizeof(vec8) != 0) {
+        return false;
+    }
+    const int local = K / LINE % 4 == 0 ? 4 : 1;
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(K / LINE, Npad), sycl::range<2>(local, GGML_SYCL_FG_BN)),
+        [=](sycl::nd_item<2> it) {
+            const int                         kl   = it.get_global_id(0);
+            const int                         n    = it.get_global_id(1);
+            const ggml_sycl_grouped_gemm_tile tile = tiles[n / GGML_SYCL_FG_BN];
+            if (tile.n1 <= tile.n0) {
+                return;
+            }
+            const int row  = tile.n0 + n % GGML_SYCL_FG_BN;
+            vec8      v[2] = { vec8(0.0f), vec8(0.0f) };
+            if (row < tile.n1) {
+                size_t offset = (size_t) row * rows.nb1;
+                if (rows.map) {
+                    const mmid_row_mapping route = rows.map[row];
+                    const int32_t          slot  = rows.ne1 == 1 ? 0 : route.i1 % (int32_t) rows.ne1;
+                    offset                       = slot * rows.nb1 + route.i2 * rows.nb2;
+                }
+                const vec8 * src = (const vec8 *) (rows.base + offset) + 2 * kl;
+                v[0]             = src[0];
+                v[1]             = src[1];
+            }
+            T * out = packed + ((size_t) kl * (LINE / 2) * Npad + n) * 2;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float f                                    = v[h][j];
+                    out[(size_t) (h * 4 + j / 2) * Npad * 2 + j % 2] = xmx_elem<T>::cvt(f);
+                }
+            }
+        });
+    return true;
+}
+template bool ggml_sycl_grouped_gemm_pack_lines(const ggml_sycl_grouped_gemm_rows &, const ggml_sycl_grouped_gemm_tile *,
+                                                sycl::half *, int, int, dpct::queue_ptr);
+template bool ggml_sycl_grouped_gemm_pack_lines(const ggml_sycl_grouped_gemm_rows &, const ggml_sycl_grouped_gemm_tile *,
+                                                xmx_bf16 *, int, int, dpct::queue_ptr);
+
 // src1 [N][K] -> packed [K/V][Npad][V] so B tiles load straight from global memory
 template <typename E, typename T_src>
 static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N, int Npad, int K,
@@ -1361,27 +1410,33 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         typename S::tsb * packed = packed_b.get();
         using E = typename S::EB;
         constexpr int V = S::VNNI;
-        stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
-            const size_t idx = id[0];
-            const int kq = idx / Npad;
-            const int n = idx - (size_t) kq * Npad;
-            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
-            const int row = tile.n0 + n % S::BN;
-            typename S::tsb vals[V] = {};
-            if (row < tile.n1) {
-                const mmid_row_mapping mapping = src1.map[row];
-                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
-#pragma unroll
-                for (int v = 0; v < V; ++v) {
-                    vals[v] = E::cvt(in[v]);
+        bool lines = false;
+        if constexpr (std::is_same_v<typename S::tsb, sycl::half> || std::is_same_v<typename S::tsb, xmx_bf16>) {
+            lines = ggml_sycl_grouped_gemm_pack_lines(src1, tile_ptr, packed, Npad, (int) K, stream);
+        }
+        if (!lines) {
+            stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
+                const size_t idx = id[0];
+                const int kq = idx / Npad;
+                const int n = idx - (size_t) kq * Npad;
+                const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
+                const int row = tile.n0 + n % S::BN;
+                typename S::tsb vals[V] = {};
+                if (row < tile.n1) {
+                    const mmid_row_mapping mapping = src1.map[row];
+                    const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
+    #pragma unroll
+                    for (int v = 0; v < V; ++v) {
+                        vals[v] = E::cvt(in[v]);
+                    }
                 }
-            }
-            typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-            for (int v = 0; v < V; ++v) {
-                out[v] = vals[v];
-            }
-        });
+                typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
+    #pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    out[v] = vals[v];
+                }
+            });
+        }
         const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
         return fg_visit_type(src0_type, reordered, [&](auto tag) {
             using T = decltype(tag);

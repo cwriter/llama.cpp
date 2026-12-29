@@ -157,43 +157,6 @@ template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
-// the activations of the routes of each tile -> packed [K/2][Npad][2]. A work-item moves one 64-byte line of one
-// row, so the tile and route lookups run once per line. Columns of an empty tile are not written.
-template <typename T>
-static void moe_pack_routes(const ggml_tensor * x, const mmid_row_mapping * map, const ggml_sycl_grouped_gemm_tile * tiles,
-                            T * packed, int Npad, int K, dpct::queue_ptr stream) {
-    constexpr int LINE = 16;
-    using vec8         = sycl::vec<float, 8>;
-    const char * base  = (const char *) x->data;
-    const size_t nb2   = x->nb[2];
-    stream->parallel_for(
-        sycl::nd_range<2>(sycl::range<2>(K / LINE, Npad), sycl::range<2>(K / LINE % 4 == 0 ? 4 : 1, GGML_SYCL_FG_BN)),
-        [=](sycl::nd_item<2> it) {
-            const int                         kg   = it.get_global_id(0);
-            const int                         n    = it.get_global_id(1);
-            const ggml_sycl_grouped_gemm_tile tile = tiles[n / GGML_SYCL_FG_BN];
-            if (tile.n1 <= tile.n0) {
-                return;
-            }
-            const int row = tile.n0 + n % GGML_SYCL_FG_BN;
-            vec8      v[2] = { vec8(0.0f), vec8(0.0f) };
-            if (row < tile.n1) {
-                const vec8 * src = (const vec8 *) (base + map[row].i2 * nb2) + 2 * kg;
-                v[0] = src[0];
-                v[1] = src[1];
-            }
-            T * out = packed + ((size_t) kg * (LINE / 2) * Npad + n) * 2;
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const float f = v[h][j];
-                    out[(size_t) (h * 4 + j / 2) * Npad * 2 + j % 2] = xmx_elem<T>::cvt(f);
-                }
-            }
-        });
-}
-
 // the operand type of the 8x16x16 dpas the ESIMD kernels use for this weight, GGML_TYPE_COUNT if there is none
 static ggml_type moe_operand(const ggml_tensor * op, dpct::queue_ptr stream) {
     const int combo = xmx_pick_combo(stream, op->src[0]->type, GGML_TYPE_F32, ggml_sycl_src1_prec(op),
@@ -271,6 +234,7 @@ static void moe_tiled_run(ggml_backend_sycl_context & ctx, const ggml_tensor * u
         stream->memset(red_dst->data, 0, ggml_nbytes(red_dst));
     }
 
+    const ggml_sycl_grouped_gemm_rows in = { (char *) x->data, route_map.get(), x->ne[1], x->nb[1], x->nb[2] };
     for (int64_t first = 0; first < n_tiles; first += batch) {
         const int                           count = std::min<int64_t>(batch, n_tiles - first);
         const ggml_sycl_grouped_gemm_tile * tiles = schedule.get() + first;
@@ -278,7 +242,7 @@ static void moe_tiled_run(ggml_backend_sycl_context & ctx, const ggml_tensor * u
         T *                                 ap    = act_packed.get();
         const int                           npad  = count * GGML_SYCL_FG_BN;
 
-        moe_pack_routes<T>(x, route_map.get(), tiles, x_packed.get(), npad, K, stream);
+        GGML_ASSERT(ggml_sycl_grouped_gemm_pack_lines(in, tiles, x_packed.get(), npad, K, stream));
 
         moe_visit_type(wu->type, [&](auto tag) {
             using block_q_t = typename decltype(tag)::type;
