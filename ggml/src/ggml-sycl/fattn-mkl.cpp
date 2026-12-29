@@ -656,11 +656,17 @@ static void mkl_fa_q8_vkq_tile(
                 float          bd;
                 mkl_fa_q8_block(V_desc, row, d0 / QK8_0, bq, bd);
                 const sycl::half scale = (sycl::half)bd;
+                // whole blocks, so the 16 bytes exist also past DV; quants are 2-byte aligned at worst
+                const uint16_t * bw = (const uint16_t *)(bq + d0 % QK8_0);
 #pragma unroll
-                for (int d = 0; d < MKL_FA_VKQ_DN; ++d) {
-                    const sycl::half value = d0 + d < DV
-                        ? scale * (sycl::half)bq[d0 % QK8_0 + d] : (sycl::half)0.0f;
-                    tile_v[((t / 2) * MKL_FA_VKQ_DN + d) * 2 + t % 2] = value;
+                for (int d = 0; d < MKL_FA_VKQ_DN; d += 2) {
+                    const uint32_t w = bw[d / 2];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const sycl::half value = d0 + d + j < DV
+                            ? scale * (sycl::half)(int8_t)(w >> (8 * j)) : (sycl::half)0.0f;
+                        tile_v[((t / 2) * MKL_FA_VKQ_DN + d + j) * 2 + t % 2] = value;
+                    }
                 }
             } else {
 #pragma unroll
@@ -776,6 +782,17 @@ static void mkl_fa_dequant_chunk(
                 + (int64_t)chunk_start * d.nb1;
             const int64_t row_halfs = d.nb1 / (int64_t)sizeof(sycl::half);
             const sycl::half * src = (const sycl::half *)base;
+            using half8 = sycl::vec<sycl::half, 8>;
+            if (D % 8 == 0 && ((uintptr_t)base | (uintptr_t)out | (uintptr_t)d.nb1) % sizeof(half8) == 0) {
+                stream->parallel_for(
+                    sycl::range<2>((size_t)this_chunk, (size_t)D / 8),
+                    [=](sycl::item<2> it) {
+                        const int64_t r = it.get_id(0);
+                        const int64_t c = (int64_t)it.get_id(1) * 8;
+                        *(half8 *)(out + r * D + c) = *(const half8 *)(src + r * row_halfs + c);
+                    });
+                break;
+            }
             stream->parallel_for(
                 sycl::range<2>((size_t)this_chunk, (size_t)D),
                 [=](sycl::item<2> it) {

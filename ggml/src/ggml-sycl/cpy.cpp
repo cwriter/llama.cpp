@@ -584,17 +584,27 @@ static void cpy_f32_q8_0_soa(const char * cx, char * cdst, const int ne, const c
     ggml_sycl_q8_0_locate<GGML_SYCL_LAYOUT_SOA_SPAN>(i1.x(), span_off, iblk);
     char * span = row_base + span_off;
 
-    const float * xi   = (const float *) (cx + x_offset);
+    const float * x    = (const float *) (cx + x_offset);
+    float         xi[QK8_0];
     float         amax = 0.0f;
+#pragma unroll
     for (int j = 0; j < QK8_0; ++j) {
-        amax = sycl::fmax(amax, sycl::fabs(xi[j]));
+        xi[j] = x[j];
+        amax  = sycl::fmax(amax, sycl::fabs(xi[j]));
     }
     const float d  = amax / ((1 << 7) - 1);
     const float id = d ? 1.0f / d : 0.0f;
 
-    int8_t * qs = ggml_sycl_q8_0_soa_qs_mut(span, iblk);
-    for (int j = 0; j < QK8_0; ++j) {
-        qs[j] = (int8_t) sycl::round(xi[j] * id);
+    // spans are 16-byte aligned: store the quants as dwords
+    uint32_t * qs = (uint32_t *) ggml_sycl_q8_0_soa_qs_mut(span, iblk);
+#pragma unroll
+    for (int j = 0; j < QK8_0 / 4; ++j) {
+        uint32_t w = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            w |= (uint32_t) (uint8_t) (int8_t) sycl::round(xi[4 * j + b] * id) << (8 * b);
+        }
+        qs[j] = w;
     }
     ggml_sycl_q8_0_soa_set_d(span, iblk, d);
 }
@@ -621,11 +631,12 @@ static void cpy_q8_0_soa_f32(const char * cx, char * cdst, const int ne, const c
     const int64_t dst_offset = cpy_offset(i1, 1, nb10, nb11, nb12, nb13);
 
     using A = ggml_sycl_q8_0_access<GGML_SYCL_LAYOUT_SOA_SPAN>;
-    const int8_t * qs    = A::qs(span, iblk);
-    const float    d     = A::d(span, iblk);
-    float *        cdstf = (float *) (cdst + dst_offset);
+    const sycl::vec<uint32_t, 8> qs    = ggml_sycl_q8_0_soa_load_qs(span, iblk);
+    const float                  d     = A::d(span, iblk);
+    float *                      cdstf = (float *) (cdst + dst_offset);
+#pragma unroll
     for (int j = 0; j < QK8_0; ++j) {
-        cdstf[j] = (float) qs[j] * d;
+        cdstf[j] = (float) (int8_t) (qs[j / 4] >> (8 * (j % 4))) * d;
     }
 }
 

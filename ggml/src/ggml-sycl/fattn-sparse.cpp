@@ -168,7 +168,7 @@ ggml_tensor ggml_sycl_fattn_gathered_view(const ggml_tensor * t, void * data, co
 
 // The same for a SoA-span q8_0 cache (kv-soa.hpp), written back in the canonical block order: the
 // gathered copy is a plain tensor with no layout marker, so every kernel reads it as canonical.
-// One work-item per q8_0 block.
+// One work-item per pair of q8_0 blocks, whose 68 bytes are whole dwords.
 static void sparse_fa_gather_rows_soa(sycl::queue * stream,
                                       const uint8_t * __restrict__ src,
                                       uint8_t * __restrict__ dst,
@@ -182,34 +182,50 @@ static void sparse_fa_gather_rows_soa(sycl::queue * stream,
     GGML_ASSERT(ne0 % GGML_SYCL_KV_SOA_SPAN == 0);
     const int64_t nblk     = ne0 / QK8_0;
     const size_t  row_size = (size_t) nblk * sizeof(block_q8_0);
+    constexpr int PAIR     = 2 * sizeof(block_q8_0) / sizeof(uint32_t);
+    static_assert(GGML_SYCL_KV_SOA_SPAN % (2 * QK8_0) == 0);
 
     stream->parallel_for(
-        sycl::range<3>((size_t) n_head, (size_t) n_kv_g, (size_t) nblk),
+        sycl::range<3>((size_t) n_head, (size_t) n_kv_g, (size_t) nblk / 2),
         [=](sycl::id<3> id) {
             const int64_t h    = (int64_t) id[0];
             const int64_t slot = (int64_t) id[1];
-            const int     b    = (int) id[2];
+            const int     b    = (int) id[2] * 2;
 
-            block_q8_0 * out = (block_q8_0 *) (dst + (size_t) (h * n_kv_g + slot) * row_size) + b;
+            uint32_t * out = (uint32_t *) (dst + (size_t) (h * n_kv_g + slot) * row_size) + (int) id[2] * PAIR;
 
             const int64_t cnt = *count;
             if (slot >= cnt) {  // zeroed for the same reason as in sparse_fa_gather_rows
-                out->d = sycl::half(0.0f);
-                for (int i = 0; i < QK8_0; ++i) {
-                    out->qs[i] = 0;
+                for (int i = 0; i < PAIR; ++i) {
+                    out[i] = 0;
                 }
                 return;
             }
 
-            using A = ggml_sycl_q8_0_access<GGML_SYCL_LAYOUT_SOA_SPAN>;
             const char * row = (const char *) src + (size_t) indices[slot] * src_nb1 + (size_t) h * src_nb2;
             size_t off;
             int    iblk;
             ggml_sycl_q8_0_locate<GGML_SYCL_LAYOUT_SOA_SPAN>((int64_t) b * QK8_0, off, iblk);
-            const int8_t * qs = A::qs(row + off, iblk);
-            out->d = sycl::half(A::d(row + off, iblk));
-            for (int i = 0; i < QK8_0; ++i) {
-                out->qs[i] = qs[i];
+            const char *                 span = row + off;
+            const sycl::vec<uint32_t, 8> q0   = ggml_sycl_q8_0_soa_load_qs(span, iblk);
+            const sycl::vec<uint32_t, 8> q1   = ggml_sycl_q8_0_soa_load_qs(span, iblk + 1);
+            const uint32_t               d    = ((const uint32_t *) (span + GGML_SYCL_KV_SOA_SPAN))[iblk / 2];
+
+            // { d0, q0[32], d1, q1[32] }
+            uint32_t v[PAIR];
+            v[0] = (d & 0xffff) | (q0[0] << 16);
+#pragma unroll
+            for (int i = 1; i < 8; ++i) {
+                v[i] = (q0[i - 1] >> 16) | (q0[i] << 16);
+            }
+            v[8] = (q0[7] >> 16) | (d & 0xffff0000);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[9 + i] = q1[i];
+            }
+#pragma unroll
+            for (int i = 0; i < PAIR; ++i) {
+                out[i] = v[i];
             }
         });
 }

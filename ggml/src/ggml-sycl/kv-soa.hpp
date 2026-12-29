@@ -72,6 +72,13 @@ static __dpct_inline__ void ggml_sycl_q8_0_soa_set_d(char * span, int iblk, floa
     ((sycl::half *) (span + GGML_SYCL_KV_SOA_SPAN))[iblk] = (sycl::half) d;
 }
 
+// The 32 quants of a block as dwords. Spans are 272 bytes and views start on one, so they are 16-byte aligned.
+// Loaded before the caller stores anything: a store the compiler cannot disambiguate splits them into bytes.
+static __dpct_inline__ sycl::vec<uint32_t, 8> ggml_sycl_q8_0_soa_load_qs(const char * span, int iblk) {
+    const auto * p = (const sycl::vec<uint32_t, 4> *) (span + iblk * QK8_0);
+    return { p[0], p[1] };
+}
+
 // True only when the bytes this tensor refers to are permuted. Keyed on the tensor that OWNS
 // the bytes, never on a view's shape: a false answer means "these bytes are canonical", so
 // deciding it from a view is how the first attempt produced garbage.

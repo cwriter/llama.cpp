@@ -211,16 +211,11 @@ static inline void li_load8(const k_t * src, float * out) {
         const sycl::float4 b = *(const sycl::float4 *) (src + 4);
         out[0] = a.x(); out[1] = a.y(); out[2] = a.z(); out[3] = a.w();
         out[4] = b.x(); out[5] = b.y(); out[6] = b.z(); out[7] = b.w();
-    } else if constexpr (std::is_same_v<k_t, sycl::half>) {
-        const sycl::vec<sycl::half, 8> v = *(const sycl::vec<sycl::half, 8> *) src;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            out[j] = static_cast<float>(v[j]);
-        }
     } else {
+        const sycl::vec<k_t, 8> v = *(const sycl::vec<k_t, 8> *) src;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            out[j] = static_cast<float>(src[j]);
+            out[j] = static_cast<float>(k_t(v[j]));
         }
     }
 }
