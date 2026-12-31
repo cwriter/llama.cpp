@@ -35,7 +35,8 @@ constexpr int GGML_SYCL_DMMV_ESIMD_WG_SIZE = 4;
 // which dequantizes two weight blocks and MACs both against a shared activation
 // vector with the two FMA chains interleaved (co-scheduled to hide FMA latency).
 // The "pair" is the (row0,row1) row pair owned by one work-group, so the
-// layout+dequant is written once per quant type here.
+// layout+dequant is written once per quant type here. q3_K..q6_K split it into
+// load() and mac_blocks(), for callers that read the blocks from another layout.
 //
 
 template <ggml_type T> struct esimd_reorder_q_traits;
@@ -246,32 +247,32 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q3_K> {
         return (convert<float>(code) - 32.0f) * d;
     }
 
-    static ESIMD_INLINE void mac_pair(
-            const ptrs & pa, size_t bia,
-            const ptrs & pb, size_t bib, bool has_b,
+    struct block {
+        sycl::ext::intel::esimd::simd<uint8_t, 64> qs;
+        sycl::ext::intel::esimd::simd<uint8_t, 32> hmask;
+        sycl::ext::intel::esimd::simd<uint8_t, 12> scales;
+        float d;
+    };
+
+    static ESIMD_INLINE block load(const ptrs & p, size_t bi) {
+        using namespace sycl::ext::intel::esimd;
+        block r;
+        r.qs     = block_load<uint8_t, 64>(p.qs + bi * (QK_K / 4));
+        r.hmask  = block_load<uint8_t, 32>(p.hmask + bi * (QK_K / 8));
+        r.scales = block_load<uint8_t, 12>(p.scales + bi * 12);
+        r.d      = (float) p.d[bi];
+        return r;
+    }
+
+    static ESIMD_INLINE void mac_blocks(
+            block & a, block & b,
             sycl::ext::intel::esimd::simd<float, 256> & y_vec,
             sycl::ext::intel::esimd::simd<float, 32> & acc_a,
             sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
         using namespace sycl::ext::intel::esimd;
 
-        simd<uint8_t, 64> qs_a     = block_load<uint8_t, 64>(pa.qs + bia * (QK_K / 4));
-        simd<uint8_t, 64> qs_b     = 0;
-        simd<uint8_t, 32> hmask_a  = block_load<uint8_t, 32>(pa.hmask + bia * (QK_K / 8));
-        simd<uint8_t, 32> hmask_b  = 0;
-        simd<uint8_t, 12> scales_a = block_load<uint8_t, 12>(pa.scales + bia * 12);
-        simd<uint8_t, 12> scales_b = 0;
-
-        const float d_a = (float) pa.d[bia];
-        float d_b = 0.0f;
-        if (has_b) {
-            qs_b     = block_load<uint8_t, 64>(pb.qs + bib * (QK_K / 4));
-            hmask_b  = block_load<uint8_t, 32>(pb.hmask + bib * (QK_K / 8));
-            scales_b = block_load<uint8_t, 12>(pb.scales + bib * 12);
-            d_b = (float) pb.d[bib];
-        }
-
-        simd<float, 16> scale_f_a = unpack_scales(scales_a, d_a);
-        simd<float, 16> scale_f_b = unpack_scales(scales_b, d_b);
+        simd<float, 16> scale_f_a = unpack_scales(a.scales, a.d);
+        simd<float, 16> scale_f_b = unpack_scales(b.scales, b.d);
 
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
@@ -284,13 +285,13 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q3_K> {
             // merge in the integer domain: q3 = (q & 3) | (bit << 2) in {0..7},
             // then a single convert + subtract yields q3 - 4 (one convert, not two)
             simd<uint16_t, 32> q3_a = convert<uint16_t>(
-                    (qs_a.select<32, 1>(byte_base) >> shift) & simd<uint8_t, 32>(3));
+                    (a.qs.select<32, 1>(byte_base) >> shift) & simd<uint8_t, 32>(3));
             q3_a |= convert<uint16_t>(
-                    ((hmask_a >> simd<uint8_t, 32>((uint8_t) s)) & simd<uint8_t, 32>(1)) << simd<uint8_t, 32>(2));
+                    ((a.hmask >> simd<uint8_t, 32>((uint8_t) s)) & simd<uint8_t, 32>(1)) << simd<uint8_t, 32>(2));
             simd<uint16_t, 32> q3_b = convert<uint16_t>(
-                    (qs_b.select<32, 1>(byte_base) >> shift) & simd<uint8_t, 32>(3));
+                    (b.qs.select<32, 1>(byte_base) >> shift) & simd<uint8_t, 32>(3));
             q3_b |= convert<uint16_t>(
-                    ((hmask_b >> simd<uint8_t, 32>((uint8_t) s)) & simd<uint8_t, 32>(1)) << simd<uint8_t, 32>(2));
+                    ((b.hmask >> simd<uint8_t, 32>((uint8_t) s)) & simd<uint8_t, 32>(1)) << simd<uint8_t, 32>(2));
 
             simd<float, 32> qf_a = convert<float>(q3_a) - 4.0f;
             simd<float, 32> qf_b = convert<float>(q3_b) - 4.0f;
@@ -309,6 +310,24 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q3_K> {
             acc_a += y_s * deq_a;
             acc_b += y_s * deq_b;
         }
+    }
+
+    static ESIMD_INLINE void mac_pair(
+            const ptrs & pa, size_t bia,
+            const ptrs & pb, size_t bib, bool has_b,
+            sycl::ext::intel::esimd::simd<float, 256> & y_vec,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_a,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
+        block a = load(pa, bia);
+        block b;
+        b.qs = 0;
+        b.hmask = 0;
+        b.scales = 0;
+        b.d = 0.0f;
+        if (has_b) {
+            b = load(pb, bib);
+        }
+        mac_blocks(a, b, y_vec, acc_a, acc_b);
     }
 };
 
@@ -331,38 +350,37 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q4_K> {
         return { qs, scales, dm };
     }
 
-    static ESIMD_INLINE void mac_pair(
-            const ptrs & pa, size_t bia,
-            const ptrs & pb, size_t bib, bool has_b,
+    struct block {
+        sycl::ext::intel::esimd::simd<uint8_t, 128> qs;
+        sycl::ext::intel::esimd::simd<uint8_t, 12> scales;
+        float dall, dmin;
+    };
+
+    static ESIMD_INLINE block load(const ptrs & p, size_t bi) {
+        using namespace sycl::ext::intel::esimd;
+        block r;
+        r.qs     = block_load<uint8_t, 128>(p.qs + bi * (QK_K / 2));
+        r.scales = block_load<uint8_t, 12>(p.scales + bi * K_SCALE_SIZE);
+        r.dall   = (float) p.dm[bi * 2 + 0];
+        r.dmin   = (float) p.dm[bi * 2 + 1];
+        return r;
+    }
+
+    static ESIMD_INLINE void mac_blocks(
+            block & a, block & b,
             sycl::ext::intel::esimd::simd<float, 256> & y_vec,
             sycl::ext::intel::esimd::simd<float, 32> & acc_a,
             sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
         using namespace sycl::ext::intel::esimd;
 
-        simd<uint8_t, 128> qs_a     = block_load<uint8_t, 128>(pa.qs + bia * (QK_K / 2));
-        simd<uint8_t, 128> qs_b     = 0;
-        simd<uint8_t, 12>  scales_a = block_load<uint8_t, 12>(pa.scales + bia * K_SCALE_SIZE);
-        simd<uint8_t, 12>  scales_b = 0;
-
-        const float dall_a = (float) pa.dm[bia * 2 + 0];
-        const float dmin_a = (float) pa.dm[bia * 2 + 1];
-        float dall_b = 0.0f;
-        float dmin_b = 0.0f;
-        if (has_b) {
-            qs_b     = block_load<uint8_t, 128>(pb.qs + bib * (QK_K / 2));
-            scales_b = block_load<uint8_t, 12>(pb.scales + bib * K_SCALE_SIZE);
-            dall_b = (float) pb.dm[bib * 2 + 0];
-            dmin_b = (float) pb.dm[bib * 2 + 1];
-        }
-
         simd<float, 8> scale_f_a, min_f_a, scale_f_b, min_f_b;
-        unpack_scale_min_k4(scales_a, dall_a, dmin_a, scale_f_a, min_f_a);
-        unpack_scale_min_k4(scales_b, dall_b, dmin_b, scale_f_b, min_f_b);
+        unpack_scale_min_k4(a.scales, a.dall, a.dmin, scale_f_a, min_f_a);
+        unpack_scale_min_k4(b.scales, b.dall, b.dmin, scale_f_b, min_f_b);
 
-        simd<uint8_t, 128> qs_lo_a = qs_a & simd<uint8_t, 128>(0x0F);
-        simd<uint8_t, 128> qs_hi_a = qs_a >> simd<uint8_t, 128>(4);
-        simd<uint8_t, 128> qs_lo_b = qs_b & simd<uint8_t, 128>(0x0F);
-        simd<uint8_t, 128> qs_hi_b = qs_b >> simd<uint8_t, 128>(4);
+        simd<uint8_t, 128> qs_lo_a = a.qs & simd<uint8_t, 128>(0x0F);
+        simd<uint8_t, 128> qs_hi_a = a.qs >> simd<uint8_t, 128>(4);
+        simd<uint8_t, 128> qs_lo_b = b.qs & simd<uint8_t, 128>(0x0F);
+        simd<uint8_t, 128> qs_hi_b = b.qs >> simd<uint8_t, 128>(4);
 
 #pragma unroll
         for (int sb = 0; sb < 8; sb += 2) {
@@ -394,6 +412,24 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q4_K> {
             acc_a += y_hi * deq_a_hi;
             acc_b += y_hi * deq_b_hi;
         }
+    }
+
+    static ESIMD_INLINE void mac_pair(
+            const ptrs & pa, size_t bia,
+            const ptrs & pb, size_t bib, bool has_b,
+            sycl::ext::intel::esimd::simd<float, 256> & y_vec,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_a,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
+        block a = load(pa, bia);
+        block b;
+        b.qs = 0;
+        b.scales = 0;
+        b.dall = 0.0f;
+        b.dmin = 0.0f;
+        if (has_b) {
+            b = load(pb, bib);
+        }
+        mac_blocks(a, b, y_vec, acc_a, acc_b);
     }
 };
 
@@ -439,41 +475,39 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q5_K> {
         return masked;
     }
 
-    static ESIMD_INLINE void mac_pair(
-            const ptrs & pa, size_t bia,
-            const ptrs & pb, size_t bib, bool has_b,
+    struct block {
+        sycl::ext::intel::esimd::simd<uint8_t, 128> qs;
+        sycl::ext::intel::esimd::simd<uint8_t, 32> qh;
+        sycl::ext::intel::esimd::simd<uint8_t, 12> scales;
+        float dall, dmin;
+    };
+
+    static ESIMD_INLINE block load(const ptrs & p, size_t bi) {
+        using namespace sycl::ext::intel::esimd;
+        block r;
+        r.qs     = block_load<uint8_t, 128>(p.qs + bi * (QK_K / 2));
+        r.qh     = block_load<uint8_t, 32>(p.qh + bi * (QK_K / 8));
+        r.scales = block_load<uint8_t, 12>(p.scales + bi * K_SCALE_SIZE);
+        r.dall   = (float) p.dm[bi * 2 + 0];
+        r.dmin   = (float) p.dm[bi * 2 + 1];
+        return r;
+    }
+
+    static ESIMD_INLINE void mac_blocks(
+            block & a, block & b,
             sycl::ext::intel::esimd::simd<float, 256> & y_vec,
             sycl::ext::intel::esimd::simd<float, 32> & acc_a,
             sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
         using namespace sycl::ext::intel::esimd;
 
-        simd<uint8_t, 128> qs_a     = block_load<uint8_t, 128>(pa.qs + bia * (QK_K / 2));
-        simd<uint8_t, 128> qs_b     = 0;
-        simd<uint8_t, 32>  qh_a     = block_load<uint8_t, 32>(pa.qh + bia * (QK_K / 8));
-        simd<uint8_t, 32>  qh_b     = 0;
-        simd<uint8_t, 12>  scales_a = block_load<uint8_t, 12>(pa.scales + bia * K_SCALE_SIZE);
-        simd<uint8_t, 12>  scales_b = 0;
-
-        const float dall_a = (float) pa.dm[bia * 2 + 0];
-        const float dmin_a = (float) pa.dm[bia * 2 + 1];
-        float dall_b = 0.0f;
-        float dmin_b = 0.0f;
-        if (has_b) {
-            qs_b     = block_load<uint8_t, 128>(pb.qs + bib * (QK_K / 2));
-            qh_b     = block_load<uint8_t, 32>(pb.qh + bib * (QK_K / 8));
-            scales_b = block_load<uint8_t, 12>(pb.scales + bib * K_SCALE_SIZE);
-            dall_b = (float) pb.dm[bib * 2 + 0];
-            dmin_b = (float) pb.dm[bib * 2 + 1];
-        }
-
         simd<float, 8> scale_f_a, min_f_a, scale_f_b, min_f_b;
-        unpack_scale_min_k4(scales_a, dall_a, dmin_a, scale_f_a, min_f_a);
-        unpack_scale_min_k4(scales_b, dall_b, dmin_b, scale_f_b, min_f_b);
+        unpack_scale_min_k4(a.scales, a.dall, a.dmin, scale_f_a, min_f_a);
+        unpack_scale_min_k4(b.scales, b.dall, b.dmin, scale_f_b, min_f_b);
 
-        simd<uint8_t, 128> qs_lo_a = qs_a & simd<uint8_t, 128>(0x0F);
-        simd<uint8_t, 128> qs_hi_a = qs_a >> simd<uint8_t, 128>(4);
-        simd<uint8_t, 128> qs_lo_b = qs_b & simd<uint8_t, 128>(0x0F);
-        simd<uint8_t, 128> qs_hi_b = qs_b >> simd<uint8_t, 128>(4);
+        simd<uint8_t, 128> qs_lo_a = a.qs & simd<uint8_t, 128>(0x0F);
+        simd<uint8_t, 128> qs_hi_a = a.qs >> simd<uint8_t, 128>(4);
+        simd<uint8_t, 128> qs_lo_b = b.qs & simd<uint8_t, 128>(0x0F);
+        simd<uint8_t, 128> qs_hi_b = b.qs >> simd<uint8_t, 128>(4);
 
 #pragma unroll
         for (int sb = 0; sb < 8; sb += 2) {
@@ -501,10 +535,10 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q5_K> {
 
             // add the 5th bit: chunk sb uses qh bit sb, chunk sb+1 uses qh bit sb+1;
             // qh always indexes the same 32 bytes regardless of chunk
-            qa_lo += extract_bit_to_pos4(qh_a, sb);
-            qa_hi += extract_bit_to_pos4(qh_a, sb + 1);
-            qb_lo += extract_bit_to_pos4(qh_b, sb);
-            qb_hi += extract_bit_to_pos4(qh_b, sb + 1);
+            qa_lo += extract_bit_to_pos4(a.qh, sb);
+            qa_hi += extract_bit_to_pos4(a.qh, sb + 1);
+            qb_lo += extract_bit_to_pos4(b.qh, sb);
+            qb_hi += extract_bit_to_pos4(b.qh, sb + 1);
 
             simd<float, 32> deq_a_lo = convert<float>(qa_lo) * scale_a_lo + min_a_lo;
             simd<float, 32> deq_a_hi = convert<float>(qa_hi) * scale_a_hi + min_a_hi;
@@ -516,6 +550,25 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q5_K> {
             acc_a += y_hi * deq_a_hi;
             acc_b += y_hi * deq_b_hi;
         }
+    }
+
+    static ESIMD_INLINE void mac_pair(
+            const ptrs & pa, size_t bia,
+            const ptrs & pb, size_t bib, bool has_b,
+            sycl::ext::intel::esimd::simd<float, 256> & y_vec,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_a,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
+        block a = load(pa, bia);
+        block b;
+        b.qs = 0;
+        b.qh = 0;
+        b.scales = 0;
+        b.dall = 0.0f;
+        b.dmin = 0.0f;
+        if (has_b) {
+            b = load(pb, bib);
+        }
+        mac_blocks(a, b, y_vec, acc_a, acc_b);
     }
 };
 
@@ -617,23 +670,65 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q6_K> {
         }
     }
 
-    static ESIMD_INLINE void mac_pair(
-            const ptrs & pa, size_t bia,
-            const ptrs & pb, size_t bib, bool has_b,
+    struct block {
+        sycl::ext::intel::esimd::simd<uint8_t, 128> ql;
+        sycl::ext::intel::esimd::simd<uint8_t, 64> qh;
+        sycl::ext::intel::esimd::simd<int8_t, 16> scales;
+        float d;
+    };
+
+    static ESIMD_INLINE block load(const ptrs & p, size_t bi) {
+        using namespace sycl::ext::intel::esimd;
+        block r;
+        r.ql     = block_load<uint8_t, 128>(p.ql + bi * (QK_K / 2));
+        r.qh     = block_load<uint8_t, 64>(p.qh + bi * (QK_K / 4));
+        r.scales = block_load<int8_t, 16>(p.scales + bi * (QK_K / 16));
+        r.d      = (float) p.d[bi];
+        return r;
+    }
+
+    static ESIMD_INLINE void mac_blocks(
+            block & a, block & b,
             sycl::ext::intel::esimd::simd<float, 256> & y_vec,
             sycl::ext::intel::esimd::simd<float, 32> & acc_a,
             sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
         using namespace sycl::ext::intel::esimd;
 
-        simd<float, 256> deq_a;
-        simd<float, 256> deq_b;
-        dequant_pair(pa, bia, pb, bib, has_b, deq_a, deq_b);
+        simd<float, 256> deq_a = convert<float>(q6_k_codes(a.ql.template bit_cast_view<uint32_t>().read(), a.qh.template bit_cast_view<uint32_t>().read())) - 32.0f;
+        simd<float, 256> deq_b = convert<float>(q6_k_codes(b.ql.template bit_cast_view<uint32_t>().read(), b.qh.template bit_cast_view<uint32_t>().read())) - 32.0f;
+        simd<float, 16>  sc_a  = convert<float>(a.scales) * a.d;
+        simd<float, 16>  sc_b  = convert<float>(b.scales) * b.d;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const float sa = sc_a[k];
+            const float sb = sc_b[k];
+            deq_a.select<16, 1>(16 * k) *= sa;
+            deq_b.select<16, 1>(16 * k) *= sb;
+        }
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
             simd<float, 32> y_g = y_vec.select<32, 1>(32 * g);
             acc_a += y_g * simd<float, 32>(deq_a.select<32, 1>(32 * g));
             acc_b += y_g * simd<float, 32>(deq_b.select<32, 1>(32 * g));
         }
+    }
+
+    static ESIMD_INLINE void mac_pair(
+            const ptrs & pa, size_t bia,
+            const ptrs & pb, size_t bib, bool has_b,
+            sycl::ext::intel::esimd::simd<float, 256> & y_vec,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_a,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
+        block a = load(pa, bia);
+        block b;
+        b.ql = 0;
+        b.qh = 0;
+        b.scales = 0;
+        b.d = 0.0f;
+        if (has_b) {
+            b = load(pb, bib);
+        }
+        mac_blocks(a, b, y_vec, acc_a, acc_b);
     }
 };
 

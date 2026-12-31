@@ -48,9 +48,11 @@ using moe_arch = grouped_gemm_xe2;
 // kernel-lint: load1  # dwords per row of the tile, the rows are a stride apart, and grid entries at data dependent indices
 // kernel-lint: load16  # 16-bit fields, one per row of the tile: the rows are a stride apart
 template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
-    using F = grouped_gemm_esimd_a<block_q_t, moe_arch::MR>;
+    // rows per thread as in the grouped kernel
+    using A = std::conditional_t<!AOS && grouped_gemm_esimd_a<block_q_t, moe_arch::MR>::rows16, grouped_gemm_xe2_16, moe_arch>;
+    using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
     static constexpr int SLM_X  = (F::slm_bytes + 63) / 64 * 64; // the exchange, past the format's table
-    static constexpr int X_SIZE = moe_arch::MR * GGML_SYCL_FG_BN * sizeof(float);
+    static constexpr int X_SIZE = A::MR * GGML_SYCL_FG_BN * sizeof(float);
 
     const char *                        gate;
     const char *                        up;
@@ -64,15 +66,15 @@ template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
     bool                                merged;
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-        if constexpr (grouped_gemm_built<moe_arch>()) {
+        if constexpr (grouped_gemm_built<A>()) {
             run(it);
         }
     }
 
     ESIMD_INLINE void run(sycl::nd_item<2> it) const {
         using namespace sycl::ext::intel::esimd;
-        constexpr int MR = moe_arch::MR;
-        constexpr int NW = moe_arch::NW;
+        constexpr int MR = A::MR;
+        constexpr int NW = A::NW;
         constexpr int RC = GROUPED_GEMM_RC;
         constexpr int RG = MR / RC;
         constexpr int BN = GGML_SYCL_FG_BN;
@@ -98,17 +100,18 @@ template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
         const int    bpr  = K / F::qk;
         const int    rows = merged ? 2 * n_ff : n_ff; // rows of one expert slice
         const char * base = q == 0 ? gate : up;
-        const grouped_gemm_esimd::slice<MR, typename moe_arch::HW> sl = {
+        const grouped_gemm_esimd::slice<MR, typename A::HW, true> sl = {
             (const uint8_t *) base + (size_t) tile.expert * expert_stride, rows, bpr, rows * bpr,
             m0 + (merged && q == 1 ? n_ff : 0), AOS, F::bytes
         };
         const int nstep = K / GROUPED_GEMM_QK;
 
-        grouped_gemm_core<F, T, moe_arch, NT, 1, false> core;
+        grouped_gemm_core<F, T, A, NT, 1, false> core;
         core.init(nstep);
-        for (int kb = 0; kb < nstep; ++kb) {
-            core.step(sl, (const uint32_t *) input, Npad, K, b0, kb);
-        }
+        auto step = [&](const int kb, const int j) SYCL_ESIMD_FUNCTION {
+            core.step(sl, (const uint32_t *) input, Npad, K, b0, kb, j);
+        };
+        grouped_gemm_esimd::for_k_steps<F::qk / GROUPED_GEMM_QK, F::spelled>(bpr, step);
 
         if (q == 1) {
 #pragma unroll
@@ -133,7 +136,13 @@ template <typename block_q_t, typename T, bool AOS> struct moe_gate_up_kernel {
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 simd<float, RC * NW> gt = core.acc[g][nt];
+                if constexpr (F::scale != 1.0f) {
+                    gt *= F::scale;
+                }
                 simd<float, RC * NW> u  = slm_block_load<float, RC * NW>(SLM_X + (g * NT + nt) * RC * NW * 4);
+                if constexpr (F::scale != 1.0f) {
+                    u *= F::scale;
+                }
                 simd<float, RC * NW> sv = gt / (1.0f + exp(-gt)) * u;
                 auto vm = v.template bit_cast_view<float, RC, BN>();
                 vm.template select<RC, 1, NW, 1>(0, nt * NW) = sv.template bit_cast_view<float, RC, NW>();
@@ -246,9 +255,10 @@ static void moe_tiled_run(ggml_backend_sycl_context & ctx, const ggml_tensor * u
 
         moe_visit_type(wu->type, [&](auto tag) {
             using block_q_t = typename decltype(tag)::type;
-            const sycl::nd_range<2> range({ (size_t) count, (size_t) (n_ff / moe_arch::MR) * 2 }, { 1, 2 });
             const auto launch = [&](auto aos) {
-                stream->parallel_for(range, moe_gate_up_kernel<block_q_t, T, decltype(aos)::value>{
+                using kernel = moe_gate_up_kernel<block_q_t, T, decltype(aos)::value>;
+                const sycl::nd_range<2> range({ (size_t) count, (size_t) (n_ff / kernel::A::MR) * 2 }, { 1, 2 });
+                stream->parallel_for(range, kernel{
                                                 (const char *) wg->data, (const char *) wu->data, wu->nb[2], tiles, xp, ap,
                                                 n_ff, K, npad, gate == nullptr });
             };

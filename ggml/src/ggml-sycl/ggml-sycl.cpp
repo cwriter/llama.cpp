@@ -6432,6 +6432,11 @@ static bool ggml_sycl_mul_mat_glu_xmx(ggml_backend_sycl_context & ctx,
                                            /*stride_col_dst=*/(int) glu->ne[0], stream);
 }
 
+// the limit of a SWIGLU_CLAMP, infinite for the GLU ops without one
+static float ggml_sycl_swiglu_limit(const ggml_tensor * glu) {
+    return ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP ? ggml_get_op_params_f32(glu, 3) : INFINITY;
+}
+
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
 // {mul_mat(gate), mul_mat(up), GLU} on the reorder layout via the ESIMD DMMV kernel, for
 // same-type K-quant or Q8_0 pairs and a single activation column. It reads the F32 activation
@@ -6455,9 +6460,9 @@ static bool ggml_sycl_mul_mat_glu_dmmv_esimd(ggml_backend_sycl_context & ctx, gg
     // log the up mat-mul: glu's own srcs are the two intermediates the fusion never materialises
     scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/2, " : fused with gate + GLU (ESIMD)");
 
-    return ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(wu->type, ggml_get_glu_op(glu), wu->data, wg->data,
-                                                              (const float *) act->data, (float *) glu->data,
-                                                              (int) wu->ne[0], (int) wu->ne[1], ctx.stream());
+    return ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(wu->type, ggml_get_glu_op(glu), ggml_sycl_swiglu_limit(glu),
+                                                              wu->data, wg->data, (const float *) act->data,
+                                                              (float *) glu->data, (int) wu->ne[0], (int) wu->ne[1], ctx.stream());
 }
 #endif
 
@@ -6496,8 +6501,8 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     }
 #endif
 
-    // with DMMV prioritised the unfused path would not have gone through mmvq at all
-    if (g_ggml_sycl_prioritize_dmmv) {
+    // with DMMV prioritised the unfused path would not have gone through mmvq at all, and only the kernel above clamps
+    if (g_ggml_sycl_prioritize_dmmv || ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP) {
         return false;
     }
 
@@ -6769,6 +6774,7 @@ static ggml_sycl_moe_mv ggml_sycl_moe_mv_args(const ggml_tensor * w, const ggml_
     mv.n_y           = (int) act->ne[1];
     mv.expert_stride = w->nb[2];
     mv.dst_stride    = dst->nb[1];
+    mv.glu_limit     = w_up ? ggml_sycl_swiglu_limit(dst) : INFINITY;
     return mv;
 }
 
@@ -6787,6 +6793,11 @@ static bool ggml_sycl_mul_mat_id_moe_mv(const ggml_tensor * dst, dpct::queue_ptr
     GGML_UNUSED(stream);
     return false;
 #endif
+}
+
+// the kernels of moe-mv-esimd.cpp go first for these types: q3_K has an int8 kernel there, the others read f32
+static bool ggml_sycl_moe_mv_first(ggml_type type) {
+    return ggml_sycl_moe_mv_mode() == 2 || (ggml_sycl_moe_mv_mode() == 1 && type == GGML_TYPE_Q3_K);
 }
 
 // Device-side MoE path. `nodes` are MUL_MAT_ID nodes that share src[1] and src[2] and have the
@@ -6835,7 +6846,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
         }
     }
 
-    if (n_nodes == 1 && ggml_sycl_moe_mv_mode() == 2 && ggml_sycl_mul_mat_id_moe_mv(dst, stream)) {
+    if (n_nodes == 1 && ggml_sycl_moe_mv_first(src0->type) && ggml_sycl_mul_mat_id_moe_mv(dst, stream)) {
         return true;
     }
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
@@ -6971,7 +6982,9 @@ static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml
     if (act != up->src[1] || ids != up->src[2] || act->ne[2] != 1) {
         return false;
     }
-    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32) {
+    const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+    if ((glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) || ggml_get_op_params_i32(glu, 1) != 0 ||
+        glu->type != GGML_TYPE_F32) {
         return false;
     }
     for (int i = 3; i < GGML_MAX_SRC; ++i) {
@@ -7010,6 +7023,85 @@ static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml
     GGML_UNUSED(node_idx);
     return false;
 #endif
+}
+
+// true when the device MoE schedule may handle this MUL_MAT_ID: enabled, prefill, and an
+// f32/i32 layout it accepts; ggml_sycl_grouped_dequant_gemm_device decides type and width
+static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids = dst->src[2];
+    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) && src1->ne[2] != 1 && ggml_is_contiguous(src0) &&
+           ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
+           src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           src1->nb[1] == sizeof(float)*src1->ne[0] && dst->nb[1] == sizeof(float)*dst->ne[0];
+}
+
+static bool ggml_sycl_byte_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+// {mul_mat_id(gate), mul_mat_id(up), GLU} of a prompt batch: both products share one routing table and one packed
+// activation. Returns the nodes it ran: 3, or 2 if the GLU is left to the caller, 0 if it declined.
+static int ggml_sycl_mul_mat_id_glu_prefill(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+    if (!g_ggml_sycl_enable_fusion || node_idx + 2 >= cgraph->n_nodes ||
+        !ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { node_idx + 2 })) {
+        return 0;
+    }
+    ggml_tensor * glu  = cgraph->nodes[node_idx + 2];
+    ggml_tensor * gate = glu->src[0];
+    ggml_tensor * up   = glu->src[1];
+    if (!((gate == cgraph->nodes[node_idx] && up == cgraph->nodes[node_idx + 1]) ||
+          (up == cgraph->nodes[node_idx] && gate == cgraph->nodes[node_idx + 1]))) {
+        return 0;
+    }
+    const ggml_tensor * wg     = gate->src[0];
+    const ggml_tensor * wu     = up->src[0];
+    const ggml_tensor * act    = gate->src[1];
+    const ggml_tensor * ids    = gate->src[2];
+    const ggml_glu_op   glu_op = ggml_get_glu_op(glu);
+    if (act != up->src[1] || ids != up->src[2] || !ggml_are_same_shape(wg, wu) ||
+        (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) || ggml_get_op_params_i32(glu, 1) != 0 ||
+        glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || ggml_sycl_byte_ranges_overlap(glu, ids) ||
+        ggml_sycl_src1_prec(gate) != ggml_sycl_src1_prec(up)) {
+        return 0;
+    }
+    for (int i = 3; i < GGML_MAX_SRC; ++i) {
+        if (gate->src[i] || up->src[i]) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : { gate, up }) {
+        if (ggml_backend_buffer_is_sycl_split(t->src[0]->buffer) || ggml_sycl_mul_mat_id_mmvq_shape_ok(t->src[0], act, ids, t) || !ggml_sycl_mul_mat_id_device_sched_eligible(t)) {
+            return 0;
+        }
+    }
+
+    const auto rows = [](const ggml_tensor * t) {
+        return ggml_sycl_grouped_gemm_rows{ (char *) t->data, nullptr, t->ne[1], t->nb[1], t->nb[2] };
+    };
+    const auto weight = [](const ggml_tensor * w) {
+        return ggml_sycl_grouped_weight{ w->type, ggml_sycl_is_reordered(w), w->data, w->nb[2] };
+    };
+    scope_op_debug_print        scope_dbg_print(__func__, up, /*num_src=*/3, " : one schedule with gate");
+    const ggml_sycl_grouped_glu res = ggml_sycl_grouped_dequant_gemm_glu_device(
+        weight(wg), weight(wu), rows(act), ggml_sycl_src1_prec(gate), rows(gate), rows(up), rows(glu),
+        ggml_sycl_swiglu_limit(glu), (const int32_t *) ids->data, ids->nb[1], wg->ne[2], ids->ne[0], ids->ne[1], wg->ne[1],
+        wg->ne[0], ctx.pool(), ctx.stream());
+    switch (res) {
+        case ggml_sycl_grouped_glu::glu:
+            ggml_sycl_mmid_zero_skipped(ctx.stream(), ids, glu);
+            return 3;
+        case ggml_sycl_grouped_glu::gate_up:
+            ggml_sycl_mmid_zero_skipped(ctx.stream(), ids, gate);
+            ggml_sycl_mmid_zero_skipped(ctx.stream(), ids, up);
+            return 2;
+        case ggml_sycl_grouped_glu::none:
+            break;
+    }
+    return 0;
 }
 
 // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
@@ -7063,18 +7155,6 @@ static void mmid_counting_sort_rows(
         }
     }
     routed_row_src.resize(expert_row_offsets[n_as]);
-}
-
-// true when the device MoE schedule may handle this MUL_MAT_ID: enabled, prefill, and an
-// f32/i32 layout it accepts; ggml_sycl_grouped_dequant_gemm_device decides type and width
-static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    const ggml_tensor * ids = dst->src[2];
-    return (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) && src1->ne[2] != 1 && ggml_is_contiguous(src0) &&
-           ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
-           src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-           src1->nb[1] == sizeof(float)*src1->ne[0] && dst->nb[1] == sizeof(float)*dst->ne[0];
 }
 
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
@@ -9992,7 +10072,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
-        if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_moe_mv_mode() == 2 &&
+        if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_moe_mv_first(node->src[0]->type) &&
             ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, i)) {
             i += 2;
             continue;
@@ -10048,6 +10128,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                                     : ggml_sycl_mul_mat_id_multi_mmvq_fused(*sycl_ctx, cgraph, i);
             if (mv_skip > 0) {
                 i += mv_skip;
+                continue;
+            }
+        }
+
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            if (const int n = ggml_sycl_mul_mat_id_glu_prefill(*sycl_ctx, cgraph, i)) {
+                i += n - 1;
                 continue;
             }
         }
