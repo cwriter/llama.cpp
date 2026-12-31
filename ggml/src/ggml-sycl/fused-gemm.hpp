@@ -83,9 +83,11 @@ constexpr bool ggml_sycl_fused_dequant_gemm_shape_ok(ggml_type src0_type, int64_
            M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX && ldd <= INT32_MAX;
 }
 
-// grouped variant: an expert's rows are cut into tiles, so any number of them is taken
-constexpr bool ggml_sycl_grouped_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t K, int64_t total_rows) {
-    return ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) && total_rows > 0 && total_rows <= INT32_MAX;
+// grouped variant: one launch over the routed rows of all experts, any number of rows an expert
+constexpr bool ggml_sycl_grouped_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t K,
+                                                       int64_t total_rows) {
+    return ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) && total_rows > 0 &&
+           total_rows <= INT32_MAX;
 }
 
 // Runtime type gate, kept out of the constexpr predicates above so those stay pure.
@@ -171,27 +173,5 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
 template <typename T>
 bool ggml_sycl_grouped_gemm_pack_lines(const ggml_sycl_grouped_gemm_rows & rows, const ggml_sycl_grouped_gemm_tile * tiles,
                                        T * packed, int Npad, int K, dpct::queue_ptr stream);
-// the expert weights of one MUL_MAT_ID
-struct ggml_sycl_grouped_weight {
-    ggml_type    type;
-    bool         reordered;
-    const void * data;
-    size_t       expert_stride;
-};
-
-enum class ggml_sycl_grouped_glu {
-    none,     // nothing was queued
-    gate_up,  // the two products were written, the caller runs the GLU
-    glu,      // the GLU was written, not the products
-};
-
-// MUL_MAT_ID of a gate and an up weight of one shape with the same src1 and ids, whose results feed
-// swiglu(gate, up): one routing table and one packed src1 serve both. limit is that of GGML_GLU_OP_SWIGLU_CLAMP,
-// infinite without one.
-ggml_sycl_grouped_glu ggml_sycl_grouped_dequant_gemm_glu_device(
-    const ggml_sycl_grouped_weight & gate, const ggml_sycl_grouped_weight & up, const ggml_sycl_grouped_gemm_rows & src1,
-    int32_t src1_prec, const ggml_sycl_grouped_gemm_rows & dst_gate, const ggml_sycl_grouped_gemm_rows & dst_up,
-    const ggml_sycl_grouped_gemm_rows & dst, float limit, const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
-    int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool, dpct::queue_ptr stream);
 
 #endif // GGML_SYCL_FUSED_GEMM_HPP

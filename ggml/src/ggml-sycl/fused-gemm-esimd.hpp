@@ -42,14 +42,6 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
                                   const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
                                   dpct::queue_ptr stream);
 
-// swiglu(gate, up) of two weights of one type and layout over one schedule, see grouped_gemm_glu_esimd_kernel.
-// False where two launches of the kernel above are faster or the shape is not covered; Xe2 / Xe-HPC only.
-template <typename block_q_t, typename T, int NW>
-bool ggml_sycl_grouped_gemm_glu_esimd(const char * gate, const char * up, size_t expert_stride,
-                                      const ggml_sycl_grouped_gemm_tile * tiles, const T * packed, int M, int Npad, int K,
-                                      float limit, const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
-                                      dpct::queue_ptr stream);
-
 // Dense dequant GEMM on the same formats (not F16 / BF16): MR x 64 tiles over the whole K or over K ranges summed
 // with atomics (GGML_SYCL_DENSE_ESIMD_KRANGES), thread order grouped by row blocks so concurrent threads share
 // weight rows in L2. B packed as [K/2][Npad][2] T, dst [N][M]. Xe2 / Xe-HPC only (2D block loads); false when the

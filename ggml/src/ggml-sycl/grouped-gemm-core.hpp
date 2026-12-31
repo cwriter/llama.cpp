@@ -34,8 +34,6 @@ template <typename HW_, int MR_> struct grouped_gemm_arch {
 using grouped_gemm_xe2   = grouped_gemm_arch<ggml_sycl_xmx::xe2, GROUPED_GEMM_MR>;
 // half the rows fit 128 registers, twice the threads
 using grouped_gemm_xe2_16 = grouped_gemm_arch<ggml_sycl_xmx::xe2, 16>;
-// for the gate/up kernel, which holds the sums of two weights
-using grouped_gemm_xe2_8  = grouped_gemm_arch<ggml_sycl_xmx::xe2, 8>;
 using grouped_gemm_xehpg = grouped_gemm_arch<ggml_sycl_xmx::xehpg, 16>;
 
 // An AOT build compiles each kernel only for the targets of its dpas width: GGML_SYCL_XMX_AOT_SG for

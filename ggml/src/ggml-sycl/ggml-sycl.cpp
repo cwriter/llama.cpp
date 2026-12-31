@@ -582,7 +582,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
         g_ggml_sycl_moe_reorder = ggml_sycl_get_env("GGML_SYCL_MOE_REORDER", -1);
         g_ggml_sycl_moe_xmx = ggml_sycl_get_env("GGML_SYCL_MOE_XMX", 1);
-        g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
+        g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & GGML_SYCL_MMID_SCHED_DEVICE;
         g_ggml_sycl_fuse_qsa_fa_mask = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_FA_MASK", 1);
         g_ggml_sycl_fuse_qsa_live = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_LIVE", 1);
         g_ggml_sycl_fuse_qsa_kpool = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_KPOOL", 1);
@@ -7037,73 +7037,6 @@ static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) 
            src1->nb[1] == sizeof(float)*src1->ne[0] && dst->nb[1] == sizeof(float)*dst->ne[0];
 }
 
-static bool ggml_sycl_byte_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
-    const char * a0 = (const char *) a->data;
-    const char * b0 = (const char *) b->data;
-    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
-}
-
-// {mul_mat_id(gate), mul_mat_id(up), GLU} of a prompt batch: both products share one routing table and one packed
-// activation. Returns the nodes it ran: 3, or 2 if the GLU is left to the caller, 0 if it declined.
-static int ggml_sycl_mul_mat_id_glu_prefill(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
-    if (!g_ggml_sycl_enable_fusion || node_idx + 2 >= cgraph->n_nodes ||
-        !ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { node_idx + 2 })) {
-        return 0;
-    }
-    ggml_tensor * glu  = cgraph->nodes[node_idx + 2];
-    ggml_tensor * gate = glu->src[0];
-    ggml_tensor * up   = glu->src[1];
-    if (!((gate == cgraph->nodes[node_idx] && up == cgraph->nodes[node_idx + 1]) ||
-          (up == cgraph->nodes[node_idx] && gate == cgraph->nodes[node_idx + 1]))) {
-        return 0;
-    }
-    const ggml_tensor * wg     = gate->src[0];
-    const ggml_tensor * wu     = up->src[0];
-    const ggml_tensor * act    = gate->src[1];
-    const ggml_tensor * ids    = gate->src[2];
-    const ggml_glu_op   glu_op = ggml_get_glu_op(glu);
-    if (act != up->src[1] || ids != up->src[2] || !ggml_are_same_shape(wg, wu) ||
-        (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) || ggml_get_op_params_i32(glu, 1) != 0 ||
-        glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || ggml_sycl_byte_ranges_overlap(glu, ids) ||
-        ggml_sycl_src1_prec(gate) != ggml_sycl_src1_prec(up)) {
-        return 0;
-    }
-    for (int i = 3; i < GGML_MAX_SRC; ++i) {
-        if (gate->src[i] || up->src[i]) {
-            return 0;
-        }
-    }
-    for (const ggml_tensor * t : { gate, up }) {
-        if (ggml_backend_buffer_is_sycl_split(t->src[0]->buffer) || ggml_sycl_mul_mat_id_mmvq_shape_ok(t->src[0], act, ids, t) || !ggml_sycl_mul_mat_id_device_sched_eligible(t)) {
-            return 0;
-        }
-    }
-
-    const auto rows = [](const ggml_tensor * t) {
-        return ggml_sycl_grouped_gemm_rows{ (char *) t->data, nullptr, t->ne[1], t->nb[1], t->nb[2] };
-    };
-    const auto weight = [](const ggml_tensor * w) {
-        return ggml_sycl_grouped_weight{ w->type, ggml_sycl_is_reordered(w), w->data, w->nb[2] };
-    };
-    scope_op_debug_print        scope_dbg_print(__func__, up, /*num_src=*/3, " : one schedule with gate");
-    const ggml_sycl_grouped_glu res = ggml_sycl_grouped_dequant_gemm_glu_device(
-        weight(wg), weight(wu), rows(act), ggml_sycl_src1_prec(gate), rows(gate), rows(up), rows(glu),
-        ggml_sycl_swiglu_limit(glu), (const int32_t *) ids->data, ids->nb[1], wg->ne[2], ids->ne[0], ids->ne[1], wg->ne[1],
-        wg->ne[0], ctx.pool(), ctx.stream());
-    switch (res) {
-        case ggml_sycl_grouped_glu::glu:
-            ggml_sycl_mmid_zero_skipped(ctx.stream(), ids, glu);
-            return 3;
-        case ggml_sycl_grouped_glu::gate_up:
-            ggml_sycl_mmid_zero_skipped(ctx.stream(), ids, gate);
-            ggml_sycl_mmid_zero_skipped(ctx.stream(), ids, up);
-            return 2;
-        case ggml_sycl_grouped_glu::none:
-            break;
-    }
-    return 0;
-}
-
 // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
 // builds a projection of a memory layout where each expert's slice is contiguous
 static void mmid_counting_sort_rows(
@@ -9379,16 +9312,15 @@ static int ggml_sycl_mul_mat_id_multi_mmvq_fused(ggml_backend_sycl_context & ctx
     return last - node_idx;
 }
 
-static int ggml_sycl_mmid_tiled_moe_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * graph, int i) {
-    static const int tile_batch = ggml_sycl_get_env("GGML_SYCL_MMID_MOE_TILE", 128);
-    if (!tile_batch || !g_ggml_sycl_enable_fusion || i + 3 >= graph->n_nodes) {
-        return 0;
+// the gate, up, GLU and down nodes of the tiled MoE chain from node i on; gate is null when up holds both.
+// skip: nodes from i to down
+static bool ggml_sycl_match_mmid_tiled_moe(const ggml_cgraph * graph, int i, const ggml_tensor *& up, const ggml_tensor *& gate,
+                                           const ggml_tensor *& glu, ggml_tensor *& down, int & skip) {
+    if (i + 3 >= graph->n_nodes) {
+        return false;
     }
-    const ggml_tensor * up = graph->nodes[i];
-    const ggml_tensor * gate = nullptr;
-    const ggml_tensor * glu = nullptr;
-    ggml_tensor * down = nullptr;
-    int skip = 0;
+    up   = graph->nodes[i];
+    gate = nullptr;
     if (ggml_can_fuse_subgraph(graph, i,
             { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID }, { i + 3 })) {
         glu = graph->nodes[i + 2];
@@ -9397,7 +9329,7 @@ static int ggml_sycl_mmid_tiled_moe_fused(ggml_backend_sycl_context & ctx, ggml_
         down = graph->nodes[i + 3];
         if (!((gate == graph->nodes[i] && up == graph->nodes[i + 1]) ||
               (up == graph->nodes[i] && gate == graph->nodes[i + 1]))) {
-            return 0;
+            return false;
         }
         skip = 3;
     } else if (i + 4 < graph->n_nodes && ggml_can_fuse_subgraph(graph, i,
@@ -9412,10 +9344,26 @@ static int ggml_sycl_mmid_tiled_moe_fused(ggml_backend_sycl_context & ctx, ggml_
             !ggml_are_same_shape(gate_view, glu) || !ggml_are_same_shape(up_view, glu) ||
             gate_view->nb[1] != up->nb[1] || gate_view->nb[2] != up->nb[2] ||
             up_view->nb[1] != up->nb[1] || up_view->nb[2] != up->nb[2]) {
-            return 0;
+            return false;
         }
         skip = 4;
     } else {
+        return false;
+    }
+    return true;
+}
+
+static int ggml_sycl_mmid_tiled_moe_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * graph, int i) {
+    static const int tile_batch = ggml_sycl_get_env("GGML_SYCL_MMID_MOE_TILE", 128);
+    if (!tile_batch || !g_ggml_sycl_enable_fusion) {
+        return 0;
+    }
+    const ggml_tensor * up   = nullptr;
+    const ggml_tensor * gate = nullptr;
+    const ggml_tensor * glu  = nullptr;
+    ggml_tensor *       down = nullptr;
+    int                 skip = 0;
+    if (!ggml_sycl_match_mmid_tiled_moe(graph, i, up, gate, glu, down, skip)) {
         return 0;
     }
     if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1)) {
@@ -10128,13 +10076,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                                     : ggml_sycl_mul_mat_id_multi_mmvq_fused(*sycl_ctx, cgraph, i);
             if (mv_skip > 0) {
                 i += mv_skip;
-                continue;
-            }
-        }
-
-        if (node->op == GGML_OP_MUL_MAT_ID) {
-            if (const int n = ggml_sycl_mul_mat_id_glu_prefill(*sycl_ctx, cgraph, i)) {
-                i += n - 1;
                 continue;
             }
         }
@@ -11014,6 +10955,24 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             params->add_alloc_dep(params->user_data, x->view_src ? x->view_src : x, em.last);
             i = em.last_idx;
         }
+    }
+    // the tiled MoE chain reads the activation and the ids while it writes the down product or its reduction.
+    // The match does not depend on the token count, so the topology does not change with the ubatch size.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * up   = nullptr;
+        const ggml_tensor * gate = nullptr;
+        const ggml_tensor * glu  = nullptr;
+        ggml_tensor *       down = nullptr;
+        int                 skip = 0;
+        if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || !ggml_sycl_match_mmid_tiled_moe(cgraph, i, up, gate, glu, down, skip)) {
+            continue;
+        }
+        ggml_sycl_moe_reduce_match red;
+        ggml_tensor * until = ggml_sycl_match_moe_down_reduce(cgraph, i + skip, red) ? red.dst : down;
+        for (const ggml_tensor * t : { up->src[1], up->src[2] }) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t->view_src ? t->view_src : t), until);
+        }
+        i += skip;
     }
     // a gated delta net that norms its own q/k reads the raw rows, so they must live until it runs
     for (int i = 0; i < cgraph->n_nodes; ++i) {

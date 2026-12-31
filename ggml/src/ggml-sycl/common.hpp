@@ -216,8 +216,7 @@ static inline bool ggml_sycl_src1_bf16_ok(const ggml_tensor * dst) {
 
 // MUL_MAT_ID tile scheduling: the host path reads the routing back and sorts it on the CPU, a full queue drain per node
 enum ggml_sycl_mmid_sched_bit {
-    GGML_SYCL_MMID_SCHED_DEVICE    = 1 << 0,  // build the schedule on the device, no drain
-    GGML_SYCL_MMID_SCHED_UNBOUNDED = 1 << 1,  // skip the slice-width heuristic the device cannot ask
+    GGML_SYCL_MMID_SCHED_DEVICE = 1 << 0,  // build the schedule on the device, no drain
 };
 extern int g_ggml_sycl_mmid_sched;
 
