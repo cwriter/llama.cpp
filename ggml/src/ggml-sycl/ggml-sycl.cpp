@@ -6024,31 +6024,39 @@ static void ggml_sycl_op_mul_mat_dense_mv(ggml_backend_sycl_context & ctx, const
                               src1_padded_row_size, stream);
 }
 
-// Widest product (activation columns) the dense ESIMD GEMM takes for a weight type. Above the size threshold the
-// crossover with dequantize + oneDNN depends on the type and the layout, not the size (B60, 16M-89M weights). The
-// caps follow the reordered layout a weight has after its first decode: the IQ formats dequantize slowly and still
-// win at 1024 columns; Q3_K, Q4_K, Q5_K and Q8_0 stop winning between 256 and 512, the other types above 128.
+// Most columns for which the dense ESIMD GEMM beats dequantize + oneDNN. The first decodes a weight again for every
+// 64 columns, the second converts it once, so the limit is higher the faster a type decodes. Measured on a B60 with
+// reordered weights of 16M-59M values at 96-2048 columns, over four shapes; a limit is about where the average gain ends.
 // GGML_SYCL_DENSE_ESIMD_MAX_COLS replaces the table with one value for every type.
 static int ggml_sycl_dense_esimd_max_cols(ggml_type type) {
     if (g_ggml_sycl_dense_esimd_max_cols >= 0) {
         return g_ggml_sycl_dense_esimd_max_cols;
     }
     switch (type) {
-        case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
+            return 2048;
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q4_K:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
-            return 1024;
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+            return 512;
         case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q6_K:
             return 256;
+        case GGML_TYPE_Q2_K:
+            return 192;
+        case GGML_TYPE_IQ2_S:
+            return 0;  // slower at nearly every size
         default:
             return 128;
     }
