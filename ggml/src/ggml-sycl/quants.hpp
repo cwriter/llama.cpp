@@ -370,6 +370,28 @@ template <> struct block_q_t<GGML_TYPE_MXFP4> {
     static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }  // 1
 };
 
+template <> struct block_q_t<GGML_TYPE_Q2_0> {
+    using L = ggml_sycl_layout<block_q2_0>;
+
+    struct traits {
+        static constexpr uint32_t qk       = QK2_0;  // 64
+        static constexpr uint32_t qi       = QI2_0;
+        static constexpr uint32_t qr       = QR2_0;
+        static constexpr uint32_t vdr_mmvq = 1;
+    };
+
+    // Q2_0 reorder layout: [qs0|qs1|...|qsN][d0|d1|...|dN]
+    static constexpr std::pair<int, int> get_block_offset(const int block_index, const int nblocks) {
+        return { ggml_sycl_layout_at<L>(L::QS, block_index, nblocks), 0 };
+    }
+
+    static constexpr std::pair<int, int> get_d_offset(int nrows, int ncols, const int block_index) {
+        return { ggml_sycl_layout_at<L>(L::D, block_index, nrows * (ncols / QK2_0)), 0 };
+    }
+
+    static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }  // 2
+};
+
 }  // namespace ggml_sycl_reordered
 
 #endif  // GGML_SYCL_QUANTS_HPP

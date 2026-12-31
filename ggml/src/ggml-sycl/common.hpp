@@ -117,8 +117,7 @@ static constexpr int GGML_SYCL_XMX_GATHER_TYPES_DEFAULT = ~0;
 extern int g_ggml_sycl_xmx_gather_types;
 
 enum ggml_sycl_mmid_sched_bit {
-    GGML_SYCL_MMID_SCHED_DEVICE    = 1 << 0,
-    GGML_SYCL_MMID_SCHED_UNBOUNDED = 1 << 1,
+    GGML_SYCL_MMID_SCHED_DEVICE = 1 << 0,
 };
 extern int g_ggml_sycl_mmid_sched;
 // Which joint_matrix combinations the XMX dequant-GEMM paths may use, one bit each (see xmx.hpp).

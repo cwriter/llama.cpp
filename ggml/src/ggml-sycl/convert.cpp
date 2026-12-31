@@ -468,6 +468,22 @@ static void dequantize_row_iq2_s_sycl_reorder(const void * vx, dst_t * y, const 
 }
 
 template <typename dst_t>
+static void dequantize_row_q2_0_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    using L = ggml_sycl_layout<block_q2_0>;
+    const int64_t nb = k / QK2_0;
+    stream->parallel_for(sycl::range<1>(k / 4), [=](sycl::id<1> idx) {
+        const int64_t   i  = idx[0];
+        const int64_t   ib = i / (QK2_0 / 4);
+        const uint8_t * x  = (const uint8_t *) vx;
+        const uint8_t   q  = x[i];
+        const float     d  = *(const ggml_half *) (x + ggml_sycl_layout_at<L>(L::D, ib, nb));
+        for (int j = 0; j < 4; ++j) {
+            y[4 * i + j] = (((q >> (2 * j)) & 3) - 1) * d;
+        }
+    });
+}
+
+template <typename dst_t>
 static void dequantize_row_iq3_s_sycl(const void *vx, dst_t *y, const int64_t k,
                                         dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
@@ -706,6 +722,9 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
         case GGML_TYPE_Q1_0:
             return dequantize_block_sycl<QK1_0, QR1_0, dequantize_q1_0, dst_t>;
         case GGML_TYPE_Q2_0:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_q2_0_sycl_reorder;
+            }
             return dequantize_block_sycl<QK2_0, QR2_0, dequantize_q2_0, dst_t>;
         case GGML_TYPE_Q4_0:
             if (is_reordered_src0(dst)) {

@@ -32,6 +32,10 @@ template <typename HW_, int MR_> struct grouped_gemm_arch {
 };
 
 using grouped_gemm_xe2   = grouped_gemm_arch<ggml_sycl_xmx::xe2, GROUPED_GEMM_MR>;
+// half the rows fit 128 registers, twice the threads
+using grouped_gemm_xe2_16 = grouped_gemm_arch<ggml_sycl_xmx::xe2, 16>;
+// for the gate/up kernel, which holds the sums of two weights
+using grouped_gemm_xe2_8  = grouped_gemm_arch<ggml_sycl_xmx::xe2, 8>;
 using grouped_gemm_xehpg = grouped_gemm_arch<ggml_sycl_xmx::xehpg, 16>;
 
 // An AOT build compiles each kernel only for the targets of its dpas width: GGML_SYCL_XMX_AOT_SG for
@@ -81,8 +85,11 @@ template <typename T, int F> constexpr field field_of() {
 }
 
 // Where one thread's rows sit in an expert's slice, in either layout. nblocks counts the stored blocks
-// of the slice, bpr those of one row, bs is the size of one block.
-template <int MR, typename HW> struct slice {
+// of the slice, bpr those of one row, bs is the size of one block. KEEP: rows that serve several k steps
+// stay in registers instead of being loaded again (kept_rows).
+template <int MR, typename HW, bool KEEP> struct slice {
+    static constexpr bool keep = KEEP;
+
     const uint8_t * x;
     int             M;
     int             bpr;
@@ -188,6 +195,36 @@ template <int MR, typename HW> struct slice {
             return t;
         }
     }
+
+    // rows(), into reg; with KEEP only where first is set, the first k step that reads them
+    template <int W>
+    ESIMD_INLINE void kept_rows(simd<uint32_t, MR * W> & reg, const bool first, const field & f, const int ib,
+                                const int inner) const {
+        if (!KEEP || first) {
+            reg = rows<W>(f, ib, inner);
+        }
+    }
+
+    // The W dwords a row of k step j, from byte inner + 4 W j of field f of block ib, as [row][W]. With KEEP
+    // and 2D loads one message brings 4 k steps into reg, [k step][row][W]; j must be a constant then.
+    template <int W>
+    ESIMD_INLINE void block_rows(simd<uint32_t, MR * W> & out, simd<uint32_t, MR * W * 4> & reg, const field & f,
+                                 const int ib, const int inner, const int j) const {
+        if constexpr (KEEP && HW::block_2d) {
+            if (!aos) {
+                if (j % 4 == 0) {
+                    // blocks of bytes, as the hardware wants 2D blocks of at least 4 bytes and columns of the element
+                    const unsigned pitch = (unsigned) (bpr * f.size);
+                    reg.template bit_cast_view<uint8_t>() = xmx::load_2d<HW, uint8_t, 4 * W, MR, 4>(
+                        x + (size_t) nblocks * f.pre, pitch - 1, M - 1, pitch - 1,
+                        ib * f.size + f.off + inner + 4 * W * j, m0);
+                }
+                out = reg.template select<MR * W, 1>((j % 4) * MR * W);
+                return;
+            }
+        }
+        out = rows<W>(f, ib, inner + 4 * W * j);
+    }
 };
 
 // A decode returns its row group's A in the order the two dpas of a k step read it, [k half][row][16
@@ -281,19 +318,79 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
         return av;
     }
 
-    // k step kb against the packed-B columns from b0 (Npad columns a packed row)
-    template <typename Sl>
-    ESIMD_INLINE void step(const Sl & sl, const uint32_t * bp, const int Npad, const int K, const int b0,
-                           const int kb) {
-        using namespace sycl::ext::intel::esimd;
-        namespace xmx     = ggml_sycl_xmx::esimd;
-        const unsigned bw = (unsigned) Npad * 4;
-        const int      j  = kb % KPB;
+    // The stored bits of k step kb, step j of its stored block
+    template <typename Sl> ESIMD_INLINE void load_a(typename F::raw & r, const Sl & sl, const int kb, const int j) {
         if (j == 0) {
             F::load_sb(sb, sl, kb / KPB);
         }
-        typename F::raw r;
         F::load(r, sb, sl, kb, j);
+    }
+
+    // The B tiles of k step kb, [16 k pairs][NW columns] each
+    static ESIMD_INLINE void load_tiles(simd<uint32_t, 16 * NW> (&b)[NT], const uint32_t * bp, const int Npad,
+                                        const int K, const int b0, const int kb) {
+        using namespace sycl::ext::intel::esimd;
+        const unsigned bw = (unsigned) Npad * 4;
+        if constexpr (A::L2D) {
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                b[nt] = load_b(bp, bw, K, b0, kb, nt);
+            }
+        } else {
+            // no 2D block loads: one block load per packed row, cut into the tiles in registers
+            constexpr int           BN = NT * NW;
+            simd<uint32_t, 16 * BN> bm;
+#pragma unroll
+            for (int r16 = 0; r16 < 16; ++r16) {
+                bm.template select<BN, 1>(r16 * BN) =
+                    block_load<uint32_t, BN>(bp + (size_t) (kb * 16 + r16) * Npad + b0, overaligned_tag<16>{});
+            }
+            auto bv = bm.template bit_cast_view<uint32_t, 16, BN>();
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                b[nt] = bv.template select<16, 1, NW, 1>(0, nt * NW);
+            }
+        }
+    }
+
+    // Adds the products of the decoded rows and the B tiles to the sums, one row group at a time
+    ESIMD_INLINE void mul_tiles(typename F::raw & r, simd<uint32_t, 16 * NW> (&b)[NT]) {
+        namespace xmx = ggml_sycl_xmx::esimd;
+        simd<sycl::half, MR * QK> all;
+        simd<T, MR * QK>          plain_a;  // a plain format's stored values as the operand
+        if constexpr (F::plain) {
+            plain_a = plain_values(r);
+        } else if constexpr (F::whole) {
+            all = F::decode_all(r);
+        }
+        // one row group of the thread, g a compile-time constant: with a runtime g the larger
+        // decodes were left rolled
+        auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
+            constexpr int                g  = decltype(gc)::value;
+            grouped_gemm_esimd::a_halves av = decoded<g>(r, all);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                simd<T, RC * 16> at = operand<g>(h, av, plain_a);
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    simd<uint32_t, 8 * NW> bh32 = b[nt].template select<8 * NW, 1>(h * 8 * NW);
+                    simd<T, 16 * NW>       bh   = bh32.template bit_cast_view<T>();
+                    acc[g][nt]                  = xmx::dpas<8, RC, float, float>(acc[g][nt], bh, at);
+                }
+            }
+        };
+        grouped_gemm_esimd::static_for<0, RG>::run(row_group);
+    }
+
+    // k step kb, step j of its stored block, against the packed-B columns from b0 (Npad columns a packed row)
+    template <typename Sl>
+    ESIMD_INLINE void step(const Sl & sl, const uint32_t * bp, const int Npad, const int K, const int b0,
+                           const int kb, const int j) {
+        using namespace sycl::ext::intel::esimd;
+        namespace xmx     = ggml_sycl_xmx::esimd;
+        const unsigned bw = (unsigned) Npad * 4;
+        typename F::raw r;
+        load_a(r, sl, kb, j);
 
         if constexpr (A_FIRST) {
             // the first B tile loads while the weights decode
@@ -333,51 +430,9 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
             };
             grouped_gemm_esimd::static_for<0, NT>::run(col_tile);
         } else {
-            simd<uint32_t, 16 * NW> b[NT];  // [16 k pairs][NW columns] each
-            if constexpr (A::L2D) {
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
-                    b[nt] = load_b(bp, bw, K, b0, kb, nt);
-                }
-            } else {
-                // no 2D block loads: one block load per packed row, cut into the tiles in registers
-                constexpr int           BN = NT * NW;
-                simd<uint32_t, 16 * BN> bm;
-#pragma unroll
-                for (int r16 = 0; r16 < 16; ++r16) {
-                    bm.template select<BN, 1>(r16 * BN) =
-                        block_load<uint32_t, BN>(bp + (size_t) (kb * 16 + r16) * Npad + b0, overaligned_tag<16>{});
-                }
-                auto bv = bm.template bit_cast_view<uint32_t, 16, BN>();
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
-                    b[nt] = bv.template select<16, 1, NW, 1>(0, nt * NW);
-                }
-            }
-            simd<sycl::half, MR * QK> all;
-            simd<T, MR * QK>          plain_a;  // a plain format's stored values as the operand
-            if constexpr (F::plain) {
-                plain_a = plain_values(r);
-            } else if constexpr (F::whole) {
-                all = F::decode_all(r);
-            }
-            // one row group of the thread, g a compile-time constant: with a runtime g the larger
-            // decodes were left rolled
-            auto row_group = [&](auto gc) SYCL_ESIMD_FUNCTION {
-                constexpr int                g  = decltype(gc)::value;
-                grouped_gemm_esimd::a_halves av = decoded<g>(r, all);
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    simd<T, RC * 16> at = operand<g>(h, av, plain_a);
-#pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) {
-                        simd<uint32_t, 8 * NW> bh32 = b[nt].template select<8 * NW, 1>(h * 8 * NW);
-                        simd<T, 16 * NW>       bh   = bh32.template bit_cast_view<T>();
-                        acc[g][nt]                  = xmx::dpas<8, RC, float, float>(acc[g][nt], bh, at);
-                    }
-                }
-            };
-            grouped_gemm_esimd::static_for<0, RG>::run(row_group);
+            simd<uint32_t, 16 * NW> b[NT];
+            load_tiles(b, bp, Npad, K, b0, kb);
+            mul_tiles(r, b);
         }
 
         if constexpr (KS > 1) {
@@ -408,6 +463,9 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
             } else {
                 col.template select<RC, 1>(g * RC) = acc[g][c / NW].template select<RC, NW>(c % NW);
             }
+        }
+        if constexpr (F::scale != 1.0f) {
+            col *= F::scale;
         }
         return col;
     }

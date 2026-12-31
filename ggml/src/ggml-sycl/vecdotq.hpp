@@ -876,6 +876,28 @@ static __dpct_inline__ float vec_dot_q2_0_q8_1_impl(
     return d2 * (sumi * ds8f.x() - ((float) vdr / (float) QI2_0) * ds8f.y());
 }
 
+template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q2_0> {
+    static constexpr ggml_type gtype = GGML_TYPE_Q2_0;
+
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        const uint8_t * base = static_cast<const uint8_t *>(vbq);
+        const int *     q2   = reinterpret_cast<const int *>(base + ibx_offset.first);
+        const int *     q8   = reinterpret_cast<const int *>(q8_1_quant_ptr);
+        const float     d    = *reinterpret_cast<const ggml_half *>(base + d_offset.first);
+
+        float sum = 0.0f;
+#pragma unroll
+        for (int b = 0; b < QK2_0 / QK8_1; ++b) {
+            const int v    = q2[b * QI2_0 + iqs];
+            const int u[4] = { q8[8 * b + 4 * iqs + 0], q8[8 * b + 4 * iqs + 1], q8[8 * b + 4 * iqs + 2], q8[8 * b + 4 * iqs + 3] };
+            sum += vec_dot_q2_0_q8_1_impl<VDR_Q2_0_Q8_1_MMVQ>(&v, u, d, q8_1_ds[b]);
+        }
+        return sum;
+    }
+};
+
 template <int vdr>
 static __dpct_inline__ float vec_dot_q4_0_q8_1_impl(const int * v, const int * u, const float & d4,
                                                     const sycl::half2 & ds8) {
