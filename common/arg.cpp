@@ -2764,6 +2764,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.mmproj_device  = nullptr;
                 return;
             }
+            if (!params.load_backends) {
+                return;
+            }
             auto devices = parse_device_list(value);
             // parse_device_list pushes nullptr at back so devices is length 2 for single device.
             if (devices.size() > 2) {
@@ -2828,11 +2831,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--rpc"}, "SERVERS",
         "comma-separated list of RPC servers (host:port)",
         [](common_params & params, const std::string & value) {
+            if (!params.load_backends) {
+                return;
+            }
             if (!llama_supports_rpc()) {
                 throw std::invalid_argument("RPC not supported in this build");
             }
             add_rpc_devices(value);
-            GGML_UNUSED(params);
         }
     ).set_env("LLAMA_ARG_RPC"));
     add_opt(common_arg(
@@ -2888,6 +2893,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "comma-separated list of devices to use for offloading (none = don't offload)\n"
         "use --list-devices to see a list of available devices",
         [](common_params & params, const std::string & value) {
+            if (!params.load_backends) {
+                return;
+            }
             params.devices = parse_device_list(value);
         }
     ).set_env("LLAMA_ARG_DEVICE"));
@@ -2902,6 +2910,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"-ot", "--override-tensor"}, "<tensor name pattern>=<buffer type>,...",
         "override tensor buffer type", [](common_params & params, const std::string & value) {
+            if (!params.load_backends) {
+                return;
+            }
             parse_tensor_buffer_overrides(value, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_OVERRIDE_TENSOR"));
@@ -2985,7 +2996,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else {
                 params.n_gpu_layers = std::stoi(value);
             }
-            if (!llama_supports_gpu_offload()) {
+            if (params.load_backends && !llama_supports_gpu_offload()) {
                 fprintf(stderr, "warning: no usable GPU found, --gpu-layers option will be ignored\n");
                 fprintf(stderr, "warning: one possible reason is that llama.cpp was compiled without GPU support\n");
                 fprintf(stderr, "warning: consult docs/build.md for compilation instructions\n");
@@ -3011,7 +3022,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else {
                 throw std::invalid_argument("invalid value");
             }
-            if (!llama_supports_gpu_offload()) {
+            if (params.load_backends && !llama_supports_gpu_offload()) {
                 fprintf(stderr, "warning: llama.cpp was compiled without support for GPU offload. Setting the split mode has no effect.\n");
             }
         }
@@ -3038,7 +3049,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                     params.tensor_split[i] = 0.0f;
                 }
             }
-            if (!llama_supports_gpu_offload()) {
+            if (params.load_backends && !llama_supports_gpu_offload()) {
                 fprintf(stderr, "warning: llama.cpp was compiled without support for GPU offload. Setting a tensor split has no effect.\n");
             }
         }
@@ -3048,7 +3059,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("the GPU to use for the model (with split-mode = none), or for intermediate results and KV (with split-mode = row) (default: %d)", params.main_gpu),
         [](common_params & params, int value) {
             params.main_gpu = value;
-            if (!llama_supports_gpu_offload()) {
+            if (params.load_backends && !llama_supports_gpu_offload()) {
                 fprintf(stderr, "warning: llama.cpp was compiled without support for GPU offload. Setting the main GPU has no effect.\n");
             }
         }
@@ -4443,6 +4454,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-override-tensor", "-otd", "--override-tensor-draft"}, "<tensor name pattern>=<buffer type>,...",
         "override tensor buffer type for draft model", [](common_params & params, const std::string & value) {
+            if (!params.load_backends) {
+                return;
+            }
             parse_tensor_buffer_overrides(value, params.speculative.draft.tensor_buft_overrides);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -4567,6 +4581,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",
         [](common_params & params, const std::string & value) {
+            if (!params.load_backends) {
+                return;
+            }
             params.speculative.draft.devices = parse_device_list(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
@@ -4583,7 +4600,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else {
                 params.speculative.draft.n_gpu_layers = std::stoi(value);
             }
-            if (!llama_supports_gpu_offload()) {
+            if (params.load_backends && !llama_supports_gpu_offload()) {
                 fprintf(stderr, "warning: no usable GPU found, --gpu-layers-draft option will be ignored\n");
                 fprintf(stderr, "warning: one possible reason is that llama.cpp was compiled without GPU support\n");
                 fprintf(stderr, "warning: consult docs/build.md for compilation instructions\n");

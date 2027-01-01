@@ -442,7 +442,9 @@ void common_params_print_info(const common_params & params, bool print_devices) 
             COM_TRC("  - %-8s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / 1024 / 1024, free / 1024 / 1024);
         }
     }
-    COM_TRC("%s\n", common_params_get_system_info(params).c_str());
+    if (params.load_backends) {
+        COM_TRC("%s\n", common_params_get_system_info(params).c_str());
+    }
 }
 
 std::string common_params_get_system_info(const common_params & params) {
