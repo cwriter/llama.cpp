@@ -364,6 +364,16 @@ void server_models_sched::on_ready(std::unique_lock<std::mutex> & lk, const std:
 void server_models_sched::on_sleeping(std::unique_lock<std::mutex> & lk, const std::string & name) {
     check_lock(lk);
     release(name);
+    if (!models.base_params.models_sleep_unload) {
+        return;
+    }
+    // a request that is already on its way wakes the model up, keep it
+    auto it = models.mapping.find(name);
+    if (it != models.mapping.end() && it->second.req_count == 0 && !find(name)) {
+        SRV_INF("model name=%s went to sleep, stopping its process\n", name.c_str());
+        mark_evicted(it->second.meta);
+        models.request_stop(name);
+    }
 }
 
 void server_models_sched::on_unloaded(std::unique_lock<std::mutex> & lk, const std::string & name) {
