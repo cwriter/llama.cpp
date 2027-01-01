@@ -18,7 +18,10 @@
 #include <algorithm>
 #include <atomic>
 #include <clocale>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
@@ -115,6 +118,33 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
 //
 // shared by every role
 //
+
+// decide before the full parse, because parsing some options loads the backends
+static bool server_is_router(int argc, char ** argv, server_role & role) {
+    if (role.is_managed_by_router()) {
+        return false;
+    }
+    static const char * model_envs[] = { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_DOCKER_REPO" };
+    for (const char * env : model_envs) {
+        if (std::getenv(env)) {
+            return false;
+        }
+    }
+    std::map<common_arg, std::string> args;
+    try {
+        common_params_to_map(argc, argv, LLAMA_EXAMPLE_SERVER, args);
+    } catch (const std::exception &) {
+        return false; // the full parse reports the error
+    }
+    for (const auto & [opt, value] : args) {
+        for (const char * env : model_envs) {
+            if (opt.env && strcmp(opt.env, env) == 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 static server_role_type server_role_detect(const common_params & params, server_role & role) {
     if (role.is_managed_by_router()) {
@@ -1020,14 +1050,29 @@ int llama_server(int argc, char ** argv) {
     // touch it. lifecycle is symmetric, stop_gc() runs in clean_up() before backend free
     server_stream_session_manager_start();
 
+    // a router must not load the backends: on some of them this alone keeps the GPU awake until the process exits
+    params.load_backends = !server_is_router(argc, argv, role);
+
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
 
+    if (!params.load_backends && server_role_detect(params, role) != SERVER_ROLE_ROUTER) {
+        // a config file set the model, parse again with the backends
+        params = common_params();
+        if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
+            return 1;
+        }
+    }
+
     SRV_INF("%s", "initializing ...\n");
 
-    llama_backend_init();
-    llama_numa_init(params.numa);
+    if (params.load_backends) {
+        llama_backend_init();
+        llama_numa_init(params.numa);
+    } else {
+        ggml_time_init();
+    }
 
     const int result = server_run(params, argc, argv, role, server_run_opts{});
     common_log_flush(common_log_main());
