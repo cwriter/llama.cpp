@@ -3943,6 +3943,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_AUTOLOAD"));
     add_opt(common_arg(
+        {"--models-sleep-unload"},
+        {"--no-models-sleep-unload"},
+        string_format("for router server, whether to end the process of a model that goes to sleep (see --sleep-idle-seconds), so the GPU can enter a low-power state (default: %s)", params.models_sleep_unload ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.models_sleep_unload = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_SLEEP_UNLOAD"));
+    add_opt(common_arg(
         {"--jinja"},
         {"--no-jinja"},
         string_format("whether to use jinja template engine for chat (default: %s)", params.use_jinja ? "enabled" : "disabled"),
